@@ -1,5 +1,6 @@
 add_triton_library(TleCommonIRToTTGIR
   CommonIRToTTGIR.cpp
+  SelectAutoSharedLayout.cpp
 
   DEPENDS
   TleCommonIRToTTGIRPassIncGen

@@ -19,4 +19,18 @@ def TleCommonIRToTTGIR : Pass<"convert-common-ir-to-ttgir", "mlir::ModuleOp"> {
                            "mlir::triton::tile::CommonIRDialect"];
 }
 
+def TleSelectAutoSharedLayout
+    : Pass<"tle-select-auto-shared-layout", "mlir::ModuleOp"> {
+  let summary = "pick consumer-driven shared layouts for tle.auto_shared_layout allocations";
+  let description = [{
+    Runs after the backend has chosen dot operand encodings. For every
+    ttg.local_alloc tagged `tle.auto_shared_layout` whose loads all feed the
+    same dot operand, replaces the frontend placeholder layout with
+    SwizzledSharedEncodingAttr::get(dotOperandEncoding, ...), i.e. the layout
+    the backend's own pipeliner composes for that operand. Allocations with
+    other users are left unchanged.
+  }];
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect"];
+}
+
 #endif

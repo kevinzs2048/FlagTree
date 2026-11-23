@@ -1336,6 +1336,8 @@ void init_triton_tle_passes(py::module &&m) {
 void init_triton_tle_passes_commonir(py::module &&m) {
   ADD_PASS_OPTION_WRAPPER_1("add_to_ttgir",
                             mlir::triton::createTleCommonIRToTTGIR, bool);
+  ADD_PASS_WRAPPER_0("add_select_auto_shared_layout",
+                     mlir::triton::createTleSelectAutoSharedLayout);
 }
 #endif
 
