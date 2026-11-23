@@ -1632,10 +1632,21 @@ def copy(
     if tle_semantic.COMMON_IR_ENABLED and not mthreads_enabled:
         if is_async:
             raise ValueError("GPU CommonIR copy does not support explicit async transport")
-        if other is not None:
-            raise ValueError("GPU CommonIR copy does not yet support other")
+        if mask is not None and is_normcopy:
+            # The frozen tile.copy has no mask operand. A masked copy is the
+            # synchronous copy the shared lowering already emits (tt.load +
+            # ttg.local_store, or ttg.local_load + tt.store), so express it
+            # with CommonIR's compute exit instead of extending the dialect:
+            # tl.load(mask, other) -> tile.store_tensor, or
+            # tile.to_tensor -> tl.store(mask).
+            if barrier is not None:
+                raise ValueError("copy barrier is only supported for TMA global-to-shared copy")
+            if tl._unwrap_if_constexpr(offsets) is not None:
+                raise ValueError("GPU CommonIR normal copy does not support offsets; offset the global pointers instead")
+            return tle_semantic.masked_copy(src, dst, shape, direction, mask, other, _semantic,
+                                            eviction_policy=eviction_policy)
         if mask is not None:
-            raise ValueError("GPU CommonIR copy does not yet support masks")
+            raise ValueError("GPU CommonIR copy supports masks only for pointer-tensor copies")
         descriptor = src if isinstance(
             src, tl.tensor_descriptor) else (dst if isinstance(dst, tl.tensor_descriptor) else None)
         barrier_slot = None
