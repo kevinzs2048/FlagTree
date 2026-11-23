@@ -398,6 +398,13 @@ def memory_space(input, space, _builder=None, _semantic: TLESemantic | None = No
     input.handle.set_attr("tt.memory_space", _semantic.builder.get_string_attr(space))
     return input
 
+AUTO_SHARED_LAYOUT_ATTR = "tle.auto_shared_layout"
+
+
+def _is_hip_target(_semantic) -> bool:
+    options = getattr(getattr(_semantic, "builder", None), "options", None)
+    return str(getattr(options, "arch", "")).startswith("gfx")
+
 
 @tl.builtin
 def alloc(
@@ -521,6 +528,14 @@ def alloc(
             raise ValueError("GPU CommonIR alloc does not yet support alias buffers")
     mthreads_auto_sqmma_shared_layout = (mthreads_enabled and storage == tle.smem
                                          and mthreads_wgmma.use_auto_shared_layout(layout, nv_mma_shared_layout))
+    # On AMD (HIP) targets an implicit shared layout is chosen by the compiler:
+    # the frontend emits a plain swizzled placeholder and tags the allocation,
+    # and the backend's tle-select-auto-shared-layout pass replaces it with the
+    # layout composed for its dot-operand consumer (nv_mma_shared_layout is an
+    # NVIDIA hint and does not apply).
+    hip_auto_shared_layout = (storage == tle.smem and layout is None and alias is None
+                              and _is_hip_target(_semantic) and not iluvatar_copy.enabled()
+                              and not mthreads_enabled)
 
     try:
         unwrapped_shape = [tl._unwrap_if_constexpr(dim) for dim in shape]
@@ -591,7 +606,7 @@ def alloc(
                 if iluvatar_copy.enabled():
                     layout, layout_handle = iluvatar_layout.select_default_smem_layout(
                         _semantic.builder, unwrapped_shape, dtype, nv_mma_shared_layout)
-                elif mthreads_auto_sqmma_shared_layout or not nv_mma_shared_layout:
+                elif mthreads_auto_sqmma_shared_layout or hip_auto_shared_layout or not nv_mma_shared_layout:
                     layout = tle.swizzled_shared_layout.make_default(rank=len(unwrapped_shape))
                     layout_handle = _semantic.builder.make_swizzled_shared_encoding_attr(
                         layout.vectorSize,
@@ -640,6 +655,8 @@ def alloc(
             )
             if mthreads_auto_sqmma_shared_layout:
                 buffer.handle.set_attr("musa_tle.auto_shared_layout", _semantic.builder.get_unit_attr())
+            if hip_auto_shared_layout:
+                buffer.handle.set_attr(AUTO_SHARED_LAYOUT_ATTR, _semantic.builder.get_unit_attr())
             return buffer
 
         if storage == tle.smem:
@@ -690,6 +707,8 @@ def alloc(
         else:
             raise ValueError(f"Storage type {storage} not yet supported")
 
+        if hip_auto_shared_layout:
+            tensor_handle.set_attr(AUTO_SHARED_LAYOUT_ATTR, _semantic.builder.get_unit_attr())
         if use_mthreads_buffer:
             buffer = mthreads_buffer.create_buffered_tensor(
                 tensor_handle,

@@ -49,6 +49,9 @@
 #include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
 #ifdef __FLAGTREE_COMMON_IR__
 #include "nvidia/include/CommonIRToTTGIR/Passes.h"
+#ifdef __TLE__
+#include "tle/include/CommonIRToTTGIR/Passes.h"
+#endif // __TLE__
 #endif // __FLAGTREE_COMMON_IR__
 #include "triton/Dialect/Gluon/Transforms/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -117,6 +120,12 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::triton::tile::registerCommonIRTransformsPasses();
 #ifdef __FLAGTREE_COMMON_IR__
   mlir::triton::registerCommonIRToTTGIRPasses();
+#ifdef __TLE__
+  // Shared TLE CommonIR passes. Only the backend-neutral layout selection is
+  // registered here: the shared convert-common-ir-to-ttgir has the same CLI
+  // name as the NVIDIA copy registered above.
+  mlir::triton::registerTleSelectAutoSharedLayout();
+#endif // __TLE__
 #endif // __FLAGTREE_COMMON_IR__
   mlir::test::registerTestAliasPass();
   mlir::test::registerTestAlignmentPass();

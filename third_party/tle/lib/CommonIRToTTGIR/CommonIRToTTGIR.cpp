@@ -347,9 +347,12 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
             ? builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType,
                                                 initialValue)
             : builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType);
-    constexpr char autoSharedLayoutAttr[] = "musa_tle.auto_shared_layout";
-    if (Attribute layout = op->getAttr(autoSharedLayoutAttr))
-      alloc->setAttr(autoSharedLayoutAttr, layout);
+    // Layout-selection tags are consumed by later backend passes on the
+    // ttg.local_alloc, so carry them across the conversion.
+    for (llvm::StringRef autoSharedLayoutAttr :
+         {"musa_tle.auto_shared_layout", "tle.auto_shared_layout"})
+      if (Attribute layout = op->getAttr(autoSharedLayoutAttr))
+        alloc->setAttr(autoSharedLayoutAttr, layout);
     mapped[op.getResult()] = alloc;
     eraseOps.push_back(op);
     return WalkResult::advance();

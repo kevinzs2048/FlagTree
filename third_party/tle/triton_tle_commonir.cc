@@ -58,6 +58,9 @@ void init_triton_tle_passes_commonir(py::module &&m) {
     opts.enableAsyncCopy = enableAsyncCopy;
     pm.addPass(mlir::triton::createTleCommonIRToTTGIR(opts));
   });
+  m.def("add_select_auto_shared_layout", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::triton::createTleSelectAutoSharedLayout());
+  });
 }
 
 void init_triton_tle(py::module &&m) {
