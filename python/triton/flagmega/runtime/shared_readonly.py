@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from triton.flagmega.runtime.device import device_runtime as _device_runtime
 from math import prod
 from pathlib import Path
 
@@ -100,7 +101,7 @@ class SharedReadonlyPool:
         load_source_rdata(root, index, module, chip=chip, device=device,
                           pool=self.tensor, buffer_ids=tuple(fresh))
         if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+            _device_runtime(self.device).synchronize(self.device)
         self._regions.update(claims)
         return self.tensor
 
