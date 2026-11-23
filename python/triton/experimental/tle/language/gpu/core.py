@@ -657,6 +657,12 @@ def alloc(
                 buffer.handle.set_attr("musa_tle.auto_shared_layout", _semantic.builder.get_unit_attr())
             if hip_auto_shared_layout:
                 buffer.handle.set_attr(AUTO_SHARED_LAYOUT_ATTR, _semantic.builder.get_unit_attr())
+            if alignment_bytes is not None:
+                # Same lower bound as the native branch below; convert-common-ir-to-ttgir
+                # forwards it from tile.alloc to ttg.local_alloc.
+                layout_alignment = 1024 if isinstance(layout, tle.nv_mma_shared_layout) else 16
+                buffer.handle.set_attr("alignment",
+                                       _semantic.builder.get_int32_attr(max(alignment_bytes, layout_alignment)))
             return buffer
 
         if storage == tle.smem:

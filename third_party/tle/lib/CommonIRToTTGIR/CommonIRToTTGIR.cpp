@@ -347,12 +347,14 @@ convertAllocations(ModuleOp module, llvm::DenseMap<Value, Value> &mapped,
             ? builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType,
                                                 initialValue)
             : builder.create<ttg::LocalAllocOp>(op.getLoc(), *memDescType);
-    // Layout-selection tags are consumed by later backend passes on the
-    // ttg.local_alloc, so carry them across the conversion.
-    for (llvm::StringRef autoSharedLayoutAttr :
-         {"musa_tle.auto_shared_layout", "tle.auto_shared_layout"})
-      if (Attribute layout = op->getAttr(autoSharedLayoutAttr))
-        alloc->setAttr(autoSharedLayoutAttr, layout);
+    // Carry frontend attributes that later passes read off the
+    // ttg.local_alloc: layout-selection tags (backend layout passes) and the
+    // explicit arena alignment from alloc(alignment_bytes=...) (Allocation
+    // reads LocalAllocOp::getAlignmentOrDefault).
+    for (llvm::StringRef forwardedAttr :
+         {"musa_tle.auto_shared_layout", "tle.auto_shared_layout", "alignment"})
+      if (Attribute value = op->getAttr(forwardedAttr))
+        alloc->setAttr(forwardedAttr, value);
     mapped[op.getResult()] = alloc;
     eraseOps.push_back(op);
     return WalkResult::advance();
