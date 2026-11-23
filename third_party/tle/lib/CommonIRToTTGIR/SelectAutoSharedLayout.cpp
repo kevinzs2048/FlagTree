@@ -22,6 +22,8 @@
 #include "tle/include/CommonIRToTTGIR/Passes.h"
 
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/Verifier.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/SmallVector.h"
@@ -142,12 +144,34 @@ static void selectLayout(ttg::LocalAllocOp alloc) {
   LLVM_DEBUG(llvm::dbgs() << "selected " << operandLayout << " for " << alloc
                           << "\n");
 
+  SmallVector<Type> oldTypes;
   for (Value value : uses.memdescs) {
     auto type = cast<ttg::MemDescType>(value.getType());
+    oldTypes.push_back(type);
     value.setType(ttg::MemDescType::get(
         type.getShape(), type.getElementType(),
         makeEncoding(operandLayout, type), type.getMemorySpace(),
         type.getMutableMemory(), type.getAllocShape()));
+  }
+
+  // A swizzled layout restricts which subslices are legal ("may not split
+  // along the swizzling pattern"). Re-verify the views under the new layout
+  // and keep the placeholder if any of them no longer holds.
+  bool viewsValid = true;
+  {
+    ScopedDiagnosticHandler silence(alloc.getContext(),
+                                    [](Diagnostic &) { return success(); });
+    for (Value value : uses.memdescs)
+      if (auto slice = value.getDefiningOp<ttg::MemDescSubsliceOp>())
+        if (failed(mlir::verify(slice, /*verifyRecursively=*/false)))
+          viewsValid = false;
+  }
+  if (!viewsValid) {
+    LLVM_DEBUG(llvm::dbgs() << "keeping placeholder: a subslice would split "
+                               "the selected swizzle pattern\n");
+    for (auto [value, type] : llvm::zip(uses.memdescs, oldTypes))
+      value.setType(type);
+    return;
   }
   alloc->removeAttr(kAutoSharedLayoutAttr);
 }

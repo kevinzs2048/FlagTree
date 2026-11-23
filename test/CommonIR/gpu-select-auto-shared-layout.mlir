@@ -99,3 +99,31 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+#plain = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#mma = #ttg.amd_wmma<{version = 1, isTranspose = true, warpsPerCTA = [2, 4]}>
+#smem = #ttg.shared_memory
+
+// Subslices: a 64-row slice of a 128-row buffer stays legal under the selected
+// 8-row swizzle and is rewritten. An 8-row slice of a 64x128 buffer would split
+// the swizzle pattern selected for that view, which the memdesc_subslice
+// verifier rejects, so that buffer keeps its placeholder (and its tag).
+// CHECK-DAG: #[[$SW:.*]] = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [1, 0]}>
+// CHECK-LABEL: @subslices
+// CHECK: %[[ROWS:.*]] = ttg.local_alloc : () -> !ttg.memdesc<128x64xf16, #[[$SW]], #smem, mutable>
+// CHECK: ttg.memdesc_subslice %[[ROWS]][64, 0] : !ttg.memdesc<128x64xf16, #[[$SW]], #smem, mutable> -> !ttg.memdesc<64x64xf16, #[[$SW]], #smem, mutable, 128x64>
+// CHECK: ttg.local_alloc {tle.auto_shared_layout} : () -> !ttg.memdesc<64x128xf16, #shared1, #smem, mutable>
+// CHECK: ttg.memdesc_subslice {{.*}}[8, 0] : !ttg.memdesc<64x128xf16, #shared1, #smem, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx1151", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @subslices() {
+    %rows = ttg.local_alloc {tle.auto_shared_layout} : () -> !ttg.memdesc<128x64xf16, #plain, #smem, mutable>
+    %r = ttg.memdesc_subslice %rows[64, 0] : !ttg.memdesc<128x64xf16, #plain, #smem, mutable> -> !ttg.memdesc<64x64xf16, #plain, #smem, mutable, 128x64>
+    %r0 = ttg.local_load %r : !ttg.memdesc<64x64xf16, #plain, #smem, mutable, 128x64> -> tensor<64x64xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 16}>>
+    %thin = ttg.local_alloc {tle.auto_shared_layout} : () -> !ttg.memdesc<64x128xf16, #plain, #smem, mutable>
+    %t = ttg.memdesc_subslice %thin[8, 0] : !ttg.memdesc<64x128xf16, #plain, #smem, mutable> -> !ttg.memdesc<8x128xf16, #plain, #smem, mutable, 64x128>
+    %t0 = ttg.local_load %t : !ttg.memdesc<8x128xf16, #plain, #smem, mutable, 64x128> -> tensor<8x128xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 16}>>
+    tt.return
+  }
+}
