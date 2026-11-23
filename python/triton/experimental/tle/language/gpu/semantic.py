@@ -167,6 +167,38 @@ def alloc(shape, dtype, storage, layout, layout_handle, init_value, _semantic):
     return result
 
 
+def masked_copy(src, dst, shape, direction, mask, other, _semantic, eviction_policy=""):
+    """Masked pointer-tensor copy on the GPU CommonIR path.
+
+    Same contract as the native masked copy: a global-to-local copy writes the
+    whole buffer, lanes the mask excludes get ``other`` (zero by default); a
+    local-to-global copy stores only the lanes the mask selects.
+    """
+    buffer = dst if isinstance(dst, tle.buffered_tensor) else src
+    pointers = src if buffer is dst else dst
+    requested_shape = tuple(int(tl._unwrap_if_constexpr(dim)) for dim in shape)
+    buffer_shape = tuple(buffer.type.shape)
+    if requested_shape != buffer_shape or tuple(pointers.shape) != buffer_shape:
+        raise ValueError("GPU CommonIR copy requires shape and pointer tensor shape to match the full buffer")
+    if not pointers.dtype.is_ptr() or pointers.dtype.element_ty != buffer.dtype:
+        raise ValueError("GPU CommonIR copy requires pointers with the buffer element type")
+    mask = _semantic.to_tensor(tl._unwrap_if_constexpr(mask))
+    if mask.dtype != tl.int1:
+        raise ValueError("copy mask must have boolean elements")
+    mask = _semantic.broadcast_impl_shape(mask, list(buffer_shape))
+    if buffer is dst:
+        other = tl._unwrap_if_constexpr(other)
+        fill = _semantic.to_tensor(0.0 if other is None else other).to(buffer.dtype, _semantic=_semantic)
+        fill = _semantic.broadcast_impl_shape(fill, list(buffer_shape))
+        value = _semantic.load(pointers, mask, fill, (), "", "", eviction_policy or "", False, "")
+        store_tensor(value, dst, _semantic)
+        return
+    if other is not None:
+        raise ValueError("copy other is only supported for global-to-local copies")
+    value = to_tensor(buffer, False, tl.block_type(buffer.dtype, list(buffer_shape)), _semantic)
+    _semantic.store(pointers, value, mask, (), "", "")
+
+
 def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None, eviction_policy=""):
     descriptor = src if isinstance(src,
                                    tl.tensor_descriptor) else dst if isinstance(dst, tl.tensor_descriptor) else None

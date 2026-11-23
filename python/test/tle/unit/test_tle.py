@@ -365,15 +365,32 @@ class TestCopyFrontend:
             tle.gpu.copy(desc, buffer, [16], mask=mask, other=float("-inf"), _semantic=semantic)
 
     @pytest.mark.skip_if_tle_unsupported("gpu.copy")
-    def test_copy_other_rejects_common_ir(self, monkeypatch):
+    def test_copy_mask_other_routes_to_common_ir_masked_copy(self, monkeypatch):
+        from triton.experimental.tle.language.gpu import core
+
+        monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", True)
+        calls = []
+        monkeypatch.setattr(core.tle_semantic, "masked_copy",
+                            lambda *args, **kwargs: calls.append((args, kwargs)))
+        src = self._make_global_tensor()
+        buffer, semantic = self._make_copy_buffer()
+
+        tle.gpu.copy(src, buffer, [16], mask=True, other=float("-inf"), _semantic=semantic)
+        assert len(calls) == 1
+        args, _ = calls[0]
+        assert args[0] is src and args[1] is buffer
+        assert args[4] is not None and args[5] == float("-inf")
+
+    @pytest.mark.skip_if_tle_unsupported("gpu.copy")
+    def test_copy_mask_rejects_common_ir_offsets(self, monkeypatch):
         from triton.experimental.tle.language.gpu import core
 
         monkeypatch.setattr(core.tle_semantic, "COMMON_IR_ENABLED", True)
         src = self._make_global_tensor()
         buffer, semantic = self._make_copy_buffer()
 
-        with pytest.raises(ValueError, match="GPU CommonIR copy does not yet support other"):
-            tle.gpu.copy(src, buffer, [16], mask=True, other=float("-inf"), _semantic=semantic)
+        with pytest.raises(ValueError, match="normal copy does not support offsets"):
+            tle.gpu.copy(src, buffer, [16], offsets=[0], mask=True, _semantic=semantic)
 
     @pytest.mark.skip_if_tle_unsupported("gpu.copy")
     @pytest.mark.parametrize("option,value,match", [
