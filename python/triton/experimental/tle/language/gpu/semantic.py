@@ -196,7 +196,7 @@ def masked_copy(src, dst, shape, direction, mask, other, _semantic, eviction_pol
     if other is not None:
         raise ValueError("copy other is only supported for global-to-local copies")
     value = to_tensor(buffer, False, tl.block_type(buffer.dtype, list(buffer_shape)), _semantic)
-    _semantic.store(pointers, value, mask, (), "", "")
+    _semantic.store(pointers, value, mask, (), "", eviction_policy or "")
 
 
 def copy(src, dst, shape, offsets, direction, _semantic, completion_barrier=None, eviction_policy=""):
