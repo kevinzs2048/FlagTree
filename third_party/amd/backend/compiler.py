@@ -29,6 +29,12 @@ def get_min_dot_size(target: GPUTarget):
     return lambda lhs_type, rhs_type: (1, 1, 1)
 
 
+def use_common_ir_async_copy(arch):
+    # Same opt-in as the native pipeliner (TRITON_HIP_USE_ASYNC_COPY), limited
+    # to targets with direct-to-LDS loads.
+    return bool(knobs.amd.use_async_copy) and arch in ("gfx950", "gfx1250")
+
+
 def is_pingpong_schedule_enabled(arch, use_async_copy):
     return (arch == "gfx942" or (arch == "gfx950" and use_async_copy is True)
             ) if knobs.amd.use_block_pingpong is None else knobs.amd.use_block_pingpong
@@ -204,7 +210,9 @@ class HIPBackend(BaseBackend):
         pm.enable_debug()
         passes.common.add_inliner(pm)
         if COMMON_IR_ENABLED and tle is not None:
-            tle.passes.commonir.add_to_ttgir(pm, False)  # CommonIR(tile.*) -> ttg.local_*
+            # CommonIR(tile.*) -> ttg.local_*. tile.copy becomes a direct-to-LDS
+            # async copy only where the AMD pipeline lowers those natively.
+            tle.passes.commonir.add_to_ttgir(pm, use_common_ir_async_copy(options.arch))
         passes.ttir.add_rewrite_tensor_pointer(pm)
         passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
         passes.common.add_canonicalizer(pm)
