@@ -59,6 +59,7 @@ static ttg::DotOperandEncodingAttr getConsumedDotEncoding(ttg::LocalLoadOp load)
 struct AllocUses {
   SmallVector<Value> memdescs; // alloc result followed by every view result
   SmallVector<ttg::LocalLoadOp> loads;
+  bool hasAsyncCopy = false;
 };
 
 // Collect the alloc and its views. Fails on any user this pass cannot prove to
@@ -77,8 +78,11 @@ static LogicalResult collectUses(ttg::LocalAllocOp alloc, AllocUses &uses) {
         uses.loads.push_back(load);
         continue;
       }
-      if (isa<ttg::LocalStoreOp, ttg::LocalDeallocOp,
-              ttg::AsyncCopyGlobalToLocalOp>(user))
+      if (isa<ttg::AsyncCopyGlobalToLocalOp>(user)) {
+        uses.hasAsyncCopy = true;
+        continue;
+      }
+      if (isa<ttg::LocalStoreOp, ttg::LocalDeallocOp>(user))
         continue;
       LLVM_DEBUG(llvm::dbgs() << "unsupported user: " << *user << "\n");
       return failure();
@@ -143,6 +147,11 @@ static void selectLayout(ttg::LocalAllocOp alloc) {
       operandType.getElementType().getIntOrFloatBitWidth());
   LLVM_DEBUG(llvm::dbgs() << "selected " << operandLayout << " for " << alloc
                           << "\n");
+  // Direct-to-LDS async copies need a layout the copy can write coalesced
+  // (the native pipeliner prefers padded layouts there); do not hand them an
+  // MMA swizzle this pass has not checked against the copy.
+  if (uses.hasAsyncCopy && operandLayout.getMaxPhase() != 1)
+    return;
 
   SmallVector<Type> oldTypes;
   for (Value value : uses.memdescs) {
