@@ -13,14 +13,12 @@
 #define FTT_ARCH_ILUVATAR 1
 #endif
 
-#if !defined(FTT_ARCH_ILUVATAR) && (defined(FTT_ARCH_NVIDIA) || defined(__NVCC__))
+#if !defined(FTT_ARCH_ILUVATAR) && !defined(FTT_ARCH_HEXAGON) && (defined(FTT_ARCH_NVIDIA) || defined(__NVCC__))
 #define FTT_ARCH_NVIDIA 1
 #endif
 
-#if defined(FTT_ARCH_ILUVATAR) && defined(FTT_ARCH_NVIDIA)
-#error "Select exactly one FTT architecture."
-#elif !defined(FTT_ARCH_ILUVATAR) && !defined(FTT_ARCH_NVIDIA)
-#error "Define FTT_ARCH_ILUVATAR or FTT_ARCH_NVIDIA."
+#if (defined(FTT_ARCH_ILUVATAR) + defined(FTT_ARCH_NVIDIA) + defined(FTT_ARCH_HEXAGON)) != 1
+#error "Define exactly one of FTT_ARCH_ILUVATAR, FTT_ARCH_NVIDIA or FTT_ARCH_HEXAGON."
 #endif
 
 // Device/host function qualifiers.  Iluvatar's COREX toolchain accepts the

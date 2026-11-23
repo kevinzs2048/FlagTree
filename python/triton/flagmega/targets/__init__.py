@@ -18,6 +18,7 @@ from triton.flagmega.targets.iluvatar_bi_v150 import (
 from triton.flagmega.targets.nvidia_sm89 import NvidiaSm89Target
 from triton.flagmega.targets.amd_gfx1100 import AmdGfx1100Target
 from triton.flagmega.targets.amd_gfx1201 import AmdGfx1201Target
+from triton.flagmega.targets.hexagon_v73 import HexagonV73Target
 
 register_target(NvidiaSm90Target())
 register_target(NvidiaSm120Target())
@@ -25,6 +26,7 @@ register_target(IluvatarBiV150Target())
 register_target(NvidiaSm89Target())
 register_target(AmdGfx1100Target())
 register_target(AmdGfx1201Target())
+register_target(HexagonV73Target())
 
 __all__ = [
     "IluvatarBiV150Capability",

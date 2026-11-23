@@ -212,6 +212,7 @@ def _cpp_block_threads(descriptor, capability) -> int:
     # Preserve the measured COREX default. NVIDIA follows the saved physical
     # launch plan instead of inheriting a 16-warp, 64-lane Iluvatar setting.
     default = (CPP_BLOCK_THREADS if descriptor["platform"] == "corex"
+               else 1 if descriptor["platform"] == "hexagon"
                else int(descriptor["num_warps"]) * int(capability.warp_size))
     try:
         threads = int(os.environ.get("FLAGMEGA_CPP_BLOCK_THREADS", default))
@@ -337,7 +338,8 @@ def _describe_cpp_entry(module, descriptor):
         # mis-sizing the buffers.
         "warp_size": warp_size,
         "warps": block_threads // warp_size,
-        "launch_admission": "cuda-occupancy-cooperative/v1" if platform == "nvidia" else "corex-sm-bound/v1",
+        "launch_admission": ("cuda-occupancy-cooperative/v1" if platform == "nvidia"
+                             else "hexagon-sequential/v1" if platform == "hexagon" else "corex-sm-bound/v1"),
         "launch_abi_version": 2 if platform == "nvidia" else 1,
         "launch_scratch": ({
             "kind": "grid-barrier-counters/v1",

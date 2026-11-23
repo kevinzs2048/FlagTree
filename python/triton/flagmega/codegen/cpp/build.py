@@ -104,8 +104,22 @@ def iluvatar_bi_v150_toolchain() -> CppToolchain:
     )
 
 
+def hexagon_v73_toolchain() -> CppToolchain:
+    """Qualcomm Hexagon SDK clang (HEXAGON_TOOLS_ROOT = .../HEXAGON_Tools/<version>/Tools)."""
+
+    root = Path(os.environ.get("HEXAGON_TOOLS_ROOT", "/opt/hexagon/Tools"))
+    return CppToolchain(
+        name="hexagon-v73",
+        compiler=root / "bin" / "hexagon-clang++",
+        target_flags=("-mv73", "-mhvx", "-mhvx-length=128B", "-G0"),
+        link_flags=(),
+        arch_define="FTT_ARCH_HEXAGON",
+    )
+
+
 _TOOLCHAINS = {
     "iluvatar-bi-v150": iluvatar_bi_v150_toolchain,
+    "hexagon-v73": hexagon_v73_toolchain,
 }
 
 
