@@ -7,6 +7,7 @@ TLE_SUPPORTED_PRIMITIVES = [
     ## TLE-Struct GPU
     "gpu.buffered_tensor.slot",
     "gpu.alloc",
+    "gpu.copy",
     "gpu.local_ptr",
     "device_mesh",
     "shard_id",
@@ -20,4 +21,6 @@ TLE_SUPPORTED_PRIMITIVES = [
     "pipe.writer.commit",
     "pipe.writer.close",
     "gpu.warp_specialize",
+    "gpu.buffered_tensor.load",
+    "gpu.buffered_tensor.store",
 ]
