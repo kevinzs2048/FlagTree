@@ -5,6 +5,12 @@ try:
     from triton._C.libtriton import tle
 except ImportError:
     tle = None
+try:
+    from triton._common_ir import ENABLED as COMMON_IR_ENABLED
+except ImportError:
+    COMMON_IR_ENABLED = False
+_HAS_AUTO_SHARED_LAYOUT = hasattr(getattr(getattr(tle, "passes", None), "commonir", None),
+                                  "add_select_auto_shared_layout")
 from triton import knobs
 from dataclasses import dataclass
 from typing import Any, Dict, Tuple
@@ -162,6 +168,8 @@ class HIPBackend(BaseBackend):
 
     def load_dialects(self, ctx):
         amd.load_dialects(ctx)
+        if COMMON_IR_ENABLED and tle is not None:
+            tle.load_tile_dialects(ctx)
         if HIPBackend.instrumentation:
             HIPBackend.instrumentation.load_dialects(ctx)
 
@@ -195,6 +203,8 @@ class HIPBackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.common.add_inliner(pm)
+        if COMMON_IR_ENABLED and tle is not None:
+            tle.passes.commonir.add_to_ttgir(pm, False)  # CommonIR(tile.*) -> ttg.local_*
         passes.ttir.add_rewrite_tensor_pointer(pm)
         passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
         passes.common.add_canonicalizer(pm)
@@ -245,6 +255,10 @@ class HIPBackend(BaseBackend):
             # selection so tiled TLE matmul does not stage shared operands twice.
             tle.passes.add_optimize_local_pointer_loads(pm)
         passes.ttgpuir.add_remove_layout_conversions(pm)
+        if _HAS_AUTO_SHARED_LAYOUT:
+            # Replace placeholder layouts of tle.gpu.alloc(layout=None) buffers
+            # with the layout composed for their WMMA/MFMA operand consumer.
+            tle.passes.commonir.add_select_auto_shared_layout(pm)
         amd.passes.ttgpuir.add_optimize_epilogue(pm)
         amd.passes.ttgpuir.add_optimize_dot_operands(pm, options.arch)
         amd.passes.ttgpuir.add_hoist_layout_conversions(pm)
@@ -537,4 +551,6 @@ class HIPBackend(BaseBackend):
 
     @functools.lru_cache()
     def hash(self):
-        return f'{self.target}'
+        # The CommonIR runtime gate changes both the frontend IR (tile.*) and
+        # make_ttir, so it must be part of the compilation cache key.
+        return f'{self.target}-commonir{int(bool(COMMON_IR_ENABLED))}'
