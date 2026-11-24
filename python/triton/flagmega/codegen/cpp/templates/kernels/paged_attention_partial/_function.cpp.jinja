@@ -1,6 +1,3 @@
-{% if (platform | default("")) == "hexagon" %}
-#include <ftt/arch/hexagon/attention_hvx.h>
-{% endif %}
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {# One local head: its pointers and context range (both paths). #}
 {% macro head_setup(call) -%}
@@ -78,29 +75,6 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     const ftt::dim_t attention_layer_id = {{ call.layer_id | cppexpr }};
 {# The query and partial-state pointers are rebased per local head, so they
    depend on this loop's variable and cannot be hoisted out of it. #}
-{% if (platform | default("")) == "hexagon" %}
-    {
-        // Hexagon: every local head on HVX, the heads over the worker pool.
-        bool ftt_hvx_attention = true;
-        ftt::hexagon::parallel_for({{ call.local_capacity }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
-        for (ftt::dim_t attention_state_offsets = ftt_begin; attention_state_offsets < ftt_end;
-             ++attention_state_offsets) {
-{{ head_setup(call) }}
-            const bool ftt_done = ftt::hexagon::attention_partial_head<{{ call.head_dim }}, {{ call.block_size }},
-                {{ call.num_kv_heads }}, {{ call.num_layers }}, {{ call.num_blocks }}, {{ call.num_blocks * call.block_size }}>(
-                [&](ftt::dim_t dimension) {
-                    return &ftt_query[(dimension / {{ call.query_lanes }}LL) * {{ call.query_dim_stride }}LL
-                                      + dimension % {{ call.query_lanes }}LL]; },
-                ftt_kv_cache, ftt_block_table, attention_layer_id, kv_head, token_begin, token_end, {{ call.scale }}f,
-                ftt_partial_max, ftt_partial_sum,
-                [&](ftt::dim_t dimension) { return &ftt_partial_accumulator[dimension * {{ call.accumulator_dim_stride }}LL]; });
-            // The buffer types decide it for every head alike.
-            if (!ftt_done) ftt_hvx_attention = false;
-        }
-        });
-        if (ftt_hvx_attention) return;
-    }
-{% endif %}
     for (ftt::dim_t attention_state_offsets = 0;
          attention_state_offsets < {{ call.local_capacity }}LL;
          ++attention_state_offsets) {

@@ -1,0 +1,73 @@
+// flagmega-kernel: block_fp8/simt platform=hexagon/v73
+#include <ftt/quantized_ops.h>
+#include <ftt/arch/hexagon/q8_0_hvx.h>
+#include <ftt/arch/hexagon/hmx_q8_0.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% if render_calls is defined %}
+{% for call in render_calls %}
+{% if call.family == "block_fp8" and call.variant == "simt" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+{% set rows = call.local_m | default(1) %}
+{% set ftt_hvx = call.weight_encoding == "Q8_0" and (call.activation_quantization | default(none)) == "int16_block32" %}
+{% set ftt_rows_kernel = "q8_0_hmx_rows" if (call.weight_encoding == "Q8_0" and (call.activation_quantization | default(none)) == "fp16_hmx") else ("q8_0_rows_m" if ftt_hvx else none) %}
+{% if rows > 1 %}
+{% set ftt_hvx = ftt_rows_kernel is not none %}
+    // Several activation rows (a prefill chunk): native_m is the row.
+    auto ftt_source_at = [&](ftt::dim_t native_m) { return {{ call.value | cppexpr }}; };
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% if ftt_hvx %}
+    alignas(128) static float ftt_hvx_rows[{{ rows * call.local_n_capacity }}];
+    const bool ftt_hvx = ftt::hexagon::{{ ftt_rows_kernel }}<{{ call.k }}, {{ rows }}>(ftt_source_at,
+        [&](ftt::dim_t local_n_offsets) { const ftt::dim_t native_m = 0; (void)native_m;
+            return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); },
+        [&](ftt::dim_t local_n_offsets) -> bool { const ftt::dim_t native_m = 0; (void)native_m;
+            return {{ call.n_mask | cppexpr }}; },
+        {{ call.local_n_capacity }}LL, ftt_hvx_rows);
+{% endif %}
+    for (ftt::dim_t native_m = 0; native_m < {{ rows }}LL; ++native_m) {
+    auto *const ftt_source = ftt_source_at(native_m);
+    {{ entry.native_activation(call.activation_quantization | default(none), "ftt_activation", "ftt_source", call.k, "ftt_hvx" if ftt_hvx else none) }}
+{{ entry.parallel_loop("local_n_offsets", call.local_n_capacity) }} {
+        if (!({{ call.n_mask | cppexpr }})) continue;
+        const auto *row = reinterpret_cast<const unsigned char *>(ftt_weight)
+            + ({{ call.weight_row_offset | cppexpr }});
+        const float accumulator = {% if ftt_hvx %}ftt_hvx ? ftt_hvx_rows[native_m * {{ call.local_n_capacity }}LL + local_n_offsets] : {% endif %}{{ entry.native_dot(call.weight_encoding, "fp16_hmx" if (call.activation_quantization | default(none)) == "fp16_hmx" else none,
+                                                      "ftt_activation", "row", call.k ~ "LL") }};
+        ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, accumulator);
+    }
+{{ entry.parallel_loop_end() }}
+    }
+{% else %}
+    auto *const ftt_source = {{ call.value | cppexpr }};
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% if ftt_hvx %}
+    alignas(128) static float ftt_hvx_rows[{{ call.local_n_capacity }}];
+    // A dense FP32 destination takes the product in place (no write-back loop).
+    const bool ftt_hvx_direct = ftt::hexagon::q8_0_direct_output<std::remove_pointer_t<decltype(ftt_result)>>(
+        [&](ftt::dim_t local_n_offsets) -> ftt::dim_t { return {{ call.destination_offset | cppexpr }}; },
+        {{ call.local_n_capacity }}LL, {{ call.local_n_capacity }}LL);
+    const bool ftt_hvx = ftt::hexagon::q8_0_rows<{{ call.k }}>(ftt_source,
+        [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); },
+        [&](ftt::dim_t local_n_offsets) -> bool { return {{ call.n_mask | cppexpr }}; },
+        {{ call.local_n_capacity }}LL, ftt_hvx_direct ? reinterpret_cast<float *>(ftt_result) : ftt_hvx_rows);
+    if (ftt_hvx && ftt_hvx_direct) return;
+{% endif %}
+    {{ entry.native_activation(call.activation_quantization | default(none), "ftt_activation", "ftt_source", call.k, "ftt_hvx" if ftt_hvx else none) }}
+{{ entry.parallel_loop("local_n_offsets", call.local_n_capacity) }} {
+        if (!({{ call.n_mask | cppexpr }})) continue;
+        const auto *row = reinterpret_cast<const unsigned char *>(ftt_weight)
+            + ({{ call.weight_row_offset | cppexpr }});
+        const float accumulator = {% if ftt_hvx %}ftt_hvx ? ftt_hvx_rows[local_n_offsets] : {% endif %}{{ entry.native_dot(call.weight_encoding, "fp16_hmx" if (call.activation_quantization | default(none)) == "fp16_hmx" else none,
+                                                      "ftt_activation", "row", call.k ~ "LL") }};
+        ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, accumulator);
+    }
+{{ entry.parallel_loop_end() }}
+{% endif %}
+}
+{% endif %}
+{% endfor %}
+{% endif %}

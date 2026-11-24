@@ -1,9 +1,5 @@
 // flagmega-kernel: interleaved_projection/simt platform=generic
 #include <ftt/quantized_ops.h>
-{% if (platform | default("")) == "hexagon" %}
-#include <ftt/arch/hexagon/q8_0_hvx.h>
-#include <ftt/arch/hexagon/hmx_q8_0.h>
-{% endif %}
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% if render_calls is defined %}
 {% for call in render_calls %}
@@ -15,32 +11,12 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     auto *const ftt_weight = {{ call.weight | cppexpr }};
     auto *const ftt_result_0 = {{ call.result_0 | cppexpr }};
     auto *const ftt_result_1 = {{ call.result_1 | cppexpr }};
-{% set ftt_hmx = (platform | default("")) == "hexagon" and call.weight_encoding == "Q8_0" and (call.activation_quantization | default(none)) == "fp16_hmx" and call.local_m > 1 %}
-{% if ftt_hmx %}
-    // Every row of the chunk on HMX at once (the weights stream once).
-    alignas(128) static float ftt_hmx_rows[{{ call.local_m * call.local_n_capacity }}];
-    const bool ftt_hmx = ftt::hexagon::q8_0_hmx_rows<{{ call.k }}, {{ call.local_m }}>(
-        [&](ftt::dim_t interleaved_m) { return ftt_source + ({{ call.source_row_offset | cppexpr }}); },
-        [&](ftt::dim_t interleaved_offsets) { const ftt::dim_t interleaved_m = 0; (void)interleaved_m;
-            return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); },
-        [&](ftt::dim_t interleaved_offsets) -> bool { const ftt::dim_t interleaved_m = 0; (void)interleaved_m;
-            return {{ call.n_mask | cppexpr }}; },
-        {{ call.local_n_capacity }}LL, ftt_hmx_rows);
-{% endif %}
     for (ftt::dim_t interleaved_m = 0; interleaved_m < {{ call.local_m }}LL; ++interleaved_m) {
-{% set ftt_hvx = (platform | default("")) == "hexagon" and call.weight_encoding == "Q8_0" and (call.activation_quantization | default(none)) == "int16_block32" %}
-{% if ftt_hvx %}
-    alignas(128) static float ftt_hvx_rows[{{ call.local_n_capacity }}];
-    const bool ftt_hvx = ftt::hexagon::q8_0_rows<{{ call.k }}>(ftt_source + ({{ call.source_row_offset | cppexpr }}),
-        [&](ftt::dim_t interleaved_offsets) { return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); },
-        [&](ftt::dim_t interleaved_offsets) -> bool { return {{ call.n_mask | cppexpr }}; },
-        {{ call.local_n_capacity }}LL, ftt_hvx_rows);
-{% endif %}
     {{ entry.native_activation(call.activation_quantization | default(none), "ftt_activation",
-        "ftt_source + (" ~ (call.source_row_offset | cppexpr) ~ ")", call.k, "ftt_hvx" if ftt_hvx else ("ftt_hmx" if ftt_hmx else none)) }}
+        "ftt_source + (" ~ (call.source_row_offset | cppexpr) ~ ")", call.k, none) }}
 {{ entry.parallel_loop("interleaved_offsets", call.local_n_capacity) }} {
         if (!({{ call.n_mask | cppexpr }})) continue;
-        const float accumulator = {% if ftt_hvx %}ftt_hvx ? ftt_hvx_rows[interleaved_offsets] : {% endif %}{% if ftt_hmx %}ftt_hmx ? ftt_hmx_rows[interleaved_m * {{ call.local_n_capacity }}LL + interleaved_offsets] : {% endif %}{{ entry.native_dot(call.weight_encoding, "fp16_hmx" if (call.activation_quantization | default(none)) == "fp16_hmx" else none,
+        const float accumulator = {{ entry.native_dot(call.weight_encoding, "fp16_hmx" if (call.activation_quantization | default(none)) == "fp16_hmx" else none,
             "ftt_activation",
             "reinterpret_cast<const unsigned char *>(ftt_weight) + (" ~ (call.weight_row_offset | cppexpr) ~ ")",
             call.k ~ "LL") }};

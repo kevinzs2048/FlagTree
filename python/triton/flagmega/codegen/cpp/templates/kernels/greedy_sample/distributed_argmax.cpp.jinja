@@ -2,9 +2,6 @@
 {# Greedy token selection: each owner's argmax over its vocabulary shard, then
    a merge across owners. Two phases split by a grid barrier, because the
    merge reads every owner's partial. #}
-{% if (platform | default("")) == "hexagon" %}
-#include <ftt/arch/hexagon/argmax_hvx.h>
-{% endif %}
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% if render_calls is defined %}
 {% for call in render_calls %}
@@ -26,15 +23,6 @@ static FTT_DEVICE void {{ call.symbol }}__partials({{ entry.device_signature(cal
          batch_local < {{ call.batch_capacity }}LL; ++batch_local) {
         float greedy_best = -__builtin_inff();
         ftt::dim_t greedy_index = {{ call.vocab_size }}LL;
-{% if (platform | default("")) == "hexagon" %}
-        // Hexagon: one dense FP32 row on HVX (the same argmax_combine result).
-        const bool ftt_hvx_argmax = ftt::hexagon::argmax_dense<{{ call.local_capacity }}>(
-            [&](ftt::dim_t vocab_offsets) -> bool { return {{ call.active | cppexpr }}; },
-            [&](ftt::dim_t vocab_offsets) { return &ftt_logits[{{ call.logits_offset | cppexpr }}]; },
-            [&](ftt::dim_t vocab_offsets) { return {{ call.logical_index | cppexpr }}; },
-            greedy_best, greedy_index);
-        if (!ftt_hvx_argmax)
-{% endif %}
 {{ entry.strided_loop("vocab_offsets", call.local_capacity) }} {
             if (!({{ call.active | cppexpr }})) {
                 continue;

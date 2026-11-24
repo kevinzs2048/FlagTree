@@ -104,19 +104,22 @@ def hexagon_implementation_model():
     family and preferred over them.
     """
     from dataclasses import replace
-    from pathlib import Path
+    from triton.flagmega.codegen.cpp.templates import CppKernelTemplateSpec, CppTemplateRegistry
     from triton.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
 
     model = portable_triton_implementation_model()
     capability = HexagonV73Capability()
-    templates = Path(__file__).resolve().parents[1] / "codegen" / "cpp" / "templates" / "kernels"
+    # A generic template, or this target's kernels/<family>/platforms/hexagon/v73/<variant>.
+    registry = CppTemplateRegistry()
+    has_template = lambda family, variant: registry.available(
+        CppKernelTemplateSpec(family, variant, "hexagon", capability.arch))
     implementations = []
     for implementation in model.implementations:
         if implementation.id in _NATIVE_ONLY_CPP:
             implementation = replace(implementation, requires=())
         if (implementation.facts.get("host_tensor_descriptor") or implementation.transfer_pipeline is not None
                 or implementation.shared_workspaces or not capability.supports(implementation.requires)
-                or not (templates / implementation.family / f"{implementation.variant}.cpp.jinja").is_file()):
+                or not has_template(implementation.family, implementation.variant)):
             continue
         implementations.append(implementation)
     supported = {value.id for value in implementations}

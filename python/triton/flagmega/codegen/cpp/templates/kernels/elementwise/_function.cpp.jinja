@@ -1,7 +1,4 @@
 #include <cmath>
-{% if (platform | default("")) == "hexagon" %}
-#include <ftt/arch/hexagon/pool.h>
-{% endif %}
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% for call in render_calls %}
 {% if call.family == "elementwise" and call.variant == elementwise_variant %}
