@@ -16,10 +16,15 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% set ftt_hvx = (platform | default("")) == "hexagon" and call.weight_encoding == "Q8_0" and (call.activation_quantization | default(none)) == "int16_block32" %}
 {% if ftt_hvx %}
     alignas(128) static float ftt_hvx_rows[{{ call.local_n_capacity }}];
+    // A dense FP32 destination takes the product in place (no write-back loop).
+    const bool ftt_hvx_direct = ftt::hexagon::q8_0_direct_output<std::remove_pointer_t<decltype(ftt_result)>>(
+        [&](ftt::dim_t local_n_offsets) -> ftt::dim_t { return {{ call.destination_offset | cppexpr }}; },
+        {{ call.local_n_capacity }}LL, {{ call.local_n_capacity }}LL);
     const bool ftt_hvx = ftt::hexagon::q8_0_rows<{{ call.k }}>(ftt_source,
         [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); },
         [&](ftt::dim_t local_n_offsets) -> bool { return {{ call.n_mask | cppexpr }}; },
-        {{ call.local_n_capacity }}LL, ftt_hvx_rows);
+        {{ call.local_n_capacity }}LL, ftt_hvx_direct ? reinterpret_cast<float *>(ftt_result) : ftt_hvx_rows);
+    if (ftt_hvx && ftt_hvx_direct) return;
 {% endif %}
     {{ entry.native_activation(call.activation_quantization | default(none), "ftt_activation", "ftt_source", call.k, "ftt_hvx" if ftt_hvx else none) }}
 {{ entry.parallel_loop("local_n_offsets", call.local_n_capacity) }} {

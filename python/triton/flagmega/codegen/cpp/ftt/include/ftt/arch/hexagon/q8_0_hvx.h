@@ -40,6 +40,7 @@
 #include <hexagon_types.h>
 #include <hvx_hexagon_protos.h>
 #include <ftt/arch/hexagon/pool.h>
+#include <ftt/arch/hexagon/math_hvx.h>
 #include "HAP_compute_res.h"
 #include <stdint.h>
 #include <stdlib.h>
@@ -164,13 +165,19 @@ struct alignas(64) udma_descriptor {  // v73 2D UDMA descriptor (16-bit fields)
     uint32_t src_offset : 16, dst_offset : 16;
 };
 static_assert(sizeof(udma_descriptor) == 64, "UDMA descriptor");
-constexpr unsigned udma_in_flight = 3;
+#ifndef FTT_HEXAGON_UDMA_IN_FLIGHT
+#define FTT_HEXAGON_UDMA_IN_FLIGHT 3
+#endif
+#ifndef FTT_HEXAGON_CHUNK_PAIRS
+#define FTT_HEXAGON_CHUNK_PAIRS 16
+#endif
+constexpr unsigned udma_in_flight = FTT_HEXAGON_UDMA_IN_FLIGHT;
 constexpr unsigned udma_ring_size = udma_in_flight + 1;   // a descriptor is reused only after it was waited for
-constexpr unsigned q8_0_chunk_pairs_max = 16;              // 34816-byte chunks at most
+constexpr unsigned q8_0_chunk_pairs_max = FTT_HEXAGON_CHUNK_PAIRS;  // tile pairs per UDMA chunk at most
 static_assert(q8_0_chunk_pairs_max * q8_0_pair_bytes <= 0xffff, "one UDMA row (16-bit row_size)");
 constexpr unsigned q8_0_slot_bytes = udma_in_flight * q8_0_chunk_pairs_max * q8_0_pair_bytes;
-constexpr unsigned q8_0_vtcm_bytes = 512 * 1024;
-static_assert(pool_parts * q8_0_slot_bytes <= q8_0_vtcm_bytes, "VTCM slots");
+constexpr unsigned q8_0_vtcm_bytes = (pool_parts * q8_0_slot_bytes + 65535) / 65536 * 65536;
+static_assert(q8_0_vtcm_bytes <= 2 * 1024 * 1024, "VTCM slots of one session");
 
 struct alignas(128) udma_ring {
     udma_descriptor descriptors[udma_ring_size];
@@ -264,8 +271,9 @@ inline HVX_Vector q8_0_pair(const q8_0_matvec_job &job, const HVX_UVector *vecto
 // One part's panels streamed through its VTCM slots.
 inline void q8_0_matvec_stream(const q8_0_matvec_job &job, unsigned part, int64_t first, int64_t last) {
     const int64_t pairs = job.k / 64, panel_bytes = q8_0_row_bytes(job.k) * 32;
+    // The largest chunk of whole tile pairs dividing a panel.
     unsigned chunk_pairs = q8_0_chunk_pairs_max;
-    while (pairs % chunk_pairs) chunk_pairs >>= 1;
+    while (pairs % chunk_pairs) --chunk_pairs;
     const unsigned chunk_bytes = chunk_pairs * q8_0_pair_bytes;
     const unsigned char *source = job.base + first * panel_bytes;
     const int64_t units = (last - first) * pairs / chunk_pairs;
@@ -279,8 +287,12 @@ inline void q8_0_matvec_stream(const q8_0_matvec_job &job, unsigned part, int64_
     for (int64_t u = 0; u < units; ++u) {
         unsigned char *buffer = slots + (u % udma_in_flight) * chunk_bytes;
         udma_wait(pending[u % udma_in_flight]);
+#if defined(FTT_HEXAGON_DMA_ONLY)
+        pair += chunk_pairs;  // measurement builds only: weight streaming without arithmetic
+#else
         for (unsigned p = 0; p < chunk_pairs; ++p, ++pair)
             acc = q8_0_pair(job, reinterpret_cast<const HVX_UVector *>(buffer + p * q8_0_pair_bytes), pair, acc);
+#endif
         if (u + udma_in_flight < units)  // the chunk was consumed: refill its slot
             pending[u % udma_in_flight] = udma_push(ring, source + (u + udma_in_flight) * chunk_bytes, buffer, chunk_bytes);
         if (pair == pairs) {
@@ -400,18 +412,43 @@ inline bool q8_0_can_prepare(const unsigned char *base, int64_t rows, int64_t k)
     return !range || (range->panels && range->base == base && range->rows == rows && range->k == k);
 }
 
+// The row structure (active prefix, row stride) is a function of compile-time
+// expressions only, so each call site (its lambda types) checks it once; per
+// call only the matrix base and its layout ownership are looked up.
 template <int64_t K, class RowAt, class Active>
 inline const unsigned char *q8_0_plan(RowAt row_at, Active active, int64_t capacity, int64_t &rows) {
     if (K % 64) return nullptr;
-    rows = 0;
-    while (rows < capacity && active(rows)) ++rows;
-    for (int64_t n = rows; n < capacity; ++n)
-        if (active(n)) return nullptr;
-    if (rows == 0 || rows % q8_0_panel_rows) return nullptr;
+    static int64_t planned_rows;  // 0 unchecked, -1 no panel rows, else the dense row count
+    if (planned_rows == 0) {
+        int64_t count = 0;
+        while (count < capacity && active(count)) ++count;
+        bool dense = count > 0 && count % q8_0_panel_rows == 0;
+        for (int64_t n = count; dense && n < capacity; ++n) dense = !active(n);
+        const unsigned char *first = row_at(0);
+        for (int64_t n = 1; dense && n < count; ++n) dense = row_at(n) == first + n * q8_0_row_bytes(K);
+        planned_rows = dense ? count : -1;
+    }
+    if (planned_rows < 0) return nullptr;
+    rows = planned_rows;
     const unsigned char *base = row_at(0);
-    for (int64_t n = 1; n < rows; ++n)
-        if (row_at(n) != base + n * q8_0_row_bytes(K)) return nullptr;
     return q8_0_can_prepare(base, rows, K) ? base : nullptr;
+}
+
+// True when a call writes result[n] for exactly the rows [0, rows) of its
+// plan, densely and as FP32: the HVX product can then be written in place.
+template <class Res, class Destination>
+inline bool q8_0_direct_output(Destination destination, int64_t rows, int64_t capacity) {
+    if constexpr (!std::is_same_v<std::remove_cv_t<Res>, float>) {
+        return false;
+    } else {
+        static int state;  // 0 unchecked, 1 direct, -1 not
+        if (!state) {
+            bool direct = rows == capacity;
+            for (int64_t n = 0; direct && n < rows; ++n) direct = destination(n) == n;
+            state = direct ? 1 : -1;
+        }
+        return state > 0;
+    }
 }
 
 template <int64_t K, class T>
@@ -480,6 +517,18 @@ inline bool q8_0_rows_pair(const T *source, RowAtA a_at, RowAtB b_at, Active act
     parallel_parts(q8_0_matvec_pair_part, &job);
     FTT_ROWS_MARK(2);
     return true;
+}
+
+// out[n] = silu(gate[n]) * up[n] over [0, n) on HVX (a fused GLU's combine;
+// silu with the HVX exp, a few ulp from the scalar form). n % 32 == 0.
+inline void glu_combine(const float *gate, const float *up, float *out, int64_t n) {
+    parallel_for(n / 32, [&](int64_t begin, int64_t end) {
+        for (int64_t i = begin * 32; i < end * 32; i += 32) {
+            const HVX_Vector g = *reinterpret_cast<const HVX_UVector *>(gate + i);
+            const HVX_Vector u = *reinterpret_cast<const HVX_UVector *>(up + i);
+            *reinterpret_cast<HVX_UVector *>(out + i) = Q6_Vsf_vmpy_VsfVsf(hvx_silu(g), u);
+        }
+    });
 }
 
 } // namespace hexagon

@@ -24,6 +24,14 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_gate) + ({{ call.weight_row_offset | cppexpr }}); },
         [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_up) + ({{ call.up_weight_row_offset | cppexpr }}); },
         ftt_hvx_active, {{ call.local_n_capacity }}LL, ftt_hvx_gate, ftt_hvx_up);
+    if (ftt_hvx && {{ call.local_n_capacity }} % 32 == 0
+        && ftt::hexagon::q8_0_direct_output<std::remove_pointer_t<decltype(ftt_result)>>(
+               [&](ftt::dim_t local_n_offsets) -> ftt::dim_t {
+                   return ftt_hvx_active(local_n_offsets) ? {{ call.destination_offset | cppexpr }} : -1; },
+               {{ call.local_n_capacity }}LL, {{ call.local_n_capacity }}LL)) {
+        ftt::hexagon::glu_combine(ftt_hvx_gate, ftt_hvx_up, reinterpret_cast<float *>(ftt_result), {{ call.local_n_capacity }}LL);
+        return;
+    }
 {% endif %}
     {{ entry.native_activation(call.activation_quantization | default(none), "ftt_activation", "ftt_source", call.k, "ftt_hvx" if ftt_hvx else none) }}
 {{ entry.parallel_loop("local_n_offsets", call.local_n_capacity) }} {
