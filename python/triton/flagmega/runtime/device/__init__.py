@@ -49,8 +49,14 @@ def device_runtime(device: Any) -> DeviceRuntime:
     return runtime
 
 
+def _hexagon_runtime() -> DeviceRuntime:
+    from triton.flagmega.runtime.device.hexagon import HexagonRuntime
+    return HexagonRuntime()
+
+
 register_device_runtime("cuda", CudaLikeRuntime)
 register_device_runtime("cpu", HostRuntime)
+register_device_runtime("hexagon", _hexagon_runtime)
 
 __all__ = ["DeviceRuntime", "CudaLikeRuntime", "HostRuntime", "device_runtime", "device_type_of",
            "register_device_runtime"]

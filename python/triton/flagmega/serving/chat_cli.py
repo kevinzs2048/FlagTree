@@ -21,7 +21,8 @@ from .sampling import SamplingConfig
 
 def create_parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--artifact", type=Path, required=True)
+    parser.add_argument("--artifact", type=Path, required=True,
+                        help="Artifact directory; hexagon-v73 pipelined parts as a comma-separated list in order")
     parser.add_argument("--checkpoint", type=Path, required=True, help="Local tokenizer/config checkpoint; weights come from artifact")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("-c", "--ctx-size", type=int)
@@ -49,6 +50,11 @@ def create_parser():
     return parser
 
 
+def _artifact_target(artifact):
+    manifest = Path(artifact) / "artifact.json"
+    return json.loads(manifest.read_text()).get("target") if manifest.is_file() else None
+
+
 def main(argv=None):
     parser = create_parser()
     args = parser.parse_args(argv)
@@ -70,10 +76,17 @@ def main(argv=None):
         parser.error("Choose a new metrics file; existing measurements are not overwritten")
 
     import torch
-    from .backend import ArtifactBackend
     torch.set_num_threads(args.threads)
-    backend = ArtifactBackend.load(args.artifact, device=args.device, sampling=sampling,
-                                   cuda_graph=args.cuda_graph, warmups=args.warmups)
+    parts = [Path(part) for part in str(args.artifact).split(",")]
+    if _artifact_target(parts[0]) == "hexagon-v73":
+        from .hexagon_backend import HexagonPipelineBackend
+        backend = HexagonPipelineBackend.load(parts, sampling=sampling)
+    else:
+        if len(parts) != 1:
+            parser.error("Several artifacts form a pipeline only for the hexagon-v73 target")
+        from .backend import ArtifactBackend
+        backend = ArtifactBackend.load(args.artifact, device=args.device, sampling=sampling,
+                                       cuda_graph=args.cuda_graph, warmups=args.warmups)
     output = None
     try:
         tokenizer, eos = load_tokenizer(args.checkpoint, backend)

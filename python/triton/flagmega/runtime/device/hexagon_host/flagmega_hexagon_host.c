@@ -1,0 +1,245 @@
+/* Copyright 2026 FlagOS Contributors
+ * SPDX-License-Identifier: MIT
+ *
+ * AP-side helper for FlagMega's Hexagon device runtime (aarch64 Linux).
+ *
+ * A session is one cDSP process (unsigned PD) running one generated FlagMega
+ * library through the hexagon_buffer_runner transport. Session 0 is the
+ * default cDSP session; further sessions are reserved with
+ * FASTRPC_RESERVE_NEW_SESSION, because one session can map at most ~3.5 GB.
+ *
+ * Buffers are dmabuf allocations from the system DMA heap (64-bit length:
+ * one buffer may exceed 2 GB, which rpcmem_alloc cannot), CPU-mapped and
+ * mapped into their session with fastrpc_mmap; a launch passes each argument as (fd, byte offset) and the
+ * DSP entry resolves it with HAP_mmap_get. CPU accesses happen between
+ * DMA_BUF_SYNC_START and DMA_BUF_SYNC_END: a host buffer stays CPU-open except
+ * during a launch of its session, which closes (flushes) the session's host
+ * buffers before the call and reopens (invalidates) them afterwards. A buffer
+ * set device-only (fmh_set_host_access) is closed once and skipped by
+ * launches: the weights, scratch pools and states, which the CPU does not
+ * touch between launches, cost no cache maintenance per token.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-heap.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "hexagon_buffer_runner.h"
+#include "remote.h"
+
+#define FMH_CDSP 3
+#define FMH_MAX_SESSIONS 4
+#define FMH_MAX_BUFFERS 256
+#define FMH_MAX_ARGUMENTS 64
+
+typedef struct {
+    void *address;
+    int fd;
+    size_t bytes;
+    int host; /* CPU-open between launches */
+} fmh_buffer;
+
+typedef struct {
+    int open;
+    int domain; /* effective domain id used by fastrpc_mmap */
+    remote_handle64 handle;
+    fmh_buffer buffers[FMH_MAX_BUFFERS];
+    int buffer_count;
+} fmh_session;
+
+static fmh_session g_sessions[FMH_MAX_SESSIONS];
+static int g_heap = -1;
+
+static int sync_buffer(int fd, int end) {
+    struct dma_buf_sync sync = {.flags = (end ? DMA_BUF_SYNC_END : DMA_BUF_SYNC_START) | DMA_BUF_SYNC_RW};
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (!ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync)) return 0;
+        if (errno != EINTR && errno != EAGAIN) break;
+    }
+    return -errno;
+}
+
+static fmh_session *session_at(int index) {
+    if (index < 0 || index >= FMH_MAX_SESSIONS || !g_sessions[index].open) return NULL;
+    return &g_sessions[index];
+}
+
+/* Open session `index` and load `library` into it. */
+int fmh_open(int index, const char *library, unsigned int stack_bytes, int *loader_result) {
+    if (index < 0 || index >= FMH_MAX_SESSIONS || g_sessions[index].open) return -1;
+    fmh_session *s = &g_sessions[index];
+    char uri[512];
+    int domain = FMH_CDSP;
+    if (index == 0) {
+        snprintf(uri, sizeof(uri), "%s&_dom=cdsp", hexagon_buffer_runner_URI);
+    } else {
+        char name[] = "cdsp";
+        char session_name[32];
+        snprintf(session_name, sizeof(session_name), "flagmega%d", index);
+        remote_rpc_reserve_new_session_t reserve = {0};
+        reserve.domain_name = name;
+        reserve.domain_name_len = (uint32_t)strlen(name);
+        reserve.session_name = session_name;
+        reserve.session_name_len = (uint32_t)strlen(session_name);
+        int rc = remote_session_control(FASTRPC_RESERVE_NEW_SESSION, &reserve, sizeof(reserve));
+        if (rc) return rc;
+        domain = (int)reserve.effective_domain_id;
+        remote_rpc_get_uri_t get = {0};
+        char module_uri[] = hexagon_buffer_runner_URI;
+        get.domain_name = name;
+        get.domain_name_len = (uint32_t)strlen(name);
+        get.session_id = reserve.session_id;
+        get.module_uri = module_uri;
+        get.module_uri_len = (uint32_t)strlen(module_uri);
+        get.uri = uri;
+        get.uri_len = sizeof(uri);
+        rc = remote_session_control(FASTRPC_GET_URI, &get, sizeof(get));
+        if (rc) return rc;
+    }
+    struct remote_rpc_control_unsigned_module pd = {.domain = domain, .enable = 1};
+    int rc = remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &pd, sizeof(pd));
+    if (rc) return rc;
+    rc = hexagon_buffer_runner_open(uri, &s->handle);
+    if (rc) return rc;
+    int loader = -1;
+    rc = hexagon_buffer_runner_load(s->handle, library, stack_bytes, &loader);
+    *loader_result = loader;
+    if (rc || loader) {
+        hexagon_buffer_runner_close(s->handle);
+        return rc ? rc : -2;
+    }
+    s->domain = domain;
+    s->buffer_count = 0;
+    s->open = 1;
+    return 0;
+}
+
+int fmh_loader_error(int index, char *text, int capacity) {
+    if (index < 0 || index >= FMH_MAX_SESSIONS || !g_sessions[index].handle || capacity <= 0) return -1;
+    memset(text, 0, (size_t)capacity);
+    return hexagon_buffer_runner_get_loader_error(g_sessions[index].handle, (uint8 *)text, capacity - 1);
+}
+
+/* Allocate from the system DMA heap, CPU-map, map into the session and open
+ * for CPU access. */
+int fmh_alloc(int index, size_t bytes, int *fd_out, void **address_out) {
+    fmh_session *s = session_at(index);
+    if (!s || s->buffer_count >= FMH_MAX_BUFFERS || bytes == 0) return -1;
+    if (g_heap < 0) g_heap = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
+    if (g_heap < 0) return -errno;
+    struct dma_heap_allocation_data request = {.len = bytes, .fd_flags = O_RDWR | O_CLOEXEC};
+    if (ioctl(g_heap, DMA_HEAP_IOCTL_ALLOC, &request)) return -errno;
+    int fd = (int)request.fd;
+    void *address = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (address == MAP_FAILED) { int rc = -errno; close(fd); return rc; }
+    int rc = fastrpc_mmap(s->domain, fd, address, 0, bytes, FASTRPC_MAP_FD);
+    if (!rc) rc = sync_buffer(fd, 0);
+    if (rc) {
+        fastrpc_munmap(s->domain, fd, address, bytes);
+        munmap(address, bytes);
+        close(fd);
+        return rc;
+    }
+    s->buffers[s->buffer_count++] = (fmh_buffer){address, fd, bytes, 1};
+    *fd_out = fd;
+    *address_out = address;
+    return 0;
+}
+
+int fmh_free(int index, void *address) {
+    fmh_session *s = session_at(index);
+    if (!s) return -1;
+    for (int i = 0; i < s->buffer_count; ++i) {
+        if (s->buffers[i].address != address) continue;
+        fmh_buffer buffer = s->buffers[i];
+        s->buffers[i] = s->buffers[--s->buffer_count];
+        if (buffer.host) sync_buffer(buffer.fd, 1);
+        int rc = fastrpc_munmap(s->domain, buffer.fd, buffer.address, buffer.bytes);
+        munmap(buffer.address, buffer.bytes);
+        close(buffer.fd);
+        return rc;
+    }
+    return -1;
+}
+
+/* host = 1: CPU-open between launches (synced around each launch);
+ * host = 0: device-only (closed now, untouched by launches). */
+int fmh_set_host_access(int index, void *address, int host) {
+    fmh_session *s = session_at(index);
+    if (!s) return -1;
+    for (int i = 0; i < s->buffer_count; ++i) {
+        fmh_buffer *buffer = &s->buffers[i];
+        if (buffer->address != address) continue;
+        if (buffer->host == !!host) return 0;
+        int rc = sync_buffer(buffer->fd, host ? 0 : 1);
+        if (!rc) buffer->host = !!host;
+        return rc;
+    }
+    return -1;
+}
+
+static double now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e6 + t.tv_nsec * 1e-3;
+}
+
+/* Launch the library entry of session `index`. Arguments are (fd, offset);
+ * fd < 0 passes a null pointer. Request: u32 count, then count x {i32 fd,
+ * u32 0, u64 offset}. Reply: i32 entry status, u32 0, u64 entry microseconds. */
+int fmh_launch(int index, int count, const int *fds, const unsigned long long *offsets, int *entry_status,
+               unsigned long long *dsp_us, double *host_us) {
+    fmh_session *s = session_at(index);
+    if (!s || count < 0 || count > FMH_MAX_ARGUMENTS) return -1;
+    unsigned char request[4 + FMH_MAX_ARGUMENTS * 16], reply[16];
+    uint32_t n = (uint32_t)count;
+    memcpy(request, &n, 4);
+    for (int i = 0; i < count; ++i) {
+        int32_t fd = fds[i];
+        uint32_t zero = 0;
+        uint64_t offset = offsets[i];
+        memcpy(request + 4 + 16 * i, &fd, 4);
+        memcpy(request + 8 + 16 * i, &zero, 4);
+        memcpy(request + 12 + 16 * i, &offset, 8);
+    }
+    for (int i = 0; i < s->buffer_count; ++i)
+        if (s->buffers[i].host) sync_buffer(s->buffers[i].fd, 1);
+    double t0 = now_us();
+    uint64 kernel_us = 0, a = 0, b = 0, c = 0;
+    unsigned int x = 0, y = 0;
+    int entry = -1;
+    int rc = hexagon_buffer_runner_invoke_buffers(s->handle, request, 4 + 16 * count, reply, sizeof(reply),
+                                                  &kernel_us, &entry, &x, &y, &a, &b, &c);
+    double t1 = now_us();
+    for (int i = 0; i < s->buffer_count; ++i)
+        if (s->buffers[i].host) sync_buffer(s->buffers[i].fd, 0);
+    if (rc) return rc;
+    if (entry) return entry;
+    int32_t status;
+    uint64_t us;
+    memcpy(&status, reply, 4);
+    memcpy(&us, reply + 8, 8);
+    *entry_status = status;
+    *dsp_us = us;
+    *host_us = t1 - t0;
+    return 0;
+}
+
+int fmh_close(int index) {
+    fmh_session *s = session_at(index);
+    if (!s) return 0;
+    while (s->buffer_count) fmh_free(index, s->buffers[s->buffer_count - 1].address);
+    int loader = 0;
+    hexagon_buffer_runner_unload(s->handle, &loader);
+    hexagon_buffer_runner_close(s->handle);
+    s->open = 0;
+    return 0;
+}
