@@ -1,5 +1,6 @@
 {% if (platform | default("")) == "hexagon" %}
 #include <ftt/arch/hexagon/pool.h>
+#include <ftt/arch/hexagon/norm_hvx.h>
 {% endif %}
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% for call in render_calls %}
@@ -8,6 +9,62 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
     const float norm_apply_inner_count = {{ call.normalization_size }}.0f;
+{% if (platform | default("")) == "hexagon" and call.local_capacity == call.normalization_size %}
+    {
+        // Hexagon: the call is one whole row in order: statistics once, the
+        // row on HVX. The offsets are fixed per call site: checked once.
+        static int ftt_dense;  // 0 unchecked, 1 one dense row, -1 not
+        if (!ftt_dense) {
+            bool ok = true;
+            const ftt::dim_t ftt_first_stats = [&](ftt::dim_t norm_apply_local_offsets) {
+                return static_cast<ftt::dim_t>({{ call.stats_square_sum_offset | cppexpr }}); }(0);
+            for (ftt::dim_t norm_apply_local_offsets = 0; ok && norm_apply_local_offsets < {{ call.local_capacity }}LL;
+                 ++norm_apply_local_offsets)
+                ok = ({{ call.active | cppexpr }}) && ({{ call.writer_active | cppexpr }})
+                    && static_cast<ftt::dim_t>({{ call.source_offset | cppexpr }}) == norm_apply_local_offsets
+                    && static_cast<ftt::dim_t>({{ call.scale_offset | cppexpr }}) == norm_apply_local_offsets
+                    && static_cast<ftt::dim_t>({{ call.bias_offset | cppexpr }}) == norm_apply_local_offsets
+                    && static_cast<ftt::dim_t>({{ call.result_offset | cppexpr }}) == norm_apply_local_offsets
+                    && static_cast<ftt::dim_t>({{ call.stats_square_sum_offset | cppexpr }}) == ftt_first_stats
+{% if call.use_mean %}
+                    && static_cast<ftt::dim_t>({{ call.stats_sum_offset | cppexpr }})
+                        == [&](ftt::dim_t norm_apply_local_offsets) {
+                               return static_cast<ftt::dim_t>({{ call.stats_sum_offset | cppexpr }}); }(0)
+{% endif %}
+                    ;
+            ftt_dense = ok ? 1 : -1;
+        }
+        if (ftt_dense > 0) {
+            const ftt::dim_t norm_apply_local_offsets = 0;
+            auto *const ftt_stats = {{ call.stats | cppexpr }};
+{% if call.use_mean %}
+            const float norm_apply_mean =
+                ftt::to_float(ftt_stats[{{ call.stats_sum_offset | cppexpr }}])
+                / norm_apply_inner_count;
+{% else %}
+            const float norm_apply_mean = 0.0f;
+{% endif %}
+            float norm_apply_variance =
+                ftt::to_float(ftt_stats[{{ call.stats_square_sum_offset | cppexpr }}])
+                / norm_apply_inner_count;
+{% if call.use_mean %}
+            norm_apply_variance -= norm_apply_mean * norm_apply_mean;
+{% endif %}
+            norm_apply_variance = ftt::max(norm_apply_variance, 0.0f);
+            const float norm_apply_inverse_std =
+                ftt::rsqrt(norm_apply_variance + {{ call.epsilon }}f);
+            auto *const ftt_source = {{ call.source | cppexpr }};
+            auto *const ftt_scale = {{ call.scale | cppexpr }};
+            auto *const ftt_bias = {{ call.bias | cppexpr }};
+            auto *const ftt_result = {{ call.result | cppexpr }};
+{% if not call.round_before_scale %}
+            if (ftt::hexagon::norm_apply_row<{{ call.normalization_size }}>(ftt_source, ftt_scale, ftt_bias, ftt_result,
+                                                                          norm_apply_mean, norm_apply_inverse_std))
+                return;
+{% endif %}
+        }
+    }
+{% endif %}
 {{ entry.parallel_loop("norm_apply_local_offsets", call.local_capacity) }} {
         if (!({{ call.active | cppexpr }})) {
             continue;

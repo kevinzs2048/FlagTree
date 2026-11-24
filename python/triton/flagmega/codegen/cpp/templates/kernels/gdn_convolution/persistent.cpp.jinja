@@ -1,6 +1,7 @@
 // flagmega-kernel: gdn_convolution/persistent platform=generic
 {% if (platform | default("")) == "hexagon" %}
 #include <ftt/arch/hexagon/pool.h>
+#include <ftt/arch/hexagon/gdn_conv_hvx.h>
 {% endif %}
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% if render_calls is defined %}
@@ -13,6 +14,32 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     auto *const ftt_gdn_state = {{ call.state | cppexpr }};
     auto *const ftt_gdn_weight = {{ call.weight | cppexpr }};
     auto *const ftt_gdn_result = {{ call.result | cppexpr }};
+{% if (platform | default("")) == "hexagon" and call.tokens == 1 and call.history > 0 %}
+    {
+        // Hexagon: every channel of the call, dense and in order, on HVX.
+        // The offsets are fixed per call site: checked once.
+        static int ftt_dense;  // 0 unchecked, 1 dense, -1 not
+        auto ftt_weight_at = [&](ftt::dim_t local_channels) -> ftt::dim_t { return {{ call.weight_offset | cppexpr }}; };
+        if (!ftt_dense) {
+            bool ok = true;
+            const ftt::dim_t token_index = 0;
+            const ftt::dim_t ftt_stride = ftt_weight_at(1) - ftt_weight_at(0);
+            for (ftt::dim_t local_channels = 0; ok && local_channels < {{ call.local_capacity }}LL; ++local_channels)
+                ok = (local_channels < ({{ call.active_channels | cppexpr }})) && ({{ call.writer_active | cppexpr }})
+                    && static_cast<ftt::dim_t>({{ call.global_channel | cppexpr }}) == local_channels
+                    && ftt_weight_at(local_channels) == ftt_weight_at(0) + local_channels * ftt_stride
+                    && static_cast<ftt::dim_t>({{ call.source_offset | cppexpr }}) == local_channels
+                    && static_cast<ftt::dim_t>({{ call.result_offset | cppexpr }}) == local_channels;
+            ftt_dense = ok ? 1 : -1;
+        }
+        if (ftt_dense > 0
+            && ftt::hexagon::gdn_conv_decode<{{ call.history }}, {{ "true" if call.current_first else "false" }},
+                   {{ "true" if call.round_products else "false" }}, {{ "true" if call.round_before_activation else "false" }}>(
+                   ftt_gdn_qkv, ftt_gdn_state, ftt_gdn_weight + ftt_weight_at(0), ftt_gdn_result,
+                   {{ call.local_capacity }}LL, ftt_weight_at(1) - ftt_weight_at(0), {{ call.weight_kernel_stride }}LL))
+            return;
+    }
+{% endif %}
 {{ entry.parallel_loop("local_channels", call.local_capacity) }} {
         if (!(local_channels < ({{ call.active_channels | cppexpr }})) || !({{ call.writer_active | cppexpr }})) continue;
         const ftt::dim_t channel = {{ call.global_channel | cppexpr }};

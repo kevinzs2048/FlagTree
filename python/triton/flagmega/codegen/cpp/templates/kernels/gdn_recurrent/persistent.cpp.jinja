@@ -87,12 +87,17 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
     and call.local_capacity == call.value_heads * call.value_dim %}
 {% if ftt_hvx_gdn %}
     if (ftt::hexagon::gdn_hvx_types<decltype(ftt_gdn_qkv), decltype(ftt_gdn_state), decltype(ftt_gdn_scratch)>()) {
-        // Hexagon: the whole call is every value of every head, in order.
-        bool ftt_dense = true;
-        for (ftt::dim_t local_values = 0; local_values < {{ call.local_capacity }}LL && ftt_dense; ++local_values)
-            ftt_dense = (local_values < ({{ call.active_values | cppexpr }})) && ({{ call.writer_active | cppexpr }})
-                && ({{ call.global_value | cppexpr }}) == local_values;
-        if (ftt_dense) {
+        // Hexagon: the whole call is every value of every head, in order. The
+        // offsets are fixed per call site: checked once.
+        static int ftt_dense_state;  // 0 unchecked, 1 dense, -1 not
+        if (!ftt_dense_state) {
+            bool ftt_dense = true;
+            for (ftt::dim_t local_values = 0; local_values < {{ call.local_capacity }}LL && ftt_dense; ++local_values)
+                ftt_dense = (local_values < ({{ call.active_values | cppexpr }})) && ({{ call.writer_active | cppexpr }})
+                    && ({{ call.global_value | cppexpr }}) == local_values;
+            ftt_dense_state = ftt_dense ? 1 : -1;
+        }
+        if (ftt_dense_state > 0) {
             alignas(128) static float ftt_gates[2 * {{ call.value_heads }}];
 {% set ftt_hvx_gate_rows = call.b_weight_encoding == "Q8_0" and call.a_weight_encoding == "Q8_0"
     and (call.projection_activation_quantization | default(none)) == "int16_block32" %}
