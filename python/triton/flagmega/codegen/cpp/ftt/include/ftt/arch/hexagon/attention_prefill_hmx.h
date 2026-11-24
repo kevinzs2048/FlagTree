@@ -102,7 +102,7 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
                                   int64_t kv_heads, float scale) {
     using namespace attention_prefill;
     constexpr unsigned DT = HeadDim / 32;
-    if (HeadDim % 64 || tokens % GROUP || q_heads != kv_heads * HEADS_PER_KV) return false;
+    if (HeadDim % 64 || tokens < 1 || q_heads != kv_heads * HEADS_PER_KV) return false;  // a partial last group padded
     const uint32_t config = (hexkl_micro_hmx_config_size() + 2047u) & ~2047u;
     // [accumulator][config][K NKT x DT][V DT x NKT] then per group of the set:
     // [Q 4 x DT][S 4 x NKT][PV 4 x DT][O FP32][m, l, correction]. A set of query
@@ -113,7 +113,7 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
     const uint32_t q_part = 0, s_part = 4 * DT * TILE, pv_part = s_part + 4 * NKT * TILE,
                    o_part = pv_part + 4 * DT * TILE, m_part = o_part + 4 * DT * 32 * 128;
     const uint32_t group_bytes = m_part + 3 * ROWS * 128;
-    const int64_t groups = tokens / GROUP;
+    const int64_t groups = (tokens + GROUP - 1) / GROUP;
     if (g_off + group_bytes > hmx_vtcm_bytes) return false;
     const int64_t set = (hmx_vtcm_bytes - g_off) / group_bytes < groups ? (hmx_vtcm_bytes - g_off) / group_bytes : groups;
     uint8_t *base = hmx_acquire();
@@ -152,10 +152,11 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
                             HVX_Vector *tile = reinterpret_cast<HVX_Vector *>(G + q_part + (r * DT + d) * TILE);
                             for (unsigned p = 0; p < 16; ++p) {
                                 const unsigned R0 = r * 32 + 2 * p, R1 = R0 + 1;
-                                const float *x0 = query_at((t0 + R0 / 4) * q_heads + kh * 4 + R0 % 4) + d * 32;
-                                const float *x1 = query_at((t0 + R1 / 4) * q_heads + kh * 4 + R1 % 4) + d * 32;
-                                tile[p] = Q6_Vhf_vcvt_VsfVsf(*reinterpret_cast<const HVX_UVector *>(x0),
-                                                             *reinterpret_cast<const HVX_UVector *>(x1));
+                                auto row = [&](unsigned R) -> HVX_Vector {  // rows past the chunk: zero (not written back)
+                                    if (t0 + R / 4 >= tokens) return Q6_V_vzero();
+                                    return *reinterpret_cast<const HVX_UVector *>(query_at((t0 + R / 4) * q_heads + kh * 4 + R % 4) + d * 32);
+                                };
+                                tile[p] = Q6_Vhf_vcvt_VsfVsf(row(R0), row(R1));
                             }
                         }
                     HVX_Vector *o = reinterpret_cast<HVX_Vector *>(G + o_part), *mv = reinterpret_cast<HVX_Vector *>(G + m_part);
@@ -286,6 +287,7 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
                     for (unsigned r = 0; r < 4; ++r)
                         for (unsigned q = 0; q < 32; ++q) {
                             const unsigned R = r * 32 + q;
+                            if (t0 + R / 4 >= tokens) continue;
                             const int64_t state = (t0 + R / 4) * q_heads + kh * 4 + R % 4;
                             *max_at(state) = lane0(mv[R]);
                             *sum_at(state) = lane0(lv[R]);

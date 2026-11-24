@@ -108,6 +108,7 @@ struct run_args {
     float *out;                 // core rows: out + t * out_stride + h * 128
     int64_t out_stride;
     bool first, last;           // first block of the call: load the states; last: store them
+    unsigned rows = C;          // the block's real tokens (the rest padded: no effect on the state)
 };
 
 // One block of every head (the calling thread holds HVX and HMX).
@@ -405,10 +406,10 @@ inline void phase_outputs(const run_args &a, uint8_t *sarea, uint8_t *work, unsi
     const head_tiles T = tiles_of(work, h);
     HVX_Vector *S = reinterpret_cast<HVX_Vector *>(sarea + size_t(h) * HD * HD * 4);
     for (unsigned n = 0; n < 4; ++n)
-        for (unsigned q = 0; q < 16; ++q) {
+        for (unsigned q = 0; q < 16 && 2 * q < a.rows; ++q) {
             const HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(T.o + n * TILE)[q]);
             st(a.out + (2 * q) * a.out_stride + h * HD + 32 * n, Q6_V_lo_W(w));
-            st(a.out + (2 * q + 1) * a.out_stride + h * HD + 32 * n, Q6_V_hi_W(w));
+            if (2 * q + 1 < a.rows) st(a.out + (2 * q + 1) * a.out_stride + h * HD + 32 * n, Q6_V_hi_W(w));
         }
     const HVX_Vector gl = hvx_f32(g_head_gates[h].glast);
     for (unsigned it = 0; it < 4; ++it)
@@ -505,10 +506,10 @@ inline bool gdn_chunk_rule(const float *qkv, int64_t qkv_stride, float *state, f
                            int64_t repeats, int64_t value_dim, bool tiled, float epsilon, bool norm_add,
                            float query_scale) {
     using namespace gdn_chunk;
-    if (KeyDim != int(HD) || value_dim != HD || tokens % C || value_heads > MAX_HEADS) return false;
+    if (KeyDim != int(HD) || value_dim != HD || tokens < 1 || value_heads > MAX_HEADS) return false;
     const uint32_t config = (hexkl_micro_hmx_config_size() + 2047u) & ~2047u;
     const bool phased = phased_area_bytes(config, unsigned(value_heads)) <= hmx_vtcm_bytes;
-    if (!phased && area_bytes(config) > hmx_vtcm_bytes) return false;
+    if (!phased && (tokens % C || area_bytes(config) > hmx_vtcm_bytes)) return false;  // padding: phased only
     // One lease for the call: the states stay in VTCM from the first block to the last.
     uint8_t *area = hmx_acquire();
     if (!area) __builtin_trap();  // a configuration error, not a slow path: fail loudly
@@ -521,6 +522,17 @@ inline bool gdn_chunk_rule(const float *qkv, int64_t qkv_stride, float *state, f
             for (int64_t h = begin; h < end; ++h) {
                 const int64_t kh = tiled ? h % key_heads : h / repeats;
                 for (unsigned t = 0; t < C; ++t) {
+                    if (start + t >= tokens) {  // padding: zero rows, beta 0, log decay 0
+                        float *kdst = b.k + (h * C + t) * HD, *qdst = b.q + (h * C + t) * HD, *vdst = b.v + (h * C + t) * HD;
+                        for (unsigned i = 0; i < NV; ++i) {
+                            st(kdst + 32 * i, Q6_V_vzero());
+                            st(qdst + 32 * i, Q6_V_vzero());
+                            st(vdst + 32 * i, Q6_V_vzero());
+                        }
+                        b.beta[h * C + t] = 0.0f;
+                        b.log_decay[h * C + t] = 0.0f;
+                        continue;
+                    }
                     const float *row = qkv + (start + t) * qkv_stride;
                     const float *query = row + kh * HD, *key = row + key_heads * HD + kh * HD;
                     HVX_Vector qs = Q6_V_vzero(), ks = Q6_V_vzero();
@@ -557,7 +569,8 @@ inline bool gdn_chunk_rule(const float *qkv, int64_t qkv_stride, float *state, f
         FTT_ROWS_ADD(8, _prep_t);
         FTT_ROWS_TICK(_wy_t);
         const run_args args{area, config, unsigned(value_heads), state, core + start * core_stride, core_stride,
-                            start == 0, start + C >= tokens};
+                            start == 0, start + C >= tokens,
+                            unsigned(tokens - start < int64_t(C) ? tokens - start : int64_t(C))};
         if (phased) {
             // The heads' HVX work over the pool, their HMX products here.
             run_phased(args);

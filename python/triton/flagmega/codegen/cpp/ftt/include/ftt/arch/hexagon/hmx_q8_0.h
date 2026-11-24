@@ -224,8 +224,10 @@ struct hmx_pipeline {
     // producers write out; ring_step[s] = step + 1 while slot s holds that step.
     uint32_t ring_offset;
     unsigned ring_slots;
-    alignas(64) unsigned ring_step[64];
+    alignas(64) unsigned ring_step[64];  // | hmx_claimed while a thread writes it
+    alignas(64) unsigned published;      // steps published so far (in order)
 };
+constexpr unsigned hmx_claimed = 0x80000000u;
 
 // The output of `step` (panel-major over row tiles): converted, combined (a
 // GLU's up tile with its gate tile) and stored by the producer owning its block.
@@ -261,30 +263,57 @@ inline void hmx_write_tile(const hmx_pipeline &pipe, int64_t step) {
         }
         for (int i = 0; i < 4; ++i) {
             const int64_t row = rt * 32 + 2 * q + i;
-            if (row < c.rows) *reinterpret_cast<HVX_UVector *>(row0 + row * c.out_stride) = value[i];
+            if (row < c.rows) hvx_store_nt(row0 + row * c.out_stride, value[i]);
         }
     }
 }
 
-// Producer `worker`: write out every published tile it owns, from *next on,
-// without waiting (block = false) or until all of them are written.
+// Claim published step `step` (not a GLU gate tile) and write it out; false
+// when it is not published, or written or claimed by another thread.
+inline bool hmx_try_write(hmx_pipeline &pipe, int64_t step) {
+    const hmx_call &c = *pipe.call;
+    const unsigned slot = unsigned(step % pipe.ring_slots);
+    unsigned expected = unsigned(step + 1);
+    if (!__atomic_compare_exchange_n(&pipe.ring_step[slot], &expected, expected | hmx_claimed, false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE))
+        return false;
+    hmx_write_tile(pipe, step);
+    if (c.base_b) __atomic_store_n(&pipe.ring_step[(step - c.row_tiles) % pipe.ring_slots], 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&pipe.ring_step[slot], 0u, __ATOMIC_RELEASE);
+    return true;
+}
+
+inline bool hmx_is_gate(const hmx_call &c, int64_t step) { return c.base_b && !((step / c.row_tiles) & 1); }
+
+// Producer `worker`: its published tiles from *next on (the ones another
+// thread took are skipped), without waiting (block = false) or until all of
+// them are out.
 inline void hmx_drain(hmx_pipeline &pipe, unsigned worker, int64_t &next, bool block) {
     const hmx_call &c = *pipe.call;
     const int64_t steps = c.panels * c.row_tiles;
     while (next < steps) {
-        const int64_t panel = next / c.row_tiles;
-        if (hmx_writer_of(c, next) != worker || (c.base_b && !(panel & 1))) { ++next; continue; }  // gate tiles: with their up tile
-        const unsigned slot = unsigned(next % pipe.ring_slots);
-        if (__atomic_load_n(&pipe.ring_step[slot], __ATOMIC_ACQUIRE) != unsigned(next + 1)) {
+        if (hmx_writer_of(c, next) != worker || hmx_is_gate(c, next)) { ++next; continue; }  // gate tiles: with their up tile
+        if (next >= int64_t(__atomic_load_n(&pipe.published, __ATOMIC_ACQUIRE))) {
             if (!block) return;
             __asm__ __volatile__("pause(#16)" ::: "memory");
             continue;
         }
-        hmx_write_tile(pipe, next);
-        __atomic_store_n(&pipe.ring_step[slot], 0u, __ATOMIC_RELEASE);
-        if (c.base_b) __atomic_store_n(&pipe.ring_step[(next - c.row_tiles) % pipe.ring_slots], 0u, __ATOMIC_RELEASE);
+        hmx_try_write(pipe, next);  // false: another thread has it
         ++next;
     }
+}
+
+// The consumer, instead of waiting: one published tile from *cursor on.
+inline bool hmx_help(hmx_pipeline &pipe, int64_t &cursor) {
+    const hmx_call &c = *pipe.call;
+    const int64_t published = int64_t(__atomic_load_n(&pipe.published, __ATOMIC_ACQUIRE));
+    for (; cursor < published; ++cursor) {
+        if (hmx_is_gate(c, cursor)) continue;
+        const unsigned v = __atomic_load_n(&pipe.ring_step[cursor % pipe.ring_slots], __ATOMIC_ACQUIRE);
+        if (v != unsigned(cursor + 1)) continue;  // written, or being written
+        if (hmx_try_write(pipe, cursor++)) return true;
+    }
+    return false;
 }
 
 inline void hmx_wait_at_least(const unsigned *counter, unsigned value) {
@@ -333,7 +362,6 @@ inline void hmx_produce(hmx_pipeline &pipe, unsigned worker) {
         if (u + udma_in_flight < total)
             pending[u % udma_in_flight] = udma_push(ring, source_of(u + udma_in_flight), buffer, chunk_bytes);
         if (part == units_per_panel - 1) __atomic_store_n(&pipe.produced[worker], index + 1, __ATOMIC_RELEASE);
-        hmx_drain(pipe, worker, written, false);
     }
     hmx_drain(pipe, worker, written, true);
 }
@@ -350,6 +378,7 @@ inline void hmx_consume(hmx_pipeline &pipe) {
     // issued, then step i - 1's accumulator copy is converted while HMX works.
     const int64_t steps = c.panels * c.row_tiles;
     int64_t pending = -1;  // the step whose accumulator copy waits for conversion
+    int64_t help_cursor = 0;  // hmx_help: the next published tile to look at
     auto issue = [&](int64_t step) {
         const int64_t panel = step / c.row_tiles, rt = step % c.row_tiles;
         const unsigned worker = unsigned(panel % pool_workers), index = unsigned(panel / pool_workers);
@@ -357,7 +386,8 @@ inline void hmx_consume(hmx_pipeline &pipe) {
 #if defined(FTT_HEXAGON_ROWS_PROFILE)
             const unsigned long long _wait_t = HAP_perf_get_qtimer_count();
 #endif
-            hmx_wait_at_least(&pipe.produced[worker], index + 1);
+            while (__atomic_load_n(&pipe.produced[worker], __ATOMIC_ACQUIRE) < index + 1)
+                if (!hmx_help(pipe, help_cursor)) __asm__ __volatile__("pause(#16)" ::: "memory");
 #if defined(FTT_HEXAGON_ROWS_PROFILE)
             g_rows_profile[3][0] += HAP_perf_get_qtimer_count() - _wait_t;
             g_rows_profile[3][1] += 1;
@@ -374,7 +404,17 @@ inline void hmx_consume(hmx_pipeline &pipe) {
     auto read = [&](int64_t step) {
         const int64_t panel = step / c.row_tiles, rt = step % c.row_tiles;
         const unsigned slot = unsigned(step % pipe.ring_slots);
-        while (__atomic_load_n(&pipe.ring_step[slot], __ATOMIC_ACQUIRE)) __asm__ __volatile__("pause(#16)" ::: "memory");
+        for (;;) {
+            const unsigned v = __atomic_load_n(&pipe.ring_step[slot], __ATOMIC_ACQUIRE);
+            if (!v) break;
+            if (!(v & hmx_claimed)) {  // write the occupant (its up tile when it is a gate tile)
+                int64_t occupant = int64_t(v) - 1;
+                if (hmx_is_gate(c, occupant)) occupant += c.row_tiles;
+                if (occupant < int64_t(__atomic_load_n(&pipe.published, __ATOMIC_ACQUIRE)) && hmx_try_write(pipe, occupant))
+                    continue;
+            }
+            if (!hmx_help(pipe, help_cursor)) __asm__ __volatile__("pause(#16)" ::: "memory");
+        }
         if (hexkl_micro_hmx_acc_read_f16(c.vtcm, 0, pipe.ring_offset + slot * hmx_tile_bytes)) __builtin_trap();
         if (rt + 1 == c.row_tiles)  // every HMX read of this slot is done
             __atomic_store_n(&pipe.consumed[unsigned(panel % pool_workers)], unsigned(panel / pool_workers) + 1, __ATOMIC_RELEASE);
@@ -385,6 +425,7 @@ inline void hmx_consume(hmx_pipeline &pipe) {
         const HVX_Vector probe = *reinterpret_cast<const volatile HVX_Vector *>(c.vtcm + pipe.ring_offset + slot * hmx_tile_bytes);
         (void)probe;
         __atomic_store_n(&pipe.ring_step[slot], unsigned(step + 1), __ATOMIC_RELEASE);
+        __atomic_store_n(&pipe.published, unsigned(step + 1), __ATOMIC_RELEASE);
         FTT_ROWS_ADD(6, _out_t);
     };
     for (int64_t step = 0; step < steps; ++step) {
@@ -430,8 +471,24 @@ inline bool hmx_rows_run(SourceAt source_at, const unsigned char *base, const un
     hmx_call c{base, (base_b ? 2 : 1) * rows / q8_0_panel_rows, K, k_tiles, M, row_tiles, out_stride, sources, out, vtcm,
                config, uint32_t(config + activation_bytes), 0, 0, base_b, base_b ? glu_gate : nullptr, panel_out};
     parallel_for(row_tiles * k_tiles, [&c](int64_t begin, int64_t end) {
-        for (int64_t t = begin; t < end; ++t)
+        for (int64_t t = begin; t < end; ++t) {
+            if (((t - begin) & 7) == 0 && t + 8 < end) {  // the row pieces of the next eight tiles into L2
+                const int64_t ahead = t + 8, rt = ahead / c.k_tiles, kt = ahead % c.k_tiles;
+                const int64_t r0 = rt * 32, rows = c.rows - r0 < 32 ? c.rows - r0 : 32;
+                const int64_t width = (c.k_tiles - kt < 8 ? c.k_tiles - kt : 8) * 128;
+                if (rows > 1) {
+                    const auto *first = reinterpret_cast<const char *>(c.row_source[r0]);
+                    const int64_t stride = reinterpret_cast<const char *>(c.row_source[r0 + 1]) - first;
+                    bool even = stride > 0;
+                    for (int64_t r = 2; even && r < rows; ++r)
+                        even = reinterpret_cast<const char *>(c.row_source[r0 + r]) - first == r * stride;
+                    if (even)
+                        Q6_l2fetch_AP(const_cast<float *>(c.row_source[r0] + kt * 32),
+                                      (uint64_t(stride) << 32) | (uint64_t(width) << 16) | uint64_t(rows));
+                }
+            }
             hmx_pack_tile(c, t / c.k_tiles, t % c.k_tiles, c.vtcm + c.activation_offset + t * hmx_tile_bytes);
+        }
     });
     FTT_ROWS_MARK(1);
     hmx_pipeline pipe{&c, slots, {}, {}, chunk_pairs, {}, {},

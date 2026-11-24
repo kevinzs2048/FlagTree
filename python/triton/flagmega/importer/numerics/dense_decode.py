@@ -31,6 +31,8 @@ class DenseDecodeNumerics:
     activation_quantization: str | None = None
     #: Rounding of the GDN gate (b/a) projection inputs; None: as the projections.
     gate_activation_quantization: str | None = None
+    #: Rounding of the logits (head) projection input; None: as the projections.
+    head_activation_quantization: str | None = None
     #: KV cache element; K and V round to it when stored (decode Q keeps its type).
     kv_cache: str = "bfloat16"
     #: GDN convolution state and activations.
@@ -43,13 +45,18 @@ class DenseDecodeNumerics:
             DType(self.projection_output)
         if DType(self.kv_cache) not in {DType.BFLOAT16, DType.FLOAT16}:
             raise ValueError("The KV cache element must be bfloat16 or float16.")
-        for quantization in (self.activation_quantization, self.gate_activation_quantization):
+        for quantization in (self.activation_quantization, self.gate_activation_quantization,
+                             self.head_activation_quantization):
             if quantization is not None and quantization not in NATIVE_ACTIVATION_QUANTIZATIONS:
                 raise ValueError(f"Unknown activation quantization {quantization!r}.")
 
     @property
     def gate_quantization(self) -> str | None:
         return self.gate_activation_quantization or self.activation_quantization
+
+    @property
+    def head_quantization(self) -> str | None:
+        return self.head_activation_quantization or self.activation_quantization
 
 
 #: FlagMega's existing GPU decode numerics (the default).
@@ -68,7 +75,8 @@ HEXAGON_V73_DECODE = DenseDecodeNumerics(
 )
 
 #: Hexagon v73 prefill chunks: the decode profile with FP16 matrix-unit (HMX)
-#: projections; the per-token GDN gate projections keep the decode rounding.
+#: projections; the per-token GDN gate projections and the head of a chunk's
+#: last row (last_logits) keep the decode rounding.
 HEXAGON_V73_PREFILL = DenseDecodeNumerics(
     "hexagon-v73-prefill",
     hidden="float32",
@@ -76,6 +84,7 @@ HEXAGON_V73_PREFILL = DenseDecodeNumerics(
     projection_output="float32",
     activation_quantization="fp16_hmx",
     gate_activation_quantization="int16_block32",
+    head_activation_quantization="int16_block32",
     kv_cache="float16",
     convolution_state="float32",
 )

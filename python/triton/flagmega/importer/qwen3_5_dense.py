@@ -94,13 +94,15 @@ class Qwen35DenseConfig(Qwen35LayerConfig):
 class Qwen35DenseImporter:
 
     def __init__(self, checkpoint, *, revision=None, layers=None, block_size=256, num_blocks=16, numerics=None,
-                 part=None, execution_phase="decode", num_tokens=1):
+                 part=None, execution_phase="decode", num_tokens=1, last_logits=False):
         """``part`` splits the decoder into pipelined modules, e.g. when one
         device context cannot map every weight: ``"prefix"`` embeds the token
         and runs ``layers``, returning the hidden state; ``"middle"`` takes a
         hidden state and returns one; ``"suffix"`` takes the hidden state,
         runs ``layers`` and produces logits. Each part owns the recurrent and
-        KV state of its own layers."""
+        KV state of its own layers. ``last_logits`` (a prefill module that ends
+        in logits): the head runs on the chunk's last row only, so a prompt's
+        last chunk gives its next-token logits."""
         if part not in (None, 'prefix', 'middle', 'suffix'):
             raise ImporterError("Dense Qwen3.5 part must be None, 'prefix', 'middle' or 'suffix'.")
         if execution_phase not in ('decode', 'prefill'):
@@ -109,8 +111,12 @@ class Qwen35DenseImporter:
             raise ImporterError('Dense Qwen3.5 decode takes one token per call; prefill takes num_tokens >= 1.')
         # Prefill: num_tokens consecutive tokens per call (a chunk of the
         # prompt). Every token of the chunk flows through to the logits (no
-        # runtime slice); the caller samples from the chunk's last row.
+        # runtime slice; the caller samples from the chunk's last row), or,
+        # with last_logits, only the last row (its index is a module input).
         self.execution_phase, self.num_tokens = execution_phase, num_tokens
+        if last_logits and (execution_phase != 'prefill' or part not in (None, 'suffix')):
+            raise ImporterError('Dense Qwen3.5 last_logits applies to a prefill module that ends in logits.')
+        self.last_logits = bool(last_logits)
         self.part = part
         self.checkpoint = checkpoint_from_path(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
         self.numerics = numerics if isinstance(numerics, DenseDecodeNumerics) else dense_decode_numerics(numerics)
@@ -162,7 +168,7 @@ class Qwen35DenseImporter:
                 return self.weight(key, info.storage_type, key=key, source=info.source, id='w_' + key.replace('.', '_'),
                                    metadata={} if group is None else {'rdata_group': group})
 
-            def project(self, value, weights, infos, key, *, name, output_dtype=None):
+            def project(self, value, weights, infos, key, *, name, output_dtype=None, activation_quantization=None):
                 encoding = infos[key].quant_type
                 output_dtype = output_dtype or numerics.projection_output
                 if encoding is None:
@@ -172,7 +178,7 @@ class Qwen35DenseImporter:
                 scale = F.builtin.splat_const(tensor_type('float32', ((n + 127) // 128, (k + 127) // 128)), 1.0)
                 return F.math.block_scaled_matmul(value, weights[key], scale, weight_block_n=128, weight_block_k=128,
                                                   weight_encoding=encoding, output_data_type=output_dtype,
-                                                  **quantization, name=name)
+                                                  **({'activation_quantization': activation_quantization} if activation_quantization else quantization), name=name)
 
             def linear_attention(self, value, state, layer_id, weights, infos, name):
                 p = lambda key, x=value: self.project(x, weights, infos, 'linear_attn.' + key + '.weight', name=name +
@@ -285,6 +291,9 @@ class Qwen35DenseImporter:
                 entry_gdn = gdn = self.input('gated_delta_net_state', importer.gdn_config.ref_type, id='gdn_state')
                 entry_paged = paged = self.input('paged_attention_state', importer.paged_config.ref_type,
                                                  id='paged_state')
+                # The chunk's last row index (num_tokens - 1, written once by the runtime).
+                last_row = self.input('last_row', tensor_type('int32', (1, )), id='last_row') \
+                    if importer.last_logits and importer.num_tokens > 1 else None
                 if importer.part in (None, 'prefix'):
                     embedding = self.weight_at(emb_key, emb_info.shape)
                     attrs = {} if emb_info.quant_type is None else {'weight_encoding': emb_info.quant_type}
@@ -332,13 +341,17 @@ class Qwen35DenseImporter:
                     embedding = self.weight_at(emb_key, emb_info.shape)
                 norm = self.weight_at(importer.model_prefix + 'norm.weight', (c.hidden_size, ))
                 hidden = rms_norm(hidden, norm, c.epsilon, name='final_norm', output_dtype=numerics.normalized)
+                if importer.last_logits and importer.num_tokens > 1:
+                    # The chunk's last row: a gather at the last_row input's index.
+                    hidden = F.nn.embedding(last_row, hidden, name='last_row_hidden')
                 lm_key = 'lm_head.weight' if 'lm_head.weight' in importer.checkpoint.keys else emb_key
                 lm_info = importer.info(lm_key, (c.vocab_size, c.hidden_size))
                 head = embedding if lm_key == emb_key else self.weight_at(lm_key, lm_info.shape)
                 logits = self.project(hidden, {lm_key: head}, {lm_key: lm_info}, lm_key, name='logits',
-                                      output_dtype='float32')
+                                      output_dtype='float32', activation_quantization=numerics.head_quantization)
                 token = F.nn.greedy_sample(logits, name='next_token')
-                self.function('main', (ids, entry_gdn, entry_paged), (logits, token, gdn, paged))
+                inputs = (ids, entry_gdn, entry_paged) + ((last_row, ) if last_row is not None else ())
+                self.function('main', inputs, (logits, token, gdn, paged))
 
         metadata = {
             'architecture': 'Qwen3_5ForConditionalGeneration', 'model_type': 'qwen3_5',

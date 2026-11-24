@@ -115,7 +115,7 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
         alignas(128) static float ftt_hvx_b[{{ call.value_heads }}];
         alignas(128) static float ftt_hvx_a[{{ call.value_heads }}];
 {% endif %}
-{% set ftt_wy = call.tokens % 32 == 0 and call.key_dim == 128 and call.value_dim == 128 and call.value_heads <= 32 %}
+{% set ftt_wy = call.tokens > 1 and call.key_dim == 128 and call.value_dim == 128 and call.value_heads <= 32 %}
 {% if ftt_wy %}
         // Blocks of 32 tokens in chunked (WY) form on HMX when the rows are
         // dense and FP32 (checked once): the gates of every token first.
@@ -139,7 +139,7 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
         alignas(128) static float ftt_rows_b[{{ call.tokens * call.value_heads }}];
         alignas(128) static float ftt_rows_a[{{ call.tokens * call.value_heads }}];
         bool ftt_gate_rows = true;
-{% if call.tokens % 32 == 0 %}
+{% if call.tokens > 1 %}
         // A prefill chunk: both gate projections on HMX (FP16 tiles, as the
         // chunk's other projections); the int16 batches below otherwise.
         const bool ftt_hmx_gates = ftt::hexagon::q8_0_hmx_rows_pair<{{ call.projection_dim }}, {{ call.tokens }}>(
@@ -161,7 +161,7 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
             [&](ftt::dim_t value_head) -> bool { return value_head < {{ call.value_heads }}LL; }, {{ call.value_heads }}LL,
             ftt_rows_b + {{ ftt_first * call.value_heads }}LL, ftt_rows_a + {{ ftt_first * call.value_heads }}LL);
 {% endfor %}
-{% if call.tokens % 32 == 0 %}
+{% if call.tokens > 1 %}
         }
 {% endif %}
 {% endif %}

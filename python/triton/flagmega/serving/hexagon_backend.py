@@ -84,9 +84,10 @@ class HexagonPart:
         entry = module.function_map[module.entry]
         # One participant: a distributed value is its whole tensor.
         parameter_types = [_local_type(module.node_map[p].type) for p in entry.parameters]
-        host, position, self.capacity = {}, 0, None
+        host, position, self.capacity, ref_names = {}, 0, None, []
         for value_type in parameter_types:
-            if isinstance(value_type, RefType):
+            is_state = isinstance(value_type, RefType)
+            if is_state:
                 paged = None
                 if value_type.name == "paged_attention_kv_cache":
                     config = paged_attention_state_config_from_type(value_type)
@@ -97,6 +98,8 @@ class HexagonPart:
                 tensors = [torch.zeros(tuple(d.fixed_value for d in value_type.shape), dtype=dtype)]
             for tensor in tensors:
                 host[signature[position]] = tensor
+                if is_state:
+                    ref_names.append(signature[position])
                 position += 1
         # States are updated in place; the remaining outputs are the results.
         outputs = [t for t in (_local_type(module.node_map[v].type) for v in entry.outputs)
@@ -109,7 +112,9 @@ class HexagonPart:
                                      dtype=getattr(torch, value_type.dtype.value))
         self.first_name = signature[0]
         self.metadata, self.manifest, self.artifact = module.metadata, manifest, artifact
-        state_names = set(signature[1:position])
+        state_names = set(ref_names)
+        if "last_row" in host:  # a last_logits prefill suffix: the head reads this row of the chunk
+            host["last_row"].fill_(int(module.metadata.get("tokens_per_call", 1)) - 1)
         if shared_states is not None:
             if set(shared_states._initial) != state_names:
                 raise ValueError(f"{artifact}: its state arguments differ from the part it shares them with.")
@@ -251,6 +256,10 @@ class HexagonPipelineBackend:
         self.prefill_sets = {size: chains[0] for size, chains in sorted(self.prefill_sets.items(), reverse=True)}
         self.prefill_parts = [part for chain in self.prefill_sets.values() for part in chain]
         self.prefill_tokens = max(self.prefill_sets, default=0)
+        # Prefill sets whose last part ends in logits (last_logits): a prompt's
+        # last chunk gives its next-token logits, so every token runs in chunks.
+        self.prefill_logits = bool(self.prefill_sets) and all(
+            len(chain[-1].results) >= 2 for chain in self.prefill_sets.values())
         if self.parts[0].first_name != "input_ids" or any(p.first_name != "hidden" for p in self.parts[1:]):
             raise ValueError("A Hexagon pipeline starts at input_ids and continues with hidden states.")
         self.vocab_size = int(self.parts[-1].metadata["vocab_size"])
@@ -323,7 +332,9 @@ class HexagonPipelineBackend:
         import torch
         value = torch.tensor(tokens, dtype=torch.int32)
         for part in self.prefill_sets[len(tokens)]:
-            value = part.run(value)[0]
+            value, *rest = part.run(value)
+        if self.prefill_logits:
+            self.logits, self.token = value, rest[0]
 
     def prefill(self, tokens):
         """Run a whole prompt from the empty prefix (the engine's batched prefill)."""
@@ -337,13 +348,15 @@ class HexagonPipelineBackend:
             raise ValueError("Context capacity exhausted; reset the conversation")
         done = 0
         # The largest chunks that fit; the last prompt token runs on the decode
-        # parts (its logits are sampled).
+        # parts (its logits are sampled) unless the chunks end in logits.
+        keep = 0 if self.prefill_logits else 1
         for chunk in self.prefill_sets:
-            while len(tokens) - 1 - done >= chunk:
+            while len(tokens) - keep - done >= chunk:
                 self._prefill_chunk(tokens[done:done + chunk])
                 done += chunk
                 self.prefill_chunks += 1
         self.length, self.history = done, tokens[:done]
+        self._has_logits = bool(done) and self.prefill_logits
         for token in tokens[done:]:
             self.append(token)
 

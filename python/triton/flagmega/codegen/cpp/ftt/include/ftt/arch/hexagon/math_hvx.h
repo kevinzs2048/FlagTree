@@ -148,6 +148,15 @@ inline HVX_Vector hvx_log_ge1(HVX_Vector y) {
     return Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(e), hvx_f32(0.693147180559945f)), ln_m);
 }
 
+// *dst = v: a non-temporal whole-line store when dst is 128-byte aligned
+// (output rows written once, read by a later call), a plain store otherwise.
+inline void hvx_store_nt(float *dst, HVX_Vector v) {
+    if (!(reinterpret_cast<uintptr_t>(dst) & 127))
+        Q6_vmem_QRIV_nt(Q6_Q_vcmp_eq_VbVb(v, v), dst, v);
+    else
+        *reinterpret_cast<HVX_UVector *>(dst) = v;
+}
+
 // ftt::to_float(ftt::to_bfloat16(x)) per lane.
 inline HVX_Vector hvx_round_bf16(HVX_Vector x) {
     const HVX_Vector odd = Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(x, 16), Q6_V_vsplat_R(1));

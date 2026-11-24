@@ -33,12 +33,19 @@ inline bool norm_apply_row(const Src *source, const Scale *scale, const Bias *bi
         return false;
     } else {
         const HVX_Vector m = hvx_splat_f32(mean), inv = hvx_splat_f32(inverse_std);
-        for (int64_t i = 0; i < N; i += 32) {
-            const HVX_Vector x = *reinterpret_cast<const HVX_UVector *>(source + i);
-            const HVX_Vector normalized = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vsub_VsfVsf(x, m), inv);
-            const HVX_Vector scaled = Q6_Vsf_vmpy_VsfVsf(normalized, *reinterpret_cast<const HVX_UVector *>(scale + i));
-            *reinterpret_cast<HVX_UVector *>(result + i) =
-                Q6_Vsf_vadd_VsfVsf(scaled, *reinterpret_cast<const HVX_UVector *>(bias + i));
+        // Four vectors per step: loads, arithmetic, then stores (result may
+        // alias source; per lane the same operations).
+        constexpr int64_t G = N % 128 == 0 ? 4 : 1;
+        for (int64_t i = 0; i < N; i += 32 * G) {
+            HVX_Vector x[G], w[G], b[G];
+            for (int64_t j = 0; j < G; ++j) {
+                x[j] = *reinterpret_cast<const HVX_UVector *>(source + i + 32 * j);
+                w[j] = *reinterpret_cast<const HVX_UVector *>(scale + i + 32 * j);
+                b[j] = *reinterpret_cast<const HVX_UVector *>(bias + i + 32 * j);
+            }
+            for (int64_t j = 0; j < G; ++j)
+                x[j] = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vsub_VsfVsf(x[j], m), inv), w[j]), b[j]);
+            for (int64_t j = 0; j < G; ++j) *reinterpret_cast<HVX_UVector *>(result + i + 32 * j) = x[j];
         }
         return true;
     }
