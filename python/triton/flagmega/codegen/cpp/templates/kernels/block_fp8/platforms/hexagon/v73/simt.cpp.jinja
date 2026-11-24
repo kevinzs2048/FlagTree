@@ -18,6 +18,32 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     auto ftt_source_at = [&](ftt::dim_t native_m) { return {{ call.value | cppexpr }}; };
     auto *const ftt_weight = {{ call.weight | cppexpr }};
     auto *const ftt_result = {{ call.result | cppexpr }};
+{% if ftt_rows_kernel == "q8_0_hmx_rows" %}
+    {
+        // A dense row-major FP32 destination (row stride fixed, every column
+        // active; checked once) takes the HMX rows directly.
+        auto ftt_dest_at = [&](ftt::dim_t native_m, ftt::dim_t local_n_offsets) -> ftt::dim_t {
+            return {{ call.destination_offset | cppexpr }}; };
+        static int ftt_direct;  // 0 unchecked, 1 dense, -1 not
+        static ftt::dim_t ftt_direct_stride;
+        if (!ftt_direct) {
+            bool ok = std::is_same_v<std::remove_pointer_t<decltype(ftt_result)>, float>;
+            const ftt::dim_t base = ftt_dest_at(0, 0), stride = ftt_dest_at(1, 0) - base;
+            for (ftt::dim_t native_m = 0; ok && native_m < {{ rows }}LL; ++native_m)
+                for (ftt::dim_t local_n_offsets = 0; ok && local_n_offsets < {{ call.local_n_capacity }}LL; ++local_n_offsets)
+                    ok = ({{ call.n_mask | cppexpr }}) && ftt_dest_at(native_m, local_n_offsets) == base + native_m * stride + local_n_offsets;
+            ftt_direct = ok ? 1 : -1;
+            ftt_direct_stride = stride;
+        }
+        if (ftt_direct > 0 && ftt::hexagon::q8_0_hmx_rows<{{ call.k }}, {{ rows }}>(ftt_source_at,
+                [&](ftt::dim_t local_n_offsets) { const ftt::dim_t native_m = 0; (void)native_m;
+                    return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); },
+                [&](ftt::dim_t local_n_offsets) -> bool { const ftt::dim_t native_m = 0; (void)native_m;
+                    return {{ call.n_mask | cppexpr }}; },
+                {{ call.local_n_capacity }}LL, reinterpret_cast<float *>(ftt_result) + ftt_dest_at(0, 0), ftt_direct_stride))
+            return;
+    }
+{% endif %}
 {% if ftt_hvx %}
     alignas(128) static float ftt_hvx_rows[{{ rows * call.local_n_capacity }}];
     const bool ftt_hvx = ftt::hexagon::{{ ftt_rows_kernel }}<{{ call.k }}, {{ rows }}>(ftt_source_at,

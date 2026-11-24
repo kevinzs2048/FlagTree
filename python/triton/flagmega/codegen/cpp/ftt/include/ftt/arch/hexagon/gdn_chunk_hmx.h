@@ -62,11 +62,7 @@ inline void transpose32(HVX_Vector *r) {
 }
 
 // One deep product over `tiles` activation/weight tile pairs into the accumulator.
-inline void mm(const uint8_t *activation, const uint8_t *weight, unsigned tiles) {
-    const uint32_t range = TILE * tiles - 1;
-    __asm__ __volatile__("{ activation.hf = mxmem(%0, %1):deep\nweight.hf = mxmem(%2, %3) }\n"
-                         :: "r"(activation), "r"(range), "r"(weight), "r"(range) : "memory");
-}
+inline void mm(const uint8_t *activation, const uint8_t *weight, unsigned tiles) { hmx_deep_mm(activation, weight, tiles); }
 
 // A block's inputs, head-major: k, q (normalized, q scaled) and v [head][token][128],
 // log decay and beta [head][token].

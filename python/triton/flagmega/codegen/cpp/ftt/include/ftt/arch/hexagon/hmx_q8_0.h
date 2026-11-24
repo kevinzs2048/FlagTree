@@ -35,6 +35,15 @@ namespace hexagon {
 #endif
 constexpr unsigned hmx_vtcm_bytes = FTT_HEXAGON_HMX_VTCM_BYTES;
 constexpr unsigned hmx_tile_bytes = 2048;  // 32 x 32 FP16
+constexpr unsigned hmx_deep_tiles = 32;    // tile pairs of one deep instruction pair at most
+
+// activation x weight tile pairs [0, tiles) (tiles <= hmx_deep_tiles, both
+// runs contiguous in VTCM) accumulated by one deep instruction pair.
+inline void hmx_deep_mm(const unsigned char *activation, const unsigned char *weight, unsigned tiles) {
+    const uint32_t range = hmx_tile_bytes * tiles - 1;
+    __asm__ __volatile__("{ activation.hf = mxmem(%0, %1):deep\nweight.hf = mxmem(%2, %3) }\n"
+                         :: "r"(activation), "r"(range), "r"(weight), "r"(range) : "memory");
+}
 
 #if defined(FTT_HEXAGON_HMX_DEBUG)
 inline int g_hmx_debug_stop;  // measurement builds: return after this phase (0: run all)
@@ -196,7 +205,9 @@ inline void hmx_produce(hmx_pipeline &pipe, unsigned worker) {
         if (panel + pool_workers < c.panels)
             Q6_l2fetch_AP(const_cast<unsigned char *>(c.base + (panel + pool_workers) * source_bytes), fetch);
         if (index >= pipe.slots) hmx_wait_at_least(&pipe.consumed[worker], index - unsigned(pipe.slots) + 1);
+#if !defined(FTT_HMX_ABLATE) || FTT_HMX_ABLATE != 1
         hmx_dequantize_panel(c, panel, c.vtcm + pipe.slot_offset[worker] + (index % pipe.slots) * panel_bytes);
+#endif
         __atomic_store_n(&pipe.produced[worker], index + 1, __ATOMIC_RELEASE);
     }
 }
@@ -222,10 +233,13 @@ inline void hmx_consume(hmx_pipeline &pipe) {
         const uint32_t weights = pipe.slot_offset[worker] + uint32_t((index % pipe.slots) * panel_bytes);
         for (int64_t rt = 0; rt < c.row_tiles; ++rt) {
             hexkl_micro_hmx_acc_clear_f16();
-            for (int64_t kt = 0; kt < c.k_tiles; ++kt)
-                if (hexkl_micro_hmx_mm_f16(c.vtcm, c.activation_offset + uint32_t((rt * c.k_tiles + kt) * hmx_tile_bytes),
-                                           weights + uint32_t(kt * hmx_tile_bytes)))
-                    __builtin_trap();
+            for (int64_t kt = 0; kt < c.k_tiles; kt += hmx_deep_tiles) {
+                const unsigned tiles = unsigned(c.k_tiles - kt < hmx_deep_tiles ? c.k_tiles - kt : hmx_deep_tiles);
+#if !defined(FTT_HMX_ABLATE) || FTT_HMX_ABLATE != 2
+                hmx_deep_mm(c.vtcm + c.activation_offset + (rt * c.k_tiles + kt) * hmx_tile_bytes,
+                            c.vtcm + weights + kt * hmx_tile_bytes, tiles);
+#endif
+            }
             if (hexkl_micro_hmx_acc_read_f16(c.vtcm, 0, acc)) __builtin_trap();
             if (rt + 1 == c.row_tiles)  // every HMX read of this slot is done
                 __atomic_store_n(&pipe.consumed[worker], index + 1, __ATOMIC_RELEASE);
@@ -246,8 +260,10 @@ inline void hmx_consume(hmx_pipeline &pipe) {
     if (hvx_locked) qurt_hvx_unlock();
 }
 
+// out: row m of the product at out + m * out_stride (default: capacity).
 template <int64_t K, int64_t M, class SourceAt, class RowAt, class Active>
-inline bool q8_0_hmx_rows(SourceAt source_at, RowAt row_at, Active active, int64_t capacity, float *out) {
+inline bool q8_0_hmx_rows(SourceAt source_at, RowAt row_at, Active active, int64_t capacity, float *out,
+                          int64_t out_stride = -1) {
     static_assert(K % 64 == 0, "panel tile pairs");
 #if defined(FTT_HEXAGON_ROWS_PROFILE)
     unsigned long long _rows_t = HAP_perf_get_qtimer_count();
@@ -270,7 +286,7 @@ inline bool q8_0_hmx_rows(SourceAt source_at, RowAt row_at, Active active, int64
     FTT_ROWS_MARK(0);
     const float *sources[M];
     for (int64_t m = 0; m < M; ++m) sources[m] = source_at(m);
-    hmx_call c{base, rows / q8_0_panel_rows, K, k_tiles, M, row_tiles, capacity, sources, out, vtcm,
+    hmx_call c{base, rows / q8_0_panel_rows, K, k_tiles, M, row_tiles, out_stride < 0 ? capacity : out_stride, sources, out, vtcm,
                config, uint32_t(config + activation_bytes), 0, 0};
     parallel_for(row_tiles * k_tiles, [&c](int64_t begin, int64_t end) {
         for (int64_t t = begin; t < end; ++t)
