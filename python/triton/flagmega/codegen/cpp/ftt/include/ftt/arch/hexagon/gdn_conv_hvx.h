@@ -21,7 +21,8 @@ namespace hexagon {
 template <int History, bool CurrentFirst, bool RoundProducts, bool RoundBeforeActivation, class X, class S, class W,
           class R>
 inline bool gdn_conv_decode(const X *x_any, S *state_any, const W *weight_any, R *result_any, int64_t channels,
-                            int64_t channel_stride, int64_t tap_stride) {
+                            int64_t channel_stride, int64_t tap_stride, int64_t tokens = 1, int64_t x_token_stride = 0,
+                            int64_t result_token_stride = 0) {
     using x_t = std::remove_cv_t<X>;
     using s_t = std::remove_cv_t<S>;
     using w_t = std::remove_cv_t<W>;
@@ -36,8 +37,9 @@ inline bool gdn_conv_decode(const X *x_any, S *state_any, const W *weight_any, R
             float *state;
             const float *weight;
             float *result;
-            int64_t channel_stride, tap_stride;
-        } job{x_any, state_any, weight_any, result_any, channel_stride, tap_stride};
+            int64_t channel_stride, tap_stride, tokens, x_stride, r_stride;
+        } job{x_any, state_any, weight_any, result_any, channel_stride, tap_stride, tokens, x_token_stride,
+              result_token_stride};
         parallel_for(channels / 32, [&job](int64_t begin, int64_t end) {
             float history[History][32] __attribute__((aligned(128)));
             float taps[History + 1][32] __attribute__((aligned(128)));
@@ -49,24 +51,28 @@ inline bool gdn_conv_decode(const X *x_any, S *state_any, const W *weight_any, R
                 for (int c = 0; c < 32; ++c)
                     for (int t = 0; t <= History; ++t)
                         taps[t][c] = job.weight[(c0 + c) * job.channel_stride + t * job.tap_stride];
-                const HVX_Vector current = *reinterpret_cast<const HVX_UVector *>(job.x + c0);
-                HVX_Vector acc = Q6_V_vzero();
-                auto term = [&](HVX_Vector value, int tap) {
-                    const HVX_Vector product = Q6_Vsf_vmpy_VsfVsf(value, *reinterpret_cast<const HVX_Vector *>(taps[tap]));
+                HVX_Vector tap[History + 1], past[History];
+                for (int t = 0; t <= History; ++t) tap[t] = *reinterpret_cast<const HVX_Vector *>(taps[t]);
+                for (int h = 0; h < History; ++h) past[h] = *reinterpret_cast<const HVX_Vector *>(history[h]);
+                auto term = [&](HVX_Vector value, int index) {
+                    const HVX_Vector product = Q6_Vsf_vmpy_VsfVsf(value, tap[index]);
                     return RoundProducts ? hvx_round_bf16(product) : product;
                 };
-                if constexpr (CurrentFirst) acc = term(current, History);
-                for (int h = 0; h < History; ++h)
-                    acc = Q6_Vsf_vadd_VsfVsf(acc, term(*reinterpret_cast<const HVX_Vector *>(history[h]), h));
-                if constexpr (!CurrentFirst) acc = Q6_Vsf_vadd_VsfVsf(acc, term(current, History));
-                if constexpr (RoundBeforeActivation) acc = hvx_round_bf16(acc);
-                *reinterpret_cast<HVX_UVector *>(job.result + c0) = hvx_silu(acc);
-                float shifted[32] __attribute__((aligned(128)));
-                *reinterpret_cast<HVX_Vector *>(shifted) = current;
+                for (int64_t token = 0; token < job.tokens; ++token) {
+                    const HVX_Vector current = *reinterpret_cast<const HVX_UVector *>(job.x + token * job.x_stride + c0);
+                    HVX_Vector acc = Q6_V_vzero();
+                    if constexpr (CurrentFirst) acc = term(current, History);
+                    for (int h = 0; h < History; ++h) acc = Q6_Vsf_vadd_VsfVsf(acc, term(past[h], h));
+                    if constexpr (!CurrentFirst) acc = Q6_Vsf_vadd_VsfVsf(acc, term(current, History));
+                    if constexpr (RoundBeforeActivation) acc = hvx_round_bf16(acc);
+                    *reinterpret_cast<HVX_UVector *>(job.result + token * job.r_stride + c0) = hvx_silu(acc);
+                    for (int h = 0; h + 1 < History; ++h) past[h] = past[h + 1];
+                    past[History - 1] = current;
+                }
+                for (int h = 0; h < History; ++h) *reinterpret_cast<HVX_Vector *>(history[h]) = past[h];
                 for (int g = 0; g < 4; ++g) {
                     float *group = job.state + (c0 / 8 + g) * History * 8;
-                    for (int h = 0; h + 1 < History; ++h) memcpy(group + h * 8, &history[h + 1][8 * g], 32);
-                    memcpy(group + (History - 1) * 8, &shifted[8 * g], 32);
+                    for (int h = 0; h < History; ++h) memcpy(group + h * 8, &history[h][8 * g], 32);
                 }
             }
         });
