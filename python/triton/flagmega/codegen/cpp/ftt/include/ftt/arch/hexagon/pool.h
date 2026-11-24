@@ -3,13 +3,16 @@
  */
 #pragma once
 // A row-parallel worker pool for the Hexagon kernels: a job runs as four
-// parts, part 0 on the calling thread and parts 1-3 on resident QuRT threads
-// that sleep on a futex between jobs. If the workers cannot be started, jobs
+// parts, part 0 on the calling thread and parts 1-3 on resident QuRT threads.
+// Between jobs a worker spins for a short while (a decode token issues its
+// jobs back to back) and then sleeps on a futex; the caller wakes sleepers
+// only. If the workers cannot be started, jobs
 // run serially on the caller. Global state is trivial and zero-initialized
 // (static storage): the DSP library has no C++ runtime for guarded dynamic
 // initialization.
 #include <qurt.h>
 #include <stdint.h>
+#include "HAP_perf.h"
 
 namespace ftt {
 namespace hexagon {
@@ -25,6 +28,7 @@ struct pool_state {
     void *context;
     alignas(8) unsigned generation;  // futex word, bumped once per job
     unsigned remaining;
+    unsigned sleeping;               // workers in (or entering) futex_wait
     int started;                     // 0 not tried, 1 running, -1 failed (serial)
     qurt_thread_t threads[pool_workers];
 };
@@ -33,11 +37,21 @@ alignas(8) inline unsigned char g_pool_stacks[pool_workers][pool_stack_bytes];
 
 inline void pool_worker(void *argument) {
     const unsigned part = static_cast<unsigned>(reinterpret_cast<uintptr_t>(argument));
+    constexpr unsigned long long spin_ticks = 3840;  // 200 us of the 19.2 MHz qtimer
     unsigned seen = 0;
     for (;;) {
-        const unsigned now = __atomic_load_n(&g_pool.generation, __ATOMIC_ACQUIRE);
+        unsigned now = __atomic_load_n(&g_pool.generation, __ATOMIC_ACQUIRE);
         if (now == seen) {
+            const unsigned long long start = HAP_perf_get_qtimer_count();
+            while ((now = __atomic_load_n(&g_pool.generation, __ATOMIC_ACQUIRE)) == seen
+                   && HAP_perf_get_qtimer_count() - start < spin_ticks)
+                __asm__ __volatile__("pause(#8)" ::: "memory");
+        }
+        if (now == seen) {
+            // futex_wait returns at once if the job was published meanwhile.
+            __atomic_fetch_add(&g_pool.sleeping, 1u, __ATOMIC_SEQ_CST);
             qurt_futex_wait(&g_pool.generation, static_cast<int>(seen));
+            __atomic_fetch_sub(&g_pool.sleeping, 1u, __ATOMIC_SEQ_CST);
             continue;
         }
         seen = now;
@@ -76,8 +90,9 @@ inline void parallel_parts(part_job job, void *context) {
     g_pool.job = job;
     g_pool.context = context;
     __atomic_store_n(&g_pool.remaining, pool_workers, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_pool.generation, 1u, __ATOMIC_RELEASE);
-    qurt_futex_wake(&g_pool.generation, static_cast<int>(pool_workers));
+    __atomic_fetch_add(&g_pool.generation, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_pool.sleeping, __ATOMIC_SEQ_CST))
+        qurt_futex_wake(&g_pool.generation, static_cast<int>(pool_workers));
     job(context, 0, pool_parts);
     while (__atomic_load_n(&g_pool.remaining, __ATOMIC_ACQUIRE)) __asm__ __volatile__("pause(#16)" ::: "memory");
 }

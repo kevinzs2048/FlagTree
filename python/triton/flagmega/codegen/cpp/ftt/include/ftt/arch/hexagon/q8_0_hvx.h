@@ -167,6 +167,7 @@ static_assert(sizeof(udma_descriptor) == 64, "UDMA descriptor");
 constexpr unsigned udma_in_flight = 3;
 constexpr unsigned udma_ring_size = udma_in_flight + 1;   // a descriptor is reused only after it was waited for
 constexpr unsigned q8_0_chunk_pairs_max = 16;              // 34816-byte chunks at most
+static_assert(q8_0_chunk_pairs_max * q8_0_pair_bytes <= 0xffff, "one UDMA row (16-bit row_size)");
 constexpr unsigned q8_0_slot_bytes = udma_in_flight * q8_0_chunk_pairs_max * q8_0_pair_bytes;
 constexpr unsigned q8_0_vtcm_bytes = 512 * 1024;
 static_assert(pool_parts * q8_0_slot_bytes <= q8_0_vtcm_bytes, "VTCM slots");
@@ -390,29 +391,93 @@ inline unsigned long long g_rows_profile[4][2];
 #define FTT_ROWS_MARK(phase) do { } while (0)
 #endif
 
+// The panel-layout matrix behind a call's rows, or null: rows must be a
+// dense prefix [0, rows) of the capacity, rows % 32 == 0, laid out as one
+// contiguous GGUF Q8_0 matrix that can take (or has) the panel layout.
+inline bool q8_0_can_prepare(const unsigned char *base, int64_t rows, int64_t k) {
+    if (rows <= 0 || rows % q8_0_panel_rows || k <= 0 || k % 64) return false;
+    const q8_0_range *range = q8_0_find(base, rows, k);
+    return !range || (range->panels && range->base == base && range->rows == rows && range->k == k);
+}
+
+template <int64_t K, class RowAt, class Active>
+inline const unsigned char *q8_0_plan(RowAt row_at, Active active, int64_t capacity, int64_t &rows) {
+    if (K % 64) return nullptr;
+    rows = 0;
+    while (rows < capacity && active(rows)) ++rows;
+    for (int64_t n = rows; n < capacity; ++n)
+        if (active(n)) return nullptr;
+    if (rows == 0 || rows % q8_0_panel_rows) return nullptr;
+    const unsigned char *base = row_at(0);
+    for (int64_t n = 1; n < rows; ++n)
+        if (row_at(n) != base + n * q8_0_row_bytes(K)) return nullptr;
+    return q8_0_can_prepare(base, rows, K) ? base : nullptr;
+}
+
+template <int64_t K, class T>
+inline void q8_0_activation(const T *source, const uint32_t *&words, const float *&scales_out) {
+    alignas(128) static int16_t codes[K];
+    alignas(128) static float scales[K / 32];
+    quantize_int16_block32<K>(source, codes, scales);
+    words = reinterpret_cast<const uint32_t *>(codes);
+    scales_out = scales;
+}
+
+// out[n] = row n . source for the rows of one kernel call, on HVX, when
+// q8_0_plan accepts them. Returns false without writing anything otherwise:
+// the caller then runs its scalar path.
 template <int64_t K, class T, class RowAt, class Active>
 inline bool q8_0_rows(const T *source, RowAt row_at, Active active, int64_t capacity, float *out) {
 #if defined(FTT_HEXAGON_ROWS_PROFILE)
     unsigned long long _rows_t = HAP_perf_get_qtimer_count();
 #endif
-    if (K % 64) return false;
-    int64_t rows = 0;
-    while (rows < capacity && active(rows)) ++rows;
-    for (int64_t n = rows; n < capacity; ++n)
-        if (active(n)) return false;
-    if (rows == 0 || rows % q8_0_panel_rows) return false;
-    const unsigned char *base = row_at(0);
-    for (int64_t n = 1; n < rows; ++n)
-        if (row_at(n) != base + n * q8_0_row_bytes(K)) return false;
-    if (!prepare_q8_0(base, rows, K)) return false;
+    int64_t rows;
+    const unsigned char *base = q8_0_plan<K>(row_at, active, capacity, rows);
+    if (!base || !prepare_q8_0(base, rows, K)) return false;
     FTT_ROWS_MARK(0);
-    alignas(128) static int16_t codes[K];
-    alignas(128) static float scales[K / 32];
-    quantize_int16_block32<K>(source, codes, scales);
+    const uint32_t *words;
+    const float *scales;
+    q8_0_activation<K>(source, words, scales);
     FTT_ROWS_MARK(1);
-    q8_0_matvec_job job{base, rows / q8_0_panel_rows, K, reinterpret_cast<const uint32_t *>(codes), scales, out,
-                        q8_0_vtcm()};
+    q8_0_matvec_job job{base, rows / q8_0_panel_rows, K, words, scales, out, q8_0_vtcm()};
     parallel_parts(q8_0_matvec_part, &job);
+    FTT_ROWS_MARK(2);
+    return true;
+}
+
+struct q8_0_matvec_pair_job {
+    q8_0_matvec_job first, second;
+};
+
+inline void q8_0_matvec_pair_part(void *opaque, unsigned part, unsigned parts) {
+    auto &job = *static_cast<q8_0_matvec_pair_job *>(opaque);
+    q8_0_matvec_part(&job.first, part, parts);
+    q8_0_matvec_part(&job.second, part, parts);
+}
+
+// Two equal-shape matrices against one activation (a GLU's gate and up), in
+// one pool job with the activation rounded once. Both take the panel layout
+// or neither does (false: nothing written, nothing rearranged).
+template <int64_t K, class T, class RowAtA, class RowAtB, class Active>
+inline bool q8_0_rows_pair(const T *source, RowAtA a_at, RowAtB b_at, Active active, int64_t capacity, float *out_a,
+                           float *out_b) {
+#if defined(FTT_HEXAGON_ROWS_PROFILE)
+    unsigned long long _rows_t = HAP_perf_get_qtimer_count();
+#endif
+    int64_t rows_a, rows_b;
+    const unsigned char *a = q8_0_plan<K>(a_at, active, capacity, rows_a);
+    const unsigned char *b = q8_0_plan<K>(b_at, active, capacity, rows_b);
+    if (!a || !b || rows_a != rows_b || a == b) return false;
+    if (!prepare_q8_0(a, rows_a, K) || !prepare_q8_0(b, rows_b, K)) __builtin_trap();  // planned as preparable
+    FTT_ROWS_MARK(0);
+    const uint32_t *words;
+    const float *scales;
+    q8_0_activation<K>(source, words, scales);
+    FTT_ROWS_MARK(1);
+    unsigned char *vtcm = q8_0_vtcm();
+    q8_0_matvec_pair_job job{{a, rows_a / q8_0_panel_rows, K, words, scales, out_a, vtcm},
+                             {b, rows_b / q8_0_panel_rows, K, words, scales, out_b, vtcm}};
+    parallel_parts(q8_0_matvec_pair_part, &job);
     FTT_ROWS_MARK(2);
     return true;
 }

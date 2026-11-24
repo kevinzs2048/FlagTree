@@ -19,13 +19,11 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     alignas(128) static float ftt_hvx_gate[{{ call.local_n_capacity }}];
     alignas(128) static float ftt_hvx_up[{{ call.local_n_capacity }}];
     auto ftt_hvx_active = [&](ftt::dim_t local_n_offsets) -> bool { return local_n_offsets < ({{ call.active_n | cppexpr }}); };
-    const bool ftt_hvx = ftt::hexagon::q8_0_rows<{{ call.k }}>(ftt_source,
+    // Gate and up in one HVX job (both take the panel layout, or neither).
+    const bool ftt_hvx = ftt::hexagon::q8_0_rows_pair<{{ call.k }}>(ftt_source,
         [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_gate) + ({{ call.weight_row_offset | cppexpr }}); },
-        ftt_hvx_active, {{ call.local_n_capacity }}LL, ftt_hvx_gate);
-    // The gate matrix is in panel layout from here on: the up matrix must be too.
-    if (ftt_hvx && !ftt::hexagon::q8_0_rows<{{ call.k }}>(ftt_source,
         [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_up) + ({{ call.up_weight_row_offset | cppexpr }}); },
-        ftt_hvx_active, {{ call.local_n_capacity }}LL, ftt_hvx_up)) __builtin_trap();
+        ftt_hvx_active, {{ call.local_n_capacity }}LL, ftt_hvx_gate, ftt_hvx_up);
 {% endif %}
     {{ entry.native_activation(call.activation_quantization | default(none), "ftt_activation", "ftt_source", call.k, "ftt_hvx" if ftt_hvx else none) }}
 {{ entry.parallel_loop("local_n_offsets", call.local_n_capacity) }} {

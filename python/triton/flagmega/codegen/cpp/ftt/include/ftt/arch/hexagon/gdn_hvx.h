@@ -58,8 +58,13 @@ inline void gdn_delta_part(void *opaque, unsigned part, unsigned parts) {
         const auto *qn = kn + vectors;
         const float beta = job.gates[2 * head], decay = job.gates[2 * head + 1];
         const HVX_Vector decay_v = hvx_splat_sf(decay);
+        // The state streams from DDR once per token: prefetch 16 rows ahead.
+        constexpr int64_t ahead = 16;
+        const uint64_t fetch = (uint64_t(KeyDim * 4) << 32) | (uint64_t(KeyDim * 4) << 16) | uint64_t(ahead);
         for (int64_t v = 0; v < job.value_dim; ++v) {
             const int64_t value = head * job.value_dim + v;
+            if (v % ahead == 0 && (head + 1 < last || v + ahead < job.value_dim))
+                Q6_l2fetch_AP(job.state + (value + ahead) * KeyDim, fetch);
             auto *row = reinterpret_cast<HVX_UVector *>(job.state + value * KeyDim);
             HVX_Vector decayed[vectors];
             HVX_Vector recall = Q6_V_vzero();
