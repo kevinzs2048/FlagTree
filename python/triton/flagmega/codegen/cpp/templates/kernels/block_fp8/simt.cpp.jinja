@@ -22,7 +22,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         {{ call.local_n_capacity }}LL, ftt_hvx_rows);
 {% endif %}
     {{ entry.native_activation(call.activation_quantization | default(none), "ftt_activation", "ftt_source", call.k, "ftt_hvx" if ftt_hvx else none) }}
-{{ entry.strided_loop("local_n_offsets", call.local_n_capacity) }} {
+{{ entry.parallel_loop("local_n_offsets", call.local_n_capacity) }} {
         if (!({{ call.n_mask | cppexpr }})) continue;
         const auto *row = reinterpret_cast<const unsigned char *>(ftt_weight)
             + ({{ call.weight_row_offset | cppexpr }});
@@ -30,6 +30,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                                                       "ftt_activation", "row", call.k ~ "LL") }};
         ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, accumulator);
     }
+{{ entry.parallel_loop_end() }}
 }
 {% endif %}
 {% endfor %}

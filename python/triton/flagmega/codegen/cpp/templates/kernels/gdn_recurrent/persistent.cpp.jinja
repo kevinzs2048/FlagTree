@@ -207,11 +207,8 @@ static FTT_DEVICE void {{ call.symbol }}__norm({{ entry.device_signature(call) }
     auto *const ftt_gdn_norm_weight = {{ call.norm_weight | cppexpr }};
     auto *const ftt_gdn_result = {{ call.result | cppexpr }};
     auto *const ftt_gdn_scratch = {{ call.core_scratch | cppexpr }};
-{% if (platform | default("")) == "hexagon" %}
-    ftt::dim_t ftt_rms_head = -1;
-    float ftt_rms = 0.0f;
-{% endif %}
-{{ entry.strided_loop("local_values", call.local_capacity) }} {
+{{ entry.parallel_loop("local_values", call.local_capacity,
+    "ftt::dim_t ftt_rms_head = -1; float ftt_rms = 0.0f;" if (platform | default("")) == "hexagon" else "") }} {
         if (!(local_values < ({{ call.active_values | cppexpr }})) || !({{ call.writer_active | cppexpr }})) continue;
         const ftt::dim_t global_value = {{ call.global_value | cppexpr }};
         const ftt::dim_t head = global_value / {{ call.value_dim }}LL;
@@ -247,6 +244,7 @@ static FTT_DEVICE void {{ call.symbol }}__norm({{ entry.device_signature(call) }
             * ftt::to_float(ftt_gdn_norm_weight[global_value % {{ call.value_dim }}LL])) * activation;
         ftt_gdn_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_gdn_result, output);
     }
+{{ entry.parallel_loop_end() }}
 }
 
 // Publish every complete core coordinate before any owner reads its head.

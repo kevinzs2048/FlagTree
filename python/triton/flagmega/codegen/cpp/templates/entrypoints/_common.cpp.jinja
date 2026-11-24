@@ -68,11 +68,17 @@
 {# A loop whose iterations are independent: on Hexagon (one participant) it
    runs over the worker pool, close it with parallel_loop_end(); elsewhere it
    is the strided loop. #}
-{% macro parallel_loop(induction, capacity) -%}
+{% macro parallel_loop(induction, capacity, prologue="") -%}
 {% if (platform | default("")) == "hexagon" and not (cpp_task_loop | default(false)) %}
     ftt::hexagon::parallel_for({{ capacity }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+{% if prologue %}
+    {{ prologue }}
+{% endif %}
     for (ftt::dim_t {{ induction }} = ftt_begin; {{ induction }} < ftt_end; ++{{ induction }})
 {%- else %}
+{% if prologue %}
+    {{ prologue }}
+{% endif %}
 {{ strided_loop(induction, capacity) }}
 {%- endif %}
 {%- endmacro %}

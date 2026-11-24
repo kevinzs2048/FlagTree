@@ -181,8 +181,13 @@ class HexagonPipelineBackend:
         self.length, self.closed, self._has_logits = 0, False, False
         self.logits = self.token = None
         self.load_ms = (time.perf_counter() - started) * 1000
-        self.prepare_ms = 0.0
         self.recomputed_tokens = 0
+        # The first launch of each library rearranges its weights for the DSP
+        # kernels (once per load): run it here, not in the first request.
+        started = time.perf_counter()
+        self.append(0)
+        self.reset()
+        self.prepare_ms = (time.perf_counter() - started) * 1000
 
     @classmethod
     def load(cls, parts, **kwargs):

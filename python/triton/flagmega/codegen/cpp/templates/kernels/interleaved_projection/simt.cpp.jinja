@@ -25,7 +25,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% endif %}
     {{ entry.native_activation(call.activation_quantization | default(none), "ftt_activation",
         "ftt_source + (" ~ (call.source_row_offset | cppexpr) ~ ")", call.k, "ftt_hvx" if ftt_hvx else none) }}
-{{ entry.strided_loop("interleaved_offsets", call.local_n_capacity) }} {
+{{ entry.parallel_loop("interleaved_offsets", call.local_n_capacity) }} {
         if (!({{ call.n_mask | cppexpr }})) continue;
         const float accumulator = {% if ftt_hvx %}ftt_hvx ? ftt_hvx_rows[interleaved_offsets] : {% endif %}{{ entry.native_dot(call.weight_encoding, none,
             "ftt_activation",
@@ -36,6 +36,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         else
             ftt_result_1[{{ call.destination_1_offset | cppexpr }}] = ftt::store_as(ftt_result_1, accumulator);
     }
+{{ entry.parallel_loop_end() }}
     }
 }
 {% endif %}

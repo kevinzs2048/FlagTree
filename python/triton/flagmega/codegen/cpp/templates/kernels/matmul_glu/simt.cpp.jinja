@@ -28,7 +28,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         ftt_hvx_active, {{ call.local_n_capacity }}LL, ftt_hvx_up)) __builtin_trap();
 {% endif %}
     {{ entry.native_activation(call.activation_quantization | default(none), "ftt_activation", "ftt_source", call.k, "ftt_hvx" if ftt_hvx else none) }}
-{{ entry.strided_loop("local_n_offsets", call.local_n_capacity) }} {
+{{ entry.parallel_loop("local_n_offsets", call.local_n_capacity) }} {
         if (!(local_n_offsets < ({{ call.active_n | cppexpr }}))) continue;
         const auto *gate_row = reinterpret_cast<const unsigned char *>(ftt_gate) + ({{ call.weight_row_offset | cppexpr }});
         const auto *up_row = reinterpret_cast<const unsigned char *>(ftt_up) + ({{ call.up_weight_row_offset | cppexpr }});
@@ -39,6 +39,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         // Native fused GLU has no BF16 boundary between projection and SiLU.
         ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt::silu(gate) * up);
     }
+{{ entry.parallel_loop_end() }}
 }
 {% endif %}
 {% endfor %}

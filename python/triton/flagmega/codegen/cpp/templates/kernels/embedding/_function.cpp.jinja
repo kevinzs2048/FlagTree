@@ -42,7 +42,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         if (!ftt_panels && !ftt::hexagon::pin_q8_0_gguf(ftt_matrix, {{ call.vocab_size }}LL, {{ call.weight_hidden }}LL))
             __builtin_trap();
 {% endif %}
-{{ entry.strided_loop("local_offsets", call.local_capacity) }} {
+{{ entry.parallel_loop("local_offsets", call.local_capacity) }} {
             if (!(local_offsets < ({{ call.active | cppexpr }}))) continue;
             float value = 0.0f;
             if (token_id != {{ call.padding_idx }}LL) {
@@ -70,6 +70,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             if ({{ call.writer_active | cppexpr }})
                 ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, value);
         }
+{{ entry.parallel_loop_end() }}
     }
 }
 {% endif %}
