@@ -139,6 +139,18 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
         alignas(128) static float ftt_rows_b[{{ call.tokens * call.value_heads }}];
         alignas(128) static float ftt_rows_a[{{ call.tokens * call.value_heads }}];
         bool ftt_gate_rows = true;
+{% if call.tokens % 32 == 0 %}
+        // A prefill chunk: both gate projections on HMX (FP16 tiles, as the
+        // chunk's other projections); the int16 batches below otherwise.
+        const bool ftt_hmx_gates = ftt::hexagon::q8_0_hmx_rows_pair<{{ call.projection_dim }}, {{ call.tokens }}>(
+            [&](ftt::dim_t native_m) { const ftt::dim_t gdn_token = native_m;
+                return ftt_gdn_projection_rows + ({{ call.projection_token_offset | cppexpr }}); },
+            [&](ftt::dim_t value_head) { return reinterpret_cast<const unsigned char *>(ftt_gdn_b_weight) + value_head * {{ call.b_weight_row_bytes }}LL; },
+            [&](ftt::dim_t value_head) { return reinterpret_cast<const unsigned char *>(ftt_gdn_a_weight) + value_head * {{ call.a_weight_row_bytes }}LL; },
+            [&](ftt::dim_t value_head) -> bool { return value_head < {{ call.value_heads }}LL; }, {{ call.value_heads }}LL,
+            ftt_rows_b, ftt_rows_a);
+        if (!ftt_hmx_gates) {
+{% endif %}
 {% for ftt_first in range(0, call.tokens, 64) %}
 {% set ftt_count = [64, call.tokens - ftt_first] | min %}
         ftt_gate_rows = ftt_gate_rows && ftt::hexagon::q8_0_rows_pair_m<{{ call.projection_dim }}, {{ ftt_count }}>(
@@ -149,27 +161,85 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
             [&](ftt::dim_t value_head) -> bool { return value_head < {{ call.value_heads }}LL; }, {{ call.value_heads }}LL,
             ftt_rows_b + {{ ftt_first * call.value_heads }}LL, ftt_rows_a + {{ ftt_first * call.value_heads }}LL);
 {% endfor %}
+{% if call.tokens % 32 == 0 %}
+        }
+{% endif %}
 {% endif %}
 {% if ftt_wy and ftt_hvx_gate_rows %}
         // Chunked form with every gate row projected: the tokens' gates are
         // independent, so they run over the worker pool (per element the
         // arithmetic of the per-token loop).
         const bool ftt_pool_gates = ftt_chunked && ftt_gate_rows;
-        if (ftt_pool_gates)
+        if (ftt_pool_gates) {
+            // -exp(A_log) of each head once (gate_compute's expression), and no
+            // exp(log_decay): the chunked form takes the log decay.
+            float ftt_negative_a[{{ call.value_heads }}];
+            for (ftt::dim_t value_head = 0; value_head < {{ call.value_heads }}LL; ++value_head)
+{% if call.gate_math_mode == "accurate" %}
+                ftt_negative_a[value_head] = -expf(ftt::to_float(ftt_gdn_a_log[value_head]));
+{% else %}
+                ftt_negative_a[value_head] = -ftt::exp(ftt::to_float(ftt_gdn_a_log[value_head]));
+{% endif %}
+{% if call.value_heads % 32 == 0 %}
+            // One HVX vector per 32 heads per token: softplus = log(1 + exp(x))
+            // for x <= 20 (x above), beta = sigmoid(b); the bf16 roundings as
+            // the scalar ones, exp / log / sigmoid a few ulp from libm.
+            alignas(128) float ftt_dt[{{ call.value_heads }}];
+            for (ftt::dim_t value_head = 0; value_head < {{ call.value_heads }}LL; ++value_head)
+                ftt_dt[value_head] = ftt::to_float(ftt_gdn_dt_bias[value_head]);
+            alignas(128) float ftt_negative_a_lanes[{{ call.value_heads }}];
+            for (ftt::dim_t value_head = 0; value_head < {{ call.value_heads }}LL; ++value_head)
+                ftt_negative_a_lanes[value_head] = ftt_negative_a[value_head];
+            ftt::hexagon::parallel_for({{ call.tokens }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+                const HVX_Vector twenty = ftt::hexagon::hvx_f32(20.0f), one = ftt::hexagon::hvx_f32(1.0f);
+                for (ftt::dim_t gdn_token = ftt_begin; gdn_token < ftt_end; ++gdn_token)
+                    for (ftt::dim_t ftt_lane = 0; ftt_lane < {{ call.value_heads }}LL; ftt_lane += 32) {
+                        const ftt::dim_t at = gdn_token * {{ call.value_heads }}LL + ftt_lane;
+                        const HVX_Vector b = ftt::hexagon::hvx_round_bf16(*reinterpret_cast<const HVX_Vector *>(ftt_rows_b + at));
+                        const HVX_Vector a = ftt::hexagon::hvx_round_bf16(*reinterpret_cast<const HVX_Vector *>(ftt_rows_a + at));
+                        const HVX_Vector x = Q6_Vsf_vadd_VsfVsf(a, *reinterpret_cast<const HVX_Vector *>(ftt_dt + ftt_lane));
+                        HVX_Vector v[2] = {Q6_Vsf_vmin_VsfVsf(x, twenty), Q6_V_vxor_VV(b, Q6_V_vsplat_R(static_cast<int>(0x80000000u)))};
+                        ftt::hexagon::hvx_exp_n(v);  // exp(min(x, 20)), exp(-b)
+                        HVX_Vector r[1] = {Q6_Vsf_vadd_VsfVsf(one, v[1])};
+                        ftt::hexagon::hvx_reciprocal_n(r);
+                        HVX_Vector beta = r[0];
+{% if call.round_beta %}
+                        beta = ftt::hexagon::hvx_round_bf16(beta);
+{% endif %}
+                        const HVX_Vector softplus = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(x, twenty), x,
+                                                                  ftt::hexagon::hvx_log_ge1(Q6_Vsf_vadd_VsfVsf(one, v[0])));
+                        const HVX_Vector log_decay = Q6_Vsf_vmpy_VsfVsf(*reinterpret_cast<const HVX_Vector *>(ftt_negative_a_lanes + ftt_lane), softplus);
+                        const HVX_VectorPair pair = Q6_W_vshuff_VVR(log_decay, beta, -4);  // beta, log decay per head
+                        float *const dst = ftt_chunk_gates + at * 2;
+                        *reinterpret_cast<HVX_UVector *>(dst) = Q6_V_lo_W(pair);
+                        *reinterpret_cast<HVX_UVector *>(dst + 32) = Q6_V_hi_W(pair);
+                    }
+            });
+{% else %}
             ftt::hexagon::parallel_for({{ call.tokens }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
                 for (ftt::dim_t gdn_token = ftt_begin; gdn_token < ftt_end; ++gdn_token) {
                     const float *const ftt_hvx_b = ftt_rows_b + gdn_token * {{ call.value_heads }}LL;
                     const float *const ftt_hvx_a = ftt_rows_a + gdn_token * {{ call.value_heads }}LL;
                     for (ftt::dim_t value_head = 0; value_head < {{ call.value_heads }}LL; ++value_head) {
-                        float beta = 0.0f, decay = 0.0f, log_decay = 0.0f;
-{{ gate_compute(call, true, ftt_wy) }}
-                        (void)decay;
+                        const float b_projection = ftt::to_float(ftt::to_bfloat16(ftt_hvx_b[value_head]));
+                        const float a_projection = ftt::to_float(ftt::to_bfloat16(ftt_hvx_a[value_head]));
+                        float beta = ftt::sigmoid(b_projection);
+{% if call.round_beta %}
+                        beta = ftt::to_float(ftt::to_bfloat16(beta));
+{% endif %}
+                        const float decay_input = a_projection + ftt::to_float(ftt_gdn_dt_bias[value_head]);
+{% if call.gate_math_mode == "accurate" %}
+                        const float softplus = decay_input > 20.0f ? decay_input : log1pf(expf(decay_input));
+{% else %}
+                        const float softplus = decay_input > 20.0f ? decay_input : ftt::log(1.0f + ftt::exp(decay_input));
+{% endif %}
                         ftt_chunk_gates[(gdn_token * {{ call.value_heads }}LL + value_head) * 2] = beta;
-                        ftt_chunk_gates[(gdn_token * {{ call.value_heads }}LL + value_head) * 2 + 1] = log_decay;
+                        ftt_chunk_gates[(gdn_token * {{ call.value_heads }}LL + value_head) * 2 + 1] = ftt_negative_a[value_head] * softplus;
                     }
                 }
             });
-        else
+{% endif %}
+        } else
 {% endif %}
         for (ftt::dim_t gdn_token = 0; gdn_token < {{ call.tokens }}LL; ++gdn_token) {
             auto *const ftt_gdn_qkv = ftt_gdn_qkv_rows + ({{ call.qkv_token_offset | cppexpr }});

@@ -164,26 +164,41 @@ inline void gdn_norm_gate_rows(float *rows, const float *z, const float *weight,
         }
     return;
 #endif
+    // Rows in groups of R: per row the operations of the single-row form, the
+    // R chains independent (interleaved by the compiler).
+    constexpr int R = 4;
     parallel_for(tokens * heads, [&](int64_t begin, int64_t end) {
-        for (int64_t i = begin; i < end; ++i) {
-            const int64_t t = i / heads, h = i % heads;
-            float *x = rows + t * stride + h * ValueDim;
-            const float *g = z + t * stride + h * ValueDim;
-            HVX_Vector value[vectors];
-            HVX_Vector squares = Q6_V_vzero();
-            for (int k = 0; k < vectors; ++k) {
-                value[k] = *reinterpret_cast<const HVX_UVector *>(x + 32 * k);
-                squares = Q6_Vsf_vadd_VsfVsf(squares, Q6_Vsf_vmpy_VsfVsf(value[k], value[k]));
+        for (int64_t i0 = begin; i0 < end; i0 += R) {
+            const int count = end - i0 < R ? int(end - i0) : R;
+            float *x[R];
+            const float *g[R];
+            for (int r = 0; r < R; ++r) {
+                const int64_t i = i0 + (r < count ? r : 0), t = i / heads, h = i % heads;
+                x[r] = rows + t * stride + h * ValueDim;
+                g[r] = z + t * stride + h * ValueDim;
             }
-            const HVX_Vector inverse_rms = hvx_splat_sf(ftt::rsqrt(hvx_sum_sf(squares) / float(ValueDim) + epsilon));
-            HVX_Vector gate[vectors];
-            for (int k = 0; k < vectors; ++k) gate[k] = *reinterpret_cast<const HVX_UVector *>(g + 32 * k);
+            HVX_Vector value[R][vectors], squares[R];
+            for (int r = 0; r < R; ++r) {
+                squares[r] = Q6_V_vzero();
+                for (int k = 0; k < vectors; ++k) {
+                    value[r][k] = *reinterpret_cast<const HVX_UVector *>(x[r] + 32 * k);
+                    squares[r] = Q6_Vsf_vadd_VsfVsf(squares[r], Q6_Vsf_vmpy_VsfVsf(value[r][k], value[r][k]));
+                }
+            }
+            float sums[R];
+            for (int r = 0; r < R; ++r) sums[r] = hvx_sum_sf(squares[r]);
+            HVX_Vector inverse_rms[R];
+            for (int r = 0; r < R; ++r) inverse_rms[r] = hvx_splat_sf(ftt::rsqrt(sums[r] / float(ValueDim) + epsilon));
+            HVX_Vector gate[R * vectors];
+            for (int r = 0; r < R; ++r)
+                for (int k = 0; k < vectors; ++k) gate[r * vectors + k] = *reinterpret_cast<const HVX_UVector *>(g[r] + 32 * k);
             hvx_silu_n(gate);
-            for (int k = 0; k < vectors; ++k) {
-                const HVX_Vector w = *reinterpret_cast<const HVX_UVector *>(weight + 32 * k);
-                *reinterpret_cast<HVX_UVector *>(x + 32 * k) =
-                    Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(value[k], inverse_rms), w), gate[k]);
-            }
+            for (int r = 0; r < count; ++r)
+                for (int k = 0; k < vectors; ++k) {
+                    const HVX_Vector w = *reinterpret_cast<const HVX_UVector *>(weight + 32 * k);
+                    *reinterpret_cast<HVX_UVector *>(x[r] + 32 * k) = Q6_Vsf_vmpy_VsfVsf(
+                        Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(value[r][k], inverse_rms[r]), w), gate[r * vectors + k]);
+                }
         }
     });
 }

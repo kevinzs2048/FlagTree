@@ -125,6 +125,29 @@ inline void hvx_store_f16(const float *src, _Float16 *dst, long count) {
     }
 }
 
+// log(y) for finite y >= 1: y = 2^e m with m in [sqrt(1/2), sqrt(2)),
+// log m = 2 atanh(s), s = (m - 1) / (m + 1) (|s| <= 0.1716; reciprocal as
+// hvx_reciprocal), atanh by its odd series to s^11 (next term < 1e-11
+// relative). A few ulp from libm.
+inline HVX_Vector hvx_log_ge1(HVX_Vector y) {
+    const HVX_Vector one = hvx_f32(1.0f), two = hvx_f32(2.0f);
+    HVX_Vector e = Q6_Vw_vsub_VwVw(Q6_Vuw_vlsr_VuwR(y, 23), Q6_V_vsplat_R(127));
+    HVX_Vector m = Q6_V_vor_VV(Q6_V_vand_VV(y, Q6_V_vsplat_R(0x007FFFFF)), Q6_V_vsplat_R(0x3F800000));  // [1, 2)
+    const HVX_VectorPred big = Q6_Q_vcmp_gt_VsfVsf(m, hvx_f32(1.41421356f));
+    m = Q6_V_vmux_QVV(big, Q6_Vsf_vmpy_VsfVsf(m, hvx_f32(0.5f)), m);
+    e = Q6_V_vmux_QVV(big, Q6_Vw_vadd_VwVw(e, Q6_V_vsplat_R(1)), e);
+    const HVX_Vector s = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vsub_VsfVsf(m, one), hvx_reciprocal(Q6_Vsf_vadd_VsfVsf(m, one)));
+    const HVX_Vector s2 = Q6_Vsf_vmpy_VsfVsf(s, s);
+    HVX_Vector p = hvx_f32(1.0f / 11.0f);
+    p = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(p, s2), hvx_f32(1.0f / 9.0f));
+    p = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(p, s2), hvx_f32(1.0f / 7.0f));
+    p = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(p, s2), hvx_f32(1.0f / 5.0f));
+    p = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(p, s2), hvx_f32(1.0f / 3.0f));
+    p = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(p, s2), one);
+    const HVX_Vector ln_m = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(two, s), p);
+    return Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(e), hvx_f32(0.693147180559945f)), ln_m);
+}
+
 // ftt::to_float(ftt::to_bfloat16(x)) per lane.
 inline HVX_Vector hvx_round_bf16(HVX_Vector x) {
     const HVX_Vector odd = Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(x, 16), Q6_V_vsplat_R(1));

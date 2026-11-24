@@ -264,6 +264,234 @@ inline void run(const run_args &a) {
     }
 }
 
+
+// ---- phased form: the same per-head operations, HVX phases over the pool ----
+// Per head a VTCM area of HEAD_TILES tiles: [wb 24 | ae 5 | ao 5 | pk 4 | pq 4 |
+// pkt 4 | pktr 4 | ptb 1 | pe 4 | qko 1 | kko 1 | o 4 | supd 16].
+constexpr uint32_t HEAD_TILES = 77;
+inline uint32_t phased_area_bytes(uint32_t config, unsigned heads) {
+    return TILE + config + STATES + heads * HEAD_TILES * TILE;
+}
+struct head_tiles {
+    uint8_t *wb, *ae, *ao, *pk, *pq, *pkt, *pktr, *ptb, *pe, *qko, *kko, *o, *supd;
+};
+inline head_tiles tiles_of(uint8_t *work, unsigned h) {
+    uint8_t *t = work + size_t(h) * HEAD_TILES * TILE;
+    head_tiles r;
+    r.wb = t; t += 24 * TILE;
+    r.ae = t; t += 5 * TILE;
+    r.ao = t; t += 5 * TILE;
+    r.pk = t; t += 4 * TILE;
+    r.pq = t; t += 4 * TILE;
+    r.pkt = t; t += 4 * TILE;
+    r.pktr = t; t += 4 * TILE;
+    r.ptb = t; t += TILE;
+    r.pe = t; t += 4 * TILE;
+    r.qko = t; t += TILE;
+    r.kko = t; t += TILE;
+    r.o = t; t += 4 * TILE;
+    r.supd = t;
+    return r;
+}
+// Per head values carried between phases.
+struct head_gates {
+    alignas(128) float g[C];
+    alignas(128) float bb[C];
+    float glast;
+};
+inline head_gates g_head_gates[MAX_HEADS];
+
+inline const uint16_t *identity_tile() {
+    alignas(128) static uint16_t identity[TILE / 2];
+    static bool ready;
+    if (!ready) {
+        for (unsigned p = 0; p < 16; ++p)
+            for (unsigned c = 0; c < 32; ++c)
+                for (unsigned r = 0; r < 2; ++r) identity[(p * 32 + c) * 2 + r] = (c == 2 * p + r) ? 0x3C00 : 0;
+        ready = true;
+    }
+    return identity;
+}
+
+// Phase A, head h: gates, the state load (first block), packs and transposes.
+inline void phase_gates_packs(const run_args &a, uint8_t *sarea, uint8_t *work, unsigned h) {
+    const block &b = g_block;
+    const head_tiles T = tiles_of(work, h);
+    head_gates &hg = g_head_gates[h];
+    const float *K = b.k + size_t(h) * C * HD, *Q = b.q + size_t(h) * C * HD, *V = b.v + size_t(h) * C * HD;
+    const float *lg = b.log_decay + h * C, *bet = b.beta + h * C;
+    const HVX_Vector floor_arg = hvx_f32(-87.0f);
+    HVX_Vector *S = reinterpret_cast<HVX_Vector *>(sarea + size_t(h) * HD * HD * 4);
+    if (a.first) load_state(a.state + size_t(h) * HD * HD, S);
+    const uint16_t *identity = identity_tile();
+    for (unsigned i = 0; i < TILE / 128; ++i)
+        reinterpret_cast<HVX_Vector *>(T.ae)[i] = reinterpret_cast<const HVX_Vector *>(identity)[i];
+    alignas(128) float gam[C];
+    float sum = 0.0f;
+    for (unsigned t = 0; t < C; ++t) { sum += lg[t]; hg.g[t] = sum; hg.bb[t] = bet[t]; }
+    const HVX_Vector G = *reinterpret_cast<const HVX_Vector *>(hg.g);
+    *reinterpret_cast<HVX_Vector *>(gam) = hvx_exp(Q6_Vsf_vmax_VsfVsf(G, floor_arg));
+    const HVX_Vector Rv = hvx_exp(Q6_Vsf_vmax_VsfVsf(vsub(hvx_f32(hg.g[C - 1]), G), floor_arg));
+    hg.glast = gam[C - 1];
+    for (unsigned d = 0; d < 4; ++d)
+        for (unsigned p = 0; p < 16; ++p) {
+            const unsigned t0 = 2 * p, t1 = t0 + 1;
+            const HVX_Vector k0 = ld(K + t0 * HD + 32 * d), k1 = ld(K + t1 * HD + 32 * d);
+            const HVX_Vector q0 = ld(Q + t0 * HD + 32 * d), q1 = ld(Q + t1 * HD + 32 * d);
+            reinterpret_cast<HVX_Vector *>(T.pk + d * TILE)[p] = pack(k0, k1);
+            reinterpret_cast<HVX_Vector *>(T.pq + d * TILE)[p] = pack(q0, q1);
+            reinterpret_cast<HVX_Vector *>(T.ae + (1 + d) * TILE)[p] =
+                pack(vmul(k0, hvx_f32(-gam[t0])), vmul(k1, hvx_f32(-gam[t1])));
+            reinterpret_cast<HVX_Vector *>(T.ao + d * TILE)[p] =
+                pack(vmul(q0, hvx_f32(gam[t0])), vmul(q1, hvx_f32(gam[t1])));
+        }
+    for (unsigned n = 0; n < 4; ++n)
+        for (unsigned p = 0; p < 16; ++p) {
+            HVX_Vector *w = reinterpret_cast<HVX_Vector *>(T.wb + n * 6 * TILE);
+            w[p] = pack(ld(V + (2 * p) * HD + 32 * n), ld(V + (2 * p + 1) * HD + 32 * n));
+            for (unsigned d = 0; d < 4; ++d) {
+                const unsigned i0 = 32 * d + 2 * p;
+                w[(1 + d) * 16 + p] = pack(S[i0 * NV + n], S[(i0 + 1) * NV + n]);
+            }
+        }
+    for (unsigned d = 0; d < 4; ++d) {
+        HVX_Vector r[32];
+        for (unsigned c = 0; c < C; ++c) r[c] = ld(K + c * HD + 32 * d);
+        transpose32(r);
+        for (unsigned p = 0; p < 16; ++p) {
+            reinterpret_cast<HVX_Vector *>(T.pkt + d * TILE)[p] = pack(r[2 * p], r[2 * p + 1]);
+            reinterpret_cast<HVX_Vector *>(T.pktr + d * TILE)[p] = pack(vmul(r[2 * p], Rv), vmul(r[2 * p + 1], Rv));
+        }
+    }
+}
+
+// Phase C, head h: M . QK^T, A, the forward substitution and diag(b).
+inline void phase_solve(uint8_t *work, unsigned h) {
+    const head_tiles T = tiles_of(work, h);
+    const head_gates &hg = g_head_gates[h];
+    alignas(128) int32_t lanes_b[32];
+    for (int i = 0; i < 32; ++i) lanes_b[i] = i;
+    const HVX_Vector lanes = *reinterpret_cast<const HVX_Vector *>(lanes_b), zero = Q6_V_vzero(),
+                     one = hvx_f32(1.0f), floor_arg = hvx_f32(-87.0f);
+    const HVX_Vector G = *reinterpret_cast<const HVX_Vector *>(hg.g), Bv = *reinterpret_cast<const HVX_Vector *>(hg.bb);
+    alignas(128) float am[C * C];
+    for (unsigned q = 0; q < 16; ++q) {
+        const HVX_VectorPair wq = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(T.qko)[q]);
+        const HVX_VectorPair wk = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(T.kko)[q]);
+        HVX_Vector mq[2];
+        for (unsigned par = 0; par < 2; ++par) {
+            const unsigned t = 2 * q + par;
+            const HVX_Vector x = Q6_Vsf_vmax_VsfVsf(vsub(hvx_f32(hg.g[t]), G), floor_arg);
+            const HVX_Vector m = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(lanes, Q6_V_vsplat_R(t)), zero, hvx_exp(x));
+            mq[par] = vmul(m, par ? Q6_V_hi_W(wq) : Q6_V_lo_W(wq));
+            const HVX_Vector arow = vmul(vmul(m, par ? Q6_V_hi_W(wk) : Q6_V_lo_W(wk)), hvx_f32(hg.bb[t]));
+            *reinterpret_cast<HVX_Vector *>(am + t * C) =
+                Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(lanes, Q6_V_vsplat_R(int(t) - 1)), zero, arow);
+        }
+        reinterpret_cast<HVX_Vector *>(T.ao + 4 * TILE)[q] = pack(mq[0], mq[1]);
+    }
+    HVX_Vector tv[C];
+    for (unsigned t = 0; t < C; ++t) {
+        HVX_Vector r = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(lanes, Q6_V_vsplat_R(t)), one, zero);
+        for (unsigned j = 0; j < t; ++j) r = vsub(r, vmul(hvx_f32(am[t * C + j]), tv[j]));
+        tv[t] = r;
+    }
+    for (unsigned q = 0; q < 16; ++q)
+        reinterpret_cast<HVX_Vector *>(T.ptb)[q] = pack(vmul(tv[2 * q], Bv), vmul(tv[2 * q + 1], Bv));
+}
+
+// Phase E, head h: the output rows and the state update (state store on the last block).
+inline void phase_outputs(const run_args &a, uint8_t *sarea, uint8_t *work, unsigned h) {
+    const head_tiles T = tiles_of(work, h);
+    HVX_Vector *S = reinterpret_cast<HVX_Vector *>(sarea + size_t(h) * HD * HD * 4);
+    for (unsigned n = 0; n < 4; ++n)
+        for (unsigned q = 0; q < 16; ++q) {
+            const HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(T.o + n * TILE)[q]);
+            st(a.out + (2 * q) * a.out_stride + h * HD + 32 * n, Q6_V_lo_W(w));
+            st(a.out + (2 * q + 1) * a.out_stride + h * HD + 32 * n, Q6_V_hi_W(w));
+        }
+    const HVX_Vector gl = hvx_f32(g_head_gates[h].glast);
+    for (unsigned it = 0; it < 4; ++it)
+        for (unsigned n = 0; n < 4; ++n)
+            for (unsigned q = 0; q < 16; ++q) {
+                const HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(T.supd + (it * 4 + n) * TILE)[q]);
+                const unsigned i0 = 32 * it + 2 * q;
+                S[i0 * NV + n] = vadd(vmul(S[i0 * NV + n], gl), Q6_V_lo_W(w));
+                S[(i0 + 1) * NV + n] = vadd(vmul(S[(i0 + 1) * NV + n], gl), Q6_V_hi_W(w));
+            }
+    if (a.last) store_state(S, a.state + size_t(h) * HD * HD);
+}
+
+// HMX phases on the calling thread (HVX and HMX locked meanwhile).
+template <class Body>
+inline void with_hmx(uint8_t *base, uint32_t cfg_offset, Body &&body) {
+    bool hvx_locked = false;
+    if (qurt_hvx_get_lock_val() != QURT_HVX_LOCKED) hvx_locked = !qurt_hvx_lock(QURT_HVX_MODE_128B);
+    if (!hmx_lock()) __builtin_trap();
+    if (hexkl_micro_hmx_setup_acc_read_f16(base, cfg_offset)) __builtin_trap();
+    body();
+    hmx_unlock();
+    if (hvx_locked) qurt_hvx_unlock();
+}
+
+inline void acc_to(uint8_t *base, uint32_t cfg_offset, uint8_t *dst) {
+    if (hexkl_micro_hmx_acc_read_f16(base, cfg_offset, uint32_t(dst - base))) __builtin_trap();
+}
+
+// One block of every head: HVX phases over the pool, HMX phases here.
+inline void run_phased(const run_args &a) {
+    uint8_t *base = a.area, *cfg = base + TILE;
+    uint8_t *sarea = cfg + a.config, *work = sarea + STATES;
+    const uint32_t cfg_offset = uint32_t(cfg - base);
+    const unsigned heads = a.heads;
+    parallel_for(heads, [&](int64_t begin, int64_t end) {
+        for (int64_t h = begin; h < end; ++h) phase_gates_packs(a, sarea, work, unsigned(h));
+    });
+    with_hmx(base, cfg_offset, [&] {
+        for (unsigned h = 0; h < heads; ++h) {
+            const head_tiles T = tiles_of(work, h);
+            hexkl_micro_hmx_acc_clear_f16();
+            mm(T.pq, T.pkt, 4);
+            acc_to(base, cfg_offset, T.qko);
+            hexkl_micro_hmx_acc_clear_f16();
+            mm(T.pk, T.pkt, 4);
+            acc_to(base, cfg_offset, T.kko);
+        }
+    });
+    parallel_for(heads, [&](int64_t begin, int64_t end) {
+        for (int64_t h = begin; h < end; ++h) phase_solve(work, unsigned(h));
+    });
+    with_hmx(base, cfg_offset, [&] {
+        for (unsigned h = 0; h < heads; ++h) {
+            const head_tiles T = tiles_of(work, h);
+            for (unsigned n = 0; n < 4; ++n) {  // E
+                hexkl_micro_hmx_acc_clear_f16();
+                mm(T.ae, T.wb + n * 6 * TILE, 5);
+                acc_to(base, cfg_offset, T.pe + n * TILE);
+            }
+            for (unsigned n = 0; n < 4; ++n) {  // Delta
+                hexkl_micro_hmx_acc_clear_f16();
+                mm(T.ptb, T.pe + n * TILE, 1);
+                acc_to(base, cfg_offset, T.wb + (n * 6 + 5) * TILE);
+            }
+            for (unsigned n = 0; n < 4; ++n) {  // O
+                hexkl_micro_hmx_acc_clear_f16();
+                mm(T.ao, T.wb + (n * 6 + 1) * TILE, 5);
+                acc_to(base, cfg_offset, T.o + n * TILE);
+            }
+            for (unsigned it = 0; it < 4; ++it)  // K^T diag(r) Delta
+                for (unsigned n = 0; n < 4; ++n) {
+                    hexkl_micro_hmx_acc_clear_f16();
+                    mm(T.pktr + it * TILE, T.wb + (n * 6 + 5) * TILE, 1);
+                    acc_to(base, cfg_offset, T.supd + (it * 4 + n) * TILE);
+                }
+        }
+    });
+    parallel_for(heads, [&](int64_t begin, int64_t end) {
+        for (int64_t h = begin; h < end; ++h) phase_outputs(a, sarea, work, unsigned(h));
+    });
+}
+
 }  // namespace gdn_chunk
 
 // The recurrence over `tokens` (a multiple of 32) prefill tokens of a 128 x 128
@@ -279,7 +507,8 @@ inline bool gdn_chunk_rule(const float *qkv, int64_t qkv_stride, float *state, f
     using namespace gdn_chunk;
     if (KeyDim != int(HD) || value_dim != HD || tokens % C || value_heads > MAX_HEADS) return false;
     const uint32_t config = (hexkl_micro_hmx_config_size() + 2047u) & ~2047u;
-    if (area_bytes(config) > hmx_vtcm_bytes) return false;
+    const bool phased = phased_area_bytes(config, unsigned(value_heads)) <= hmx_vtcm_bytes;
+    if (!phased && area_bytes(config) > hmx_vtcm_bytes) return false;
     // One lease for the call: the states stay in VTCM from the first block to the last.
     uint8_t *area = hmx_acquire();
     if (!area) __builtin_trap();  // a configuration error, not a slow path: fail loudly
@@ -327,14 +556,20 @@ inline bool gdn_chunk_rule(const float *qkv, int64_t qkv_stride, float *state, f
         });
         FTT_ROWS_ADD(8, _prep_t);
         FTT_ROWS_TICK(_wy_t);
-        // The block on HMX: this thread, HVX and HMX locked, the pool idle.
-        bool hvx_locked = false;
-        if (qurt_hvx_get_lock_val() != QURT_HVX_LOCKED) hvx_locked = !qurt_hvx_lock(QURT_HVX_MODE_128B);
-        if (!hmx_lock()) __builtin_trap();
-        run({area, config, unsigned(value_heads), state, core + start * core_stride, core_stride,
-             start == 0, start + C >= tokens});
-        hmx_unlock();
-        if (hvx_locked) qurt_hvx_unlock();
+        const run_args args{area, config, unsigned(value_heads), state, core + start * core_stride, core_stride,
+                            start == 0, start + C >= tokens};
+        if (phased) {
+            // The heads' HVX work over the pool, their HMX products here.
+            run_phased(args);
+        } else {
+            // The block on HMX: this thread, HVX and HMX locked, the pool idle.
+            bool hvx_locked = false;
+            if (qurt_hvx_get_lock_val() != QURT_HVX_LOCKED) hvx_locked = !qurt_hvx_lock(QURT_HVX_MODE_128B);
+            if (!hmx_lock()) __builtin_trap();
+            run(args);
+            hmx_unlock();
+            if (hvx_locked) qurt_hvx_unlock();
+        }
         FTT_ROWS_ADD(9, _wy_t);
     }
     hmx_release();
