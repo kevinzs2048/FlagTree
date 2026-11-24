@@ -176,11 +176,13 @@ inline void gdn_norm_gate_rows(float *rows, const float *z, const float *weight,
                 squares = Q6_Vsf_vadd_VsfVsf(squares, Q6_Vsf_vmpy_VsfVsf(value[k], value[k]));
             }
             const HVX_Vector inverse_rms = hvx_splat_sf(ftt::rsqrt(hvx_sum_sf(squares) / float(ValueDim) + epsilon));
+            HVX_Vector gate[vectors];
+            for (int k = 0; k < vectors; ++k) gate[k] = *reinterpret_cast<const HVX_UVector *>(g + 32 * k);
+            hvx_silu_n(gate);
             for (int k = 0; k < vectors; ++k) {
-                const HVX_Vector gate = *reinterpret_cast<const HVX_UVector *>(g + 32 * k);
                 const HVX_Vector w = *reinterpret_cast<const HVX_UVector *>(weight + 32 * k);
                 *reinterpret_cast<HVX_UVector *>(x + 32 * k) =
-                    Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(value[k], inverse_rms), w), hvx_silu(gate));
+                    Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(value[k], inverse_rms), w), gate[k]);
             }
         }
     });

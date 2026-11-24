@@ -58,16 +58,26 @@ inline bool gdn_conv_decode(const X *x_any, S *state_any, const W *weight_any, R
                     const HVX_Vector product = Q6_Vsf_vmpy_VsfVsf(value, tap[index]);
                     return RoundProducts ? hvx_round_bf16(product) : product;
                 };
-                for (int64_t token = 0; token < job.tokens; ++token) {
-                    const HVX_Vector current = *reinterpret_cast<const HVX_UVector *>(job.x + token * job.x_stride + c0);
-                    HVX_Vector acc = Q6_V_vzero();
-                    if constexpr (CurrentFirst) acc = term(current, History);
-                    for (int h = 0; h < History; ++h) acc = Q6_Vsf_vadd_VsfVsf(acc, term(past[h], h));
-                    if constexpr (!CurrentFirst) acc = Q6_Vsf_vadd_VsfVsf(acc, term(current, History));
-                    if constexpr (RoundBeforeActivation) acc = hvx_round_bf16(acc);
-                    *reinterpret_cast<HVX_UVector *>(job.result + token * job.r_stride + c0) = hvx_silu(acc);
-                    for (int h = 0; h + 1 < History; ++h) past[h] = past[h + 1];
-                    past[History - 1] = current;
+                // Four tokens at a time: their activations as independent chains.
+                constexpr int group = 4;
+                for (int64_t token = 0; token < job.tokens; token += group) {
+                    const int count = job.tokens - token < group ? int(job.tokens - token) : group;
+                    HVX_Vector acc[group];
+                    for (int j = 0; j < group; ++j) {
+                        if (j >= count) { acc[j] = Q6_V_vzero(); continue; }
+                        const HVX_Vector current = *reinterpret_cast<const HVX_UVector *>(job.x + (token + j) * job.x_stride + c0);
+                        HVX_Vector sum = Q6_V_vzero();
+                        if constexpr (CurrentFirst) sum = term(current, History);
+                        for (int h = 0; h < History; ++h) sum = Q6_Vsf_vadd_VsfVsf(sum, term(past[h], h));
+                        if constexpr (!CurrentFirst) sum = Q6_Vsf_vadd_VsfVsf(sum, term(current, History));
+                        if constexpr (RoundBeforeActivation) sum = hvx_round_bf16(sum);
+                        acc[j] = sum;
+                        for (int h = 0; h + 1 < History; ++h) past[h] = past[h + 1];
+                        past[History - 1] = current;
+                    }
+                    hvx_silu_n(acc);
+                    for (int j = 0; j < count; ++j)
+                        *reinterpret_cast<HVX_UVector *>(job.result + (token + j) * job.r_stride + c0) = acc[j];
                 }
                 for (int h = 0; h < History; ++h) *reinterpret_cast<HVX_Vector *>(history[h]) = past[h];
                 for (int g = 0; g < 4; ++g) {

@@ -44,6 +44,7 @@
 #include "HAP_compute_res.h"
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdlib.h>
 #include <string.h>
 #include <type_traits>
 
@@ -230,6 +231,24 @@ __attribute__((destructor, used)) static void q8_0_vtcm_unload() {
 }
 
 #define FTT_HEXAGON_Q8_0_VTCM_LEASE 1
+// Scratch rows for the fallback paths of the multi-row projection templates:
+// two slots (one call may need two buffers), shared by every call site and
+// program of the library (one launch runs at a time), allocated when a
+// fallback first runs and grown on demand. Traps when the heap cannot supply it.
+inline float *row_scratch(unsigned slot, size_t floats) {
+    static float *buffers[2];
+    static size_t capacity[2];
+    if (slot > 1) __builtin_trap();
+    if (floats > capacity[slot]) {
+        free(buffers[slot]);
+        void *block = nullptr;
+        if (posix_memalign(&block, 128, floats * sizeof(float))) __builtin_trap();
+        buffers[slot] = static_cast<float *>(block);
+        capacity[slot] = floats;
+    }
+    return buffers[slot];
+}
+
 inline void q8_0_vtcm_release() {
     if (g_q8_0_vtcm.state > 0) HAP_compute_res_release(g_q8_0_vtcm.context);
     g_q8_0_vtcm.state = 0;

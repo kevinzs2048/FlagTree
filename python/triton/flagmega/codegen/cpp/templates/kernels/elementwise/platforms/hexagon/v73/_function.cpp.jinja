@@ -72,18 +72,27 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                           && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
                 // HVX, 32 lanes at a time ({{ "lhs + rhs, exact" if ftt_hvx_add else "lhs * 1 / (1 + exp(-rhs))" }}).
                 ftt::hexagon::parallel_for({{ call.local_capacity // 32 }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+{% if ftt_hvx_add %}
                     for (ftt::dim_t ftt_vector = ftt_begin; ftt_vector < ftt_end; ++ftt_vector) {
                         const HVX_Vector lhs = *reinterpret_cast<const HVX_UVector *>(ftt_lhs + 32 * ftt_vector);
                         const HVX_Vector rhs = *reinterpret_cast<const HVX_UVector *>(ftt_rhs + 32 * ftt_vector);
-{% if ftt_hvx_add %}
-                        const HVX_Vector value = Q6_Vsf_vadd_VsfVsf(lhs, rhs);
-{% else %}
-                        const HVX_Vector negated = Q6_V_vxor_VV(rhs, Q6_V_vsplat_R(static_cast<int>(0x80000000u)));
-                        const HVX_Vector value = Q6_Vsf_vmpy_VsfVsf(lhs, ftt::hexagon::hvx_reciprocal(
-                            Q6_Vsf_vadd_VsfVsf(ftt::hexagon::hvx_f32(1.0f), ftt::hexagon::hvx_exp(negated))));
-{% endif %}
-                        *reinterpret_cast<HVX_UVector *>(ftt_result + 32 * ftt_vector) = value;
+                        *reinterpret_cast<HVX_UVector *>(ftt_result + 32 * ftt_vector) = Q6_Vsf_vadd_VsfVsf(lhs, rhs);
                     }
+{% else %}
+                    // Four vectors at a time (independent chains; per lane hvx_silu's arithmetic).
+                    for (ftt::dim_t ftt_vector = ftt_begin; ftt_vector < ftt_end; ftt_vector += 4) {
+                        const int ftt_count = ftt_end - ftt_vector < 4 ? int(ftt_end - ftt_vector) : 4;
+                        HVX_Vector lhs[4], rhs[4], value[4];
+                        for (int i = 0; i < 4; ++i) {
+                            const ftt::dim_t at = 32 * (ftt_vector + (i < ftt_count ? i : 0));
+                            lhs[i] = *reinterpret_cast<const HVX_UVector *>(ftt_lhs + at);
+                            rhs[i] = *reinterpret_cast<const HVX_UVector *>(ftt_rhs + at);
+                        }
+                        ftt::hexagon::hvx_sigmoid_gate_n(value, lhs, rhs);
+                        for (int i = 0; i < ftt_count; ++i)
+                            *reinterpret_cast<HVX_UVector *>(ftt_result + 32 * (ftt_vector + i)) = value[i];
+                    }
+{% endif %}
                 });
                 return;
             }

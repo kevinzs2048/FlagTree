@@ -59,6 +59,72 @@ inline HVX_Vector hvx_silu(HVX_Vector x) {
     return Q6_Vsf_vmpy_VsfVsf(x, hvx_reciprocal(Q6_Vsf_vadd_VsfVsf(hvx_f32(1.0f), hvx_exp(negated))));
 }
 
+// The forms above, N vectors at a time: per lane the same operations in the
+// same order (bitwise the same results); the N chains are independent, so
+// the compiler interleaves them instead of waiting on each operation's
+// latency.
+template <int N>
+inline void hvx_exp_n(HVX_Vector (&v)[N]) {
+    const HVX_Vector magic = hvx_f32(12582912.0f);  // 1.5 * 2^23
+    HVX_Vector shifted[N], n[N], r[N], p[N];
+    for (int i = 0; i < N; ++i) {
+        v[i] = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(v[i], hvx_f32(-87.0f)), hvx_f32(88.0f));
+        shifted[i] = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(v[i], hvx_f32(1.44269504088896341f)), magic);
+    }
+    for (int i = 0; i < N; ++i) {
+        n[i] = Q6_Vsf_vsub_VsfVsf(shifted[i], magic);
+        r[i] = Q6_Vsf_vsub_VsfVsf(v[i], Q6_Vsf_vmpy_VsfVsf(n[i], hvx_f32(0.693145751953125f)));
+        r[i] = Q6_Vsf_vsub_VsfVsf(r[i], Q6_Vsf_vmpy_VsfVsf(n[i], hvx_f32(1.428606765330187045e-06f)));
+        p[i] = hvx_f32(1.0f / 5040.0f);
+    }
+    static constexpr float c[7] = {1.0f / 720.0f, 1.0f / 120.0f, 1.0f / 24.0f, 1.0f / 6.0f, 0.5f, 1.0f, 1.0f};
+    for (int k = 0; k < 7; ++k)
+        for (int i = 0; i < N; ++i) p[i] = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(p[i], r[i]), hvx_f32(c[k]));
+    for (int i = 0; i < N; ++i) {
+        const HVX_Vector n_int = Q6_Vw_vsub_VwVw(shifted[i], Q6_V_vsplat_R(0x4b400000));
+        v[i] = Q6_Vsf_vmpy_VsfVsf(p[i], Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(n_int, Q6_V_vsplat_R(127)), 23));
+    }
+}
+
+template <int N>
+inline void hvx_reciprocal_n(HVX_Vector (&d)[N]) {
+    HVX_Vector y[N];
+    for (int i = 0; i < N; ++i) y[i] = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(0x7ef311c7), d[i]);
+    for (int step = 0; step < 3; ++step)
+        for (int i = 0; i < N; ++i) y[i] = Q6_Vsf_vmpy_VsfVsf(y[i], Q6_Vsf_vsub_VsfVsf(hvx_f32(2.0f), Q6_Vsf_vmpy_VsfVsf(d[i], y[i])));
+    for (int i = 0; i < N; ++i) d[i] = y[i];
+}
+
+// v[i] = factor[i] * 1 / (1 + exp(-x[i])) (hvx_silu with factor = x).
+template <int N>
+inline void hvx_sigmoid_gate_n(HVX_Vector (&v)[N], const HVX_Vector (&factor)[N], const HVX_Vector (&x)[N]) {
+    HVX_Vector e[N];
+    for (int i = 0; i < N; ++i) e[i] = Q6_V_vxor_VV(x[i], Q6_V_vsplat_R(static_cast<int>(0x80000000u)));
+    hvx_exp_n(e);
+    for (int i = 0; i < N; ++i) e[i] = Q6_Vsf_vadd_VsfVsf(hvx_f32(1.0f), e[i]);
+    hvx_reciprocal_n(e);
+    for (int i = 0; i < N; ++i) v[i] = Q6_Vsf_vmpy_VsfVsf(factor[i], e[i]);
+}
+
+template <int N>
+inline void hvx_silu_n(HVX_Vector (&v)[N]) {
+    const HVX_Vector (&x)[N] = v;
+    HVX_Vector copy[N];
+    for (int i = 0; i < N; ++i) copy[i] = x[i];
+    hvx_sigmoid_gate_n(v, copy, copy);
+}
+
+// dst[i] = (_Float16)src[i] for i < count (a multiple of 64), round to
+// nearest even as the scalar conversion; any alignment.
+inline void hvx_store_f16(const float *src, _Float16 *dst, long count) {
+    for (long i = 0; i < count; i += 64) {
+        const HVX_Vector low = *reinterpret_cast<const HVX_UVector *>(src + i);
+        const HVX_Vector high = *reinterpret_cast<const HVX_UVector *>(src + i + 32);
+        const HVX_VectorPair split = Q6_W_vdeal_VVR(high, low, -4);  // even elements, odd elements
+        *reinterpret_cast<HVX_UVector *>(dst + i) = Q6_Vhf_vcvt_VsfVsf(Q6_V_lo_W(split), Q6_V_hi_W(split));
+    }
+}
+
 // ftt::to_float(ftt::to_bfloat16(x)) per lane.
 inline HVX_Vector hvx_round_bf16(HVX_Vector x) {
     const HVX_Vector odd = Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(x, 16), Q6_V_vsplat_R(1));

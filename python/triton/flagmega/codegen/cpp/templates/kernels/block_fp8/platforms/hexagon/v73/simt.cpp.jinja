@@ -45,7 +45,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     }
 {% endif %}
 {% if ftt_hvx %}
-    alignas(128) static float ftt_hvx_rows[{{ rows * call.local_n_capacity }}];
+    float *const ftt_hvx_rows = ftt::hexagon::row_scratch(0, {{ rows * call.local_n_capacity }}LL);
     const bool ftt_hvx = ftt::hexagon::{{ ftt_rows_kernel }}<{{ call.k }}, {{ rows }}>(ftt_source_at,
         [&](ftt::dim_t local_n_offsets) { const ftt::dim_t native_m = 0; (void)native_m;
             return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); },

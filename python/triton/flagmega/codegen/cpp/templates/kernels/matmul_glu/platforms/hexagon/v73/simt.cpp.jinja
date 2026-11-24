@@ -48,8 +48,8 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     }
 {% endif %}
 {% if ftt_hvx %}
-    alignas(128) static float ftt_hvx_gate[{{ rows * call.local_n_capacity }}];
-    alignas(128) static float ftt_hvx_up[{{ rows * call.local_n_capacity }}];
+    float *const ftt_hvx_gate = ftt::hexagon::row_scratch(0, {{ rows * call.local_n_capacity }}LL);
+    float *const ftt_hvx_up = ftt::hexagon::row_scratch(1, {{ rows * call.local_n_capacity }}LL);
     auto ftt_hvx_active = [&](ftt::dim_t local_n_offsets) -> bool { return local_n_offsets < ({{ call.active_n | cppexpr }}); };
     const bool ftt_hvx = ftt::hexagon::{{ ftt_pair_kernel }}<{{ call.k }}, {{ rows }}>(ftt_source_at,
         [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_gate) + ({{ call.weight_row_offset | cppexpr }}); },

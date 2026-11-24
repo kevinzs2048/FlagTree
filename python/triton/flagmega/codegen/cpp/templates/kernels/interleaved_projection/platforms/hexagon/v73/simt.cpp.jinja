@@ -64,7 +64,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% endif %}
 {% if ftt_hmx %}
     // Every row of the chunk on HMX at once (the weights stream once).
-    alignas(128) static float ftt_hmx_rows[{{ call.local_m * call.local_n_capacity }}];
+    float *const ftt_hmx_rows = ftt::hexagon::row_scratch(1, {{ call.local_m * call.local_n_capacity }}LL);
     const bool ftt_hmx = ftt::hexagon::q8_0_hmx_rows<{{ call.k }}, {{ call.local_m }}>(
         [&](ftt::dim_t interleaved_m) { return ftt_source + ({{ call.source_row_offset | cppexpr }}); },
         [&](ftt::dim_t interleaved_offsets) { const ftt::dim_t interleaved_m = 0; (void)interleaved_m;
