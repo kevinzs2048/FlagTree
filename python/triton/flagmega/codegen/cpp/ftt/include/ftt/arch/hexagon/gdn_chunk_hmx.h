@@ -284,6 +284,7 @@ inline bool gdn_chunk_rule(const float *qkv, int64_t qkv_stride, float *state, f
     uint8_t *area = hmx_acquire();
     if (!area) __builtin_trap();  // a configuration error, not a slow path: fail loudly
     for (int64_t start = 0; start < tokens; start += C) {
+        FTT_ROWS_TICK(_prep_t);
         // Inputs of the block, head-major, on the pool (HMX unlocked: no worker
         // may run HVX under the HMX lock).
         block &b = g_block;
@@ -324,6 +325,8 @@ inline bool gdn_chunk_rule(const float *qkv, int64_t qkv_stride, float *state, f
                 }
             }
         });
+        FTT_ROWS_ADD(8, _prep_t);
+        FTT_ROWS_TICK(_wy_t);
         // The block on HMX: this thread, HVX and HMX locked, the pool idle.
         bool hvx_locked = false;
         if (qurt_hvx_get_lock_val() != QURT_HVX_LOCKED) hvx_locked = !qurt_hvx_lock(QURT_HVX_MODE_128B);
@@ -332,6 +335,7 @@ inline bool gdn_chunk_rule(const float *qkv, int64_t qkv_stride, float *state, f
              start == 0, start + C >= tokens});
         hmx_unlock();
         if (hvx_locked) qurt_hvx_unlock();
+        FTT_ROWS_ADD(9, _wy_t);
     }
     hmx_release();
     return true;

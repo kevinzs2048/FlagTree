@@ -1,3 +1,5 @@
+#include <ftt/arch/hexagon/math_hvx.h>
+#include <type_traits>
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% for call in render_calls %}
 {% if call.family == attention_combine_family|default("paged_attention_combine") and call.variant == "decode" %}
@@ -54,10 +56,20 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             ftt::hexagon::parallel_for({{ call.local_capacity }}LL / ftt_dim, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
                 for (ftt::dim_t row = ftt_begin; row < ftt_end; ++row) {
                     const float sum = ftt::to_float(ftt_partial_sum[ftt_sum_base + row]);
-                    for (ftt::dim_t d = 0; d < ftt_dim; ++d) {
-                        const ftt::dim_t i = row * ftt_dim + d;
-                        ftt_result[ftt_result_base + i] = ftt::store_as(ftt_result,
-                            ftt::to_float(ftt_partial_accumulator[ftt_acc_base + i]) / sum);
+                    if constexpr ({{ "true" if call.head_dim % 32 == 0 else "false" }}
+                                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>
+                                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_partial_accumulator)>>, float>) {
+                        // HVX: acc * (1 / sum) (within an ulp of acc / sum).
+                        const HVX_Vector inverse = ftt::hexagon::hvx_f32(1.0f / sum);
+                        for (ftt::dim_t d = 0; d < ftt_dim; d += 32)
+                            *reinterpret_cast<HVX_UVector *>(ftt_result + ftt_result_base + row * ftt_dim + d) = Q6_Vsf_vmpy_VsfVsf(
+                                *reinterpret_cast<const HVX_UVector *>(ftt_partial_accumulator + ftt_acc_base + row * ftt_dim + d), inverse);
+                    } else {
+                        for (ftt::dim_t d = 0; d < ftt_dim; ++d) {
+                            const ftt::dim_t i = row * ftt_dim + d;
+                            ftt_result[ftt_result_base + i] = ftt::store_as(ftt_result,
+                                ftt::to_float(ftt_partial_accumulator[ftt_acc_base + i]) / sum);
+                        }
                     }
                 }
             });

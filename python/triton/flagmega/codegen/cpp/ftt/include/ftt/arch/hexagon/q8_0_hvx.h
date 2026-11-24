@@ -415,12 +415,12 @@ inline void quantize_int16_block32(const T *source, int16_t *codes, float *scale
 // scalar path.
 #if defined(FTT_HEXAGON_ROWS_PROFILE)
 // Measurement builds only: qtimer ticks and counts of q8_0_rows phases.
-inline unsigned long long g_rows_profile[8][2];
+inline unsigned long long g_rows_profile[12][2];
 #include "HAP_perf.h"
 #define FTT_ROWS_MARK(phase) do { const unsigned long long _now = HAP_perf_get_qtimer_count(); \
     g_rows_profile[phase][0] += _now - _rows_t; g_rows_profile[phase][1] += 1; _rows_t = _now; } while (0)
 #define FTT_ROWS_TICK(var) const unsigned long long var = HAP_perf_get_qtimer_count()
-#define FTT_ROWS_ADD(phase, since) __atomic_fetch_add(&g_rows_profile[phase][0], HAP_perf_get_qtimer_count() - (since), __ATOMIC_RELAXED)
+#define FTT_ROWS_ADD(phase, since) __atomic_fetch_add(&::ftt::hexagon::g_rows_profile[phase][0], HAP_perf_get_qtimer_count() - (since), __ATOMIC_RELAXED)
 #else
 #define FTT_ROWS_MARK(phase) do { } while (0)
 #define FTT_ROWS_TICK(var) do { } while (0)
@@ -596,7 +596,15 @@ inline void q8_0_chunk_rows(const q8_0_matmul_job &job, const unsigned char *buf
 
 inline void q8_0_matmul_part(void *opaque, unsigned part, unsigned parts) {
     const auto &job = *static_cast<const q8_0_matmul_job *>(opaque);
-    const int64_t first = job.panels * part / parts, last = job.panels * (part + 1) / parts;
+    int64_t first = job.panels * part / parts, last = job.panels * (part + 1) / parts;
+    int64_t m_begin = 0, m_end = job.rows;
+    if (job.panels < int64_t(parts)) {  // few panels (e.g. GDN gates): each part takes every panel, some rows
+        first = 0;
+        last = job.panels;
+        m_begin = job.rows * part / parts;
+        m_end = job.rows * (part + 1) / parts;
+        if (m_begin >= m_end) return;
+    }
     if (first >= last) return;
     const int64_t pairs = job.k / 64, panel_bytes = q8_0_row_bytes(job.k) * 32;
     unsigned chunk_pairs = q8_0_chunk_pairs_max;
@@ -614,15 +622,15 @@ inline void q8_0_matmul_part(void *opaque, unsigned part, unsigned parts) {
     for (int64_t u = 0; u < units; ++u) {
         unsigned char *buffer = slots + (u % udma_in_flight) * chunk_bytes;
         udma_wait(pending[u % udma_in_flight]);
-        int64_t m0 = 0;
-        for (; m0 + q8_0_row_group <= job.rows; m0 += q8_0_row_group)
+        int64_t m0 = m_begin;
+        for (; m0 + q8_0_row_group <= m_end; m0 += q8_0_row_group)
             q8_0_chunk_rows<q8_0_row_group>(job, buffer, chunk_pairs, pair, m0, panel_acc, pair == 0);
-        for (; m0 < job.rows; ++m0) q8_0_chunk_rows<1>(job, buffer, chunk_pairs, pair, m0, panel_acc, pair == 0);
+        for (; m0 < m_end; ++m0) q8_0_chunk_rows<1>(job, buffer, chunk_pairs, pair, m0, panel_acc, pair == 0);
         pair += chunk_pairs;
         if (u + udma_in_flight < units)
             pending[u % udma_in_flight] = udma_push(ring, source + (u + udma_in_flight) * chunk_bytes, buffer, chunk_bytes);
         if (pair == pairs) {
-            for (int64_t m = 0; m < job.rows; ++m)
+            for (int64_t m = m_begin; m < m_end; ++m)
                 *reinterpret_cast<HVX_UVector *>(job.out + m * job.out_stride + panel * 32) =
                     *reinterpret_cast<const HVX_Vector *>(panel_acc + m * 32);
             ++panel;
@@ -651,9 +659,11 @@ inline bool q8_0_rows_m(SourceAt source_at, RowAt row_at, Active active, int64_t
     const int16_t *codes;
     const float *scales;
     q8_0_activation_rows<K, M>(codes, scales);
-    for (int64_t m = 0; m < M; ++m)
-        quantize_int16_block32<K>(source_at(m), const_cast<int16_t *>(codes) + m * K,
-                                  const_cast<float *>(scales) + m * (K / 32));
+    parallel_for(M, [&](int64_t begin, int64_t end) {
+        for (int64_t m = begin; m < end; ++m)
+            quantize_int16_block32<K>(source_at(m), const_cast<int16_t *>(codes) + m * K,
+                                      const_cast<float *>(scales) + m * (K / 32));
+    });
     q8_0_matmul_job job{base, rows / q8_0_panel_rows, K, M, capacity, codes, scales, out, vtcm};
     parallel_parts(q8_0_matmul_part, &job);
     return true;
@@ -672,9 +682,11 @@ inline bool q8_0_rows_pair_m(SourceAt source_at, RowAtA a_at, RowAtB b_at, Activ
     const int16_t *codes;
     const float *scales;
     q8_0_activation_rows<K, M>(codes, scales);
-    for (int64_t m = 0; m < M; ++m)
-        quantize_int16_block32<K>(source_at(m), const_cast<int16_t *>(codes) + m * K,
-                                  const_cast<float *>(scales) + m * (K / 32));
+    parallel_for(M, [&](int64_t begin, int64_t end) {
+        for (int64_t m = begin; m < end; ++m)
+            quantize_int16_block32<K>(source_at(m), const_cast<int16_t *>(codes) + m * K,
+                                      const_cast<float *>(scales) + m * (K / 32));
+    });
     struct pair_job {
         q8_0_matmul_job first, second;
     } job{{a, rows_a / q8_0_panel_rows, K, M, capacity, codes, scales, out_a, vtcm},

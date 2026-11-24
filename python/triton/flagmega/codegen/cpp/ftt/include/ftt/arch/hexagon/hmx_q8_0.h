@@ -269,73 +269,79 @@ inline void hmx_produce(hmx_pipeline &pipe, unsigned worker) {
 inline void hmx_consume(hmx_pipeline &pipe) {
     hmx_call &c = *pipe.call;
     const uint64_t panel_bytes = uint64_t(c.k_tiles) * hmx_tile_bytes;
-    const uint32_t acc = c.weight_offset;  // the accumulator tile (see q8_0_hmx_rows)
+    const uint32_t acc = c.weight_offset;  // two accumulator copies (see q8_0_hmx_rows)
     bool hvx_locked = false;
     if (qurt_hvx_get_lock_val() != QURT_HVX_LOCKED) hvx_locked = !qurt_hvx_lock(QURT_HVX_MODE_128B);
     if (!hmx_lock()) __builtin_trap();
     if (hexkl_micro_hmx_setup_acc_read_f16(c.vtcm, 0)) __builtin_trap();
-    for (int64_t panel = 0; panel < c.panels; ++panel) {
+    // Software pipeline over (panel, row tile) steps: step i's products are
+    // issued, then step i - 1's accumulator copy is converted while HMX works.
+    const int64_t steps = c.panels * c.row_tiles;
+    int64_t pending = -1;  // the step whose accumulator copy waits for conversion
+    auto issue = [&](int64_t step) {
+        const int64_t panel = step / c.row_tiles, rt = step % c.row_tiles;
         const unsigned worker = unsigned(panel % pool_workers), index = unsigned(panel / pool_workers);
+        if (rt == 0) {
 #if defined(FTT_HEXAGON_ROWS_PROFILE)
-        const unsigned long long _wait_t = HAP_perf_get_qtimer_count();
+            const unsigned long long _wait_t = HAP_perf_get_qtimer_count();
 #endif
-        hmx_wait_at_least(&pipe.produced[worker], index + 1);
+            hmx_wait_at_least(&pipe.produced[worker], index + 1);
 #if defined(FTT_HEXAGON_ROWS_PROFILE)
-        g_rows_profile[3][0] += HAP_perf_get_qtimer_count() - _wait_t;
-        g_rows_profile[3][1] += 1;
+            g_rows_profile[3][0] += HAP_perf_get_qtimer_count() - _wait_t;
+            g_rows_profile[3][1] += 1;
 #endif
-        const uint32_t weights = pipe.slot_offset[worker] + uint32_t((index % pipe.slots) * panel_bytes);
-        for (int64_t rt = 0; rt < c.row_tiles; ++rt) {
-            FTT_ROWS_TICK(_mm_t);
-            hexkl_micro_hmx_acc_clear_f16();
-            for (int64_t kt = 0; kt < c.k_tiles; kt += hmx_deep_tiles) {
-                const unsigned tiles = unsigned(c.k_tiles - kt < hmx_deep_tiles ? c.k_tiles - kt : hmx_deep_tiles);
-#if !defined(FTT_HMX_ABLATE) || (FTT_HMX_ABLATE != 2 && FTT_HMX_ABLATE != 3)
-                hmx_deep_mm(c.vtcm + c.activation_offset + (rt * c.k_tiles + kt) * hmx_tile_bytes,
-                            c.vtcm + weights + kt * hmx_tile_bytes, tiles);
-#endif
-            }
-            FTT_ROWS_ADD(4, _mm_t);
-            FTT_ROWS_TICK(_rd_t);
-            if (hexkl_micro_hmx_acc_read_f16(c.vtcm, 0, acc)) __builtin_trap();
-            FTT_ROWS_ADD(5, _rd_t);
-            FTT_ROWS_TICK(_out_t);
-            if (rt + 1 == c.row_tiles)  // every HMX read of this slot is done
-                __atomic_store_n(&pipe.consumed[worker], index + 1, __ATOMIC_RELEASE);
-            const auto *result = reinterpret_cast<const HVX_Vector *>(c.vtcm + acc);
-            const int64_t block = c.base_b ? panel >> 1 : panel;
-            float *const row0 = c.panel_out ? c.panel_out[block] : c.out + block * 32;
-            for (int q = 0; q < 16; ++q) {
-                const HVX_VectorPair pair = Q6_Wsf_vcvt_Vhf(result[q]);  // even lanes row 2q, odd 2q + 1
-                for (int r = 0; r < 2; ++r) {
-                    const int64_t row = rt * 32 + 2 * q + r;
-                    if (row >= c.rows) continue;
-                    const HVX_Vector value = r ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair);
-                    float *const dst = row0 + row * c.out_stride;
-                    HVX_Vector result_value = value;
-                    if (c.base_b) {
-                        if (!(panel & 1)) {
-                            reinterpret_cast<HVX_Vector *>(c.glu_gate)[row] = value;
-                            continue;
-                        }
-                        // glu_combine's arithmetic
-                        const HVX_Vector gate = reinterpret_cast<const HVX_Vector *>(c.glu_gate)[row];
-#if defined(FTT_GLU_NO_SILU)  // measurement builds only
-                        result_value = Q6_Vsf_vmpy_VsfVsf(gate, value);
-#else
-                        result_value = Q6_Vsf_vmpy_VsfVsf(hvx_silu(gate), value);
-#endif
-                    }
-                    // A whole aligned 128-byte line is stored without reading it first.
-                    if (!(reinterpret_cast<uintptr_t>(dst) & 127))
-                        *reinterpret_cast<HVX_Vector *>(dst) = result_value;
-                    else
-                        *reinterpret_cast<HVX_UVector *>(dst) = result_value;
-                }
-            }
-            FTT_ROWS_ADD(6, _out_t);
         }
+        const uint32_t weights = pipe.slot_offset[worker] + uint32_t((index % pipe.slots) * panel_bytes);
+        hexkl_micro_hmx_acc_clear_f16();
+        for (int64_t kt = 0; kt < c.k_tiles; kt += hmx_deep_tiles) {
+            const unsigned tiles = unsigned(c.k_tiles - kt < hmx_deep_tiles ? c.k_tiles - kt : hmx_deep_tiles);
+            hmx_deep_mm(c.vtcm + c.activation_offset + (rt * c.k_tiles + kt) * hmx_tile_bytes,
+                        c.vtcm + weights + kt * hmx_tile_bytes, tiles);
+        }
+    };
+    auto read = [&](int64_t step) {
+        const int64_t panel = step / c.row_tiles, rt = step % c.row_tiles;
+        if (hexkl_micro_hmx_acc_read_f16(c.vtcm, 0, acc + uint32_t(step & 1) * hmx_tile_bytes)) __builtin_trap();
+        if (rt + 1 == c.row_tiles)  // every HMX read of this slot is done
+            __atomic_store_n(&pipe.consumed[unsigned(panel % pool_workers)], unsigned(panel / pool_workers) + 1, __ATOMIC_RELEASE);
+    };
+    auto convert = [&](int64_t step) {
+        FTT_ROWS_TICK(_out_t);
+        const int64_t panel = step / c.row_tiles, rt = step % c.row_tiles;
+        const auto *result = reinterpret_cast<const HVX_Vector *>(c.vtcm + acc + uint32_t(step & 1) * hmx_tile_bytes);
+        const int64_t block = c.base_b ? panel >> 1 : panel;
+        float *const row0 = c.panel_out ? c.panel_out[block] : c.out + block * 32;
+        for (int q = 0; q < 16; ++q) {
+            const HVX_VectorPair pair = Q6_Wsf_vcvt_Vhf(result[q]);  // even lanes row 2q, odd 2q + 1
+            for (int r = 0; r < 2; ++r) {
+                const int64_t row = rt * 32 + 2 * q + r;
+                if (row >= c.rows) continue;
+                const HVX_Vector value = r ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair);
+                float *const dst = row0 + row * c.out_stride;
+                HVX_Vector result_value = value;
+                if (c.base_b) {
+                    if (!(panel & 1)) {
+                        reinterpret_cast<HVX_Vector *>(c.glu_gate)[row] = value;
+                        continue;
+                    }
+                    const HVX_Vector gate = reinterpret_cast<const HVX_Vector *>(c.glu_gate)[row];  // glu_combine's arithmetic
+                    result_value = Q6_Vsf_vmpy_VsfVsf(hvx_silu(gate), value);
+                }
+                if (!(reinterpret_cast<uintptr_t>(dst) & 127))
+                    *reinterpret_cast<HVX_Vector *>(dst) = result_value;
+                else
+                    *reinterpret_cast<HVX_UVector *>(dst) = result_value;
+            }
+        }
+        FTT_ROWS_ADD(6, _out_t);
+    };
+    for (int64_t step = 0; step < steps; ++step) {
+        issue(step);
+        if (pending >= 0) convert(pending);
+        read(step);
+        pending = step;
     }
+    if (pending >= 0) convert(pending);
     hmx_unlock();
     if (hvx_locked) qurt_hvx_unlock();
 }
@@ -356,7 +362,7 @@ inline bool hmx_rows_run(SourceAt source_at, const unsigned char *base, const un
     const unsigned chunk_pairs = hmx_chunk_pairs(k_tiles);
     const uint64_t stage_bytes = uint64_t(udma_in_flight) * chunk_pairs * q8_0_pair_bytes;
     // [config][activation tiles][accumulator][UDMA stages][producer rings]
-    const uint64_t fixed = (config + activation_bytes + hmx_tile_bytes + pool_workers * stage_bytes + 2047) & ~uint64_t(2047);
+    const uint64_t fixed = (config + activation_bytes + 2 * hmx_tile_bytes + pool_workers * stage_bytes + 2047) & ~uint64_t(2047);
     if (fixed + pool_workers * panel_bytes > hmx_vtcm_bytes) return false;
     int64_t slots = int64_t((hmx_vtcm_bytes - fixed) / (pool_workers * panel_bytes));
     slots = slots > 4 ? 4 : slots;
@@ -376,7 +382,7 @@ inline bool hmx_rows_run(SourceAt source_at, const unsigned char *base, const un
     FTT_ROWS_MARK(1);
     hmx_pipeline pipe{&c, slots, {}, {}, chunk_pairs, {}, {}};
     for (unsigned w = 0; w < pool_workers; ++w)
-        pipe.stage_offset[w] = uint32_t(config + activation_bytes + hmx_tile_bytes + w * stage_bytes);
+        pipe.stage_offset[w] = uint32_t(config + activation_bytes + 2 * hmx_tile_bytes + w * stage_bytes);
     for (unsigned w = 0; w < pool_workers; ++w)
         pipe.slot_offset[w] = uint32_t(fixed + w * slots * panel_bytes);
     parallel_parts([](void *opaque, unsigned part, unsigned) {
