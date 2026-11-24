@@ -133,12 +133,33 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
         const bool ftt_chunked = ftt_chunk_rows > 0;
         float log_decay = 0.0f;
 {% endif %}
+{% if ftt_hvx_gate_rows %}
+        // The gate projections of every token first: int16 rows on HVX, in
+        // batches of up to 64 tokens (the per-token form when they fail).
+        alignas(128) static float ftt_rows_b[{{ call.tokens * call.value_heads }}];
+        alignas(128) static float ftt_rows_a[{{ call.tokens * call.value_heads }}];
+        bool ftt_gate_rows = true;
+{% for ftt_first in range(0, call.tokens, 64) %}
+{% set ftt_count = [64, call.tokens - ftt_first] | min %}
+        ftt_gate_rows = ftt_gate_rows && ftt::hexagon::q8_0_rows_pair_m<{{ call.projection_dim }}, {{ ftt_count }}>(
+            [&](ftt::dim_t native_m) { const ftt::dim_t gdn_token = {{ ftt_first }}LL + native_m;
+                return ftt_gdn_projection_rows + ({{ call.projection_token_offset | cppexpr }}); },
+            [&](ftt::dim_t value_head) { return reinterpret_cast<const unsigned char *>(ftt_gdn_b_weight) + value_head * {{ call.b_weight_row_bytes }}LL; },
+            [&](ftt::dim_t value_head) { return reinterpret_cast<const unsigned char *>(ftt_gdn_a_weight) + value_head * {{ call.a_weight_row_bytes }}LL; },
+            [&](ftt::dim_t value_head) -> bool { return value_head < {{ call.value_heads }}LL; }, {{ call.value_heads }}LL,
+            ftt_rows_b + {{ ftt_first * call.value_heads }}LL, ftt_rows_a + {{ ftt_first * call.value_heads }}LL);
+{% endfor %}
+{% endif %}
         for (ftt::dim_t gdn_token = 0; gdn_token < {{ call.tokens }}LL; ++gdn_token) {
             auto *const ftt_gdn_qkv = ftt_gdn_qkv_rows + ({{ call.qkv_token_offset | cppexpr }});
             auto *const ftt_gdn_projection_input = ftt_gdn_projection_rows + ({{ call.projection_token_offset | cppexpr }});
 {% if ftt_hvx_gate_rows %}
             auto ftt_hvx_heads = [&](ftt::dim_t value_head) -> bool { return value_head < {{ call.value_heads }}LL; };
-            const bool ftt_hvx_gates = ftt::hexagon::q8_0_rows_pair<{{ call.projection_dim }}>(ftt_gdn_projection_input,
+            if (ftt_gate_rows) {
+                memcpy(ftt_hvx_b, ftt_rows_b + gdn_token * {{ call.value_heads }}LL, sizeof(ftt_hvx_b));
+                memcpy(ftt_hvx_a, ftt_rows_a + gdn_token * {{ call.value_heads }}LL, sizeof(ftt_hvx_a));
+            }
+            const bool ftt_hvx_gates = ftt_gate_rows || ftt::hexagon::q8_0_rows_pair<{{ call.projection_dim }}>(ftt_gdn_projection_input,
                 [&](ftt::dim_t value_head) { return reinterpret_cast<const unsigned char *>(ftt_gdn_b_weight) + value_head * {{ call.b_weight_row_bytes }}LL; },
                 [&](ftt::dim_t value_head) { return reinterpret_cast<const unsigned char *>(ftt_gdn_a_weight) + value_head * {{ call.a_weight_row_bytes }}LL; },
                 ftt_hvx_heads, {{ call.value_heads }}LL, ftt_hvx_b, ftt_hvx_a);

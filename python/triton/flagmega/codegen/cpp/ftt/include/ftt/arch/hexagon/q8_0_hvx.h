@@ -213,8 +213,10 @@ inline void udma_wait(const udma_descriptor *descriptor) {
     }
 }
 
-// This session's VTCM for the matrix-vector slots (acquired once, kept), or
-// null when it cannot be had: the products then read DDR directly.
+// This session's VTCM for the matrix-vector slots (acquired on first use in a
+// call, released at the end of the call by q8_0_vtcm_release so the other
+// sessions of the DSP can lease the whole VTCM), or null when it cannot be
+// had: the products then read DDR directly.
 struct q8_0_vtcm_lease {
     unsigned context;
     int state;  // 0 not tried, 1 acquired, -1 unavailable
@@ -223,6 +225,12 @@ inline q8_0_vtcm_lease g_q8_0_vtcm;
 
 // Release the lease when the library is unloaded (see hmx_q8_0.h).
 __attribute__((destructor, used)) static void q8_0_vtcm_unload() {
+    if (g_q8_0_vtcm.state > 0) HAP_compute_res_release(g_q8_0_vtcm.context);
+    g_q8_0_vtcm.state = 0;
+}
+
+#define FTT_HEXAGON_Q8_0_VTCM_LEASE 1
+inline void q8_0_vtcm_release() {
     if (g_q8_0_vtcm.state > 0) HAP_compute_res_release(g_q8_0_vtcm.context);
     g_q8_0_vtcm.state = 0;
 }
@@ -407,12 +415,16 @@ inline void quantize_int16_block32(const T *source, int16_t *codes, float *scale
 // scalar path.
 #if defined(FTT_HEXAGON_ROWS_PROFILE)
 // Measurement builds only: qtimer ticks and counts of q8_0_rows phases.
-inline unsigned long long g_rows_profile[4][2];
+inline unsigned long long g_rows_profile[8][2];
 #include "HAP_perf.h"
 #define FTT_ROWS_MARK(phase) do { const unsigned long long _now = HAP_perf_get_qtimer_count(); \
     g_rows_profile[phase][0] += _now - _rows_t; g_rows_profile[phase][1] += 1; _rows_t = _now; } while (0)
+#define FTT_ROWS_TICK(var) const unsigned long long var = HAP_perf_get_qtimer_count()
+#define FTT_ROWS_ADD(phase, since) __atomic_fetch_add(&g_rows_profile[phase][0], HAP_perf_get_qtimer_count() - (since), __ATOMIC_RELAXED)
 #else
 #define FTT_ROWS_MARK(phase) do { } while (0)
+#define FTT_ROWS_TICK(var) do { } while (0)
+#define FTT_ROWS_ADD(phase, since) do { } while (0)
 #endif
 
 // The panel-layout matrix behind a call's rows, or null: rows must be a

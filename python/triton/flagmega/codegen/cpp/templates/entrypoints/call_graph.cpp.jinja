@@ -244,6 +244,10 @@ extern "C" int hexagon_forward_buffers(const unsigned char *in, int in_len, unsi
     if (status == 0) status = _ftt_hexagon_power_vote();
     if (status == 0) qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE);
     if (status == 0) status = flagmega_launch(arguments, nullptr);
+#if defined(FTT_HEXAGON_Q8_0_VTCM_LEASE)
+    // Leave the VTCM to the next call (of any session on this DSP).
+    ftt::hexagon::q8_0_vtcm_release();
+#endif
     qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE);
     const unsigned long long elapsed = HAP_perf_get_time_us() - start;
     for (unsigned int i = 0; i < resolved; ++i)

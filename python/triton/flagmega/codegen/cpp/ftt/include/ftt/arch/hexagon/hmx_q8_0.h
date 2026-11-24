@@ -31,7 +31,9 @@ namespace hexagon {
 #if defined(FTT_HEXAGON_HMX)
 
 #ifndef FTT_HEXAGON_HMX_VTCM_BYTES
-#define FTT_HEXAGON_HMX_VTCM_BYTES (4 * 1024 * 1024)
+// The whole v73 VTCM in one page: the decode sessions hold none between
+// calls (q8_0_vtcm_release), and one page has no HMX page-end hazard.
+#define FTT_HEXAGON_HMX_VTCM_BYTES (8 * 1024 * 1024)
 #endif
 constexpr unsigned hmx_vtcm_bytes = FTT_HEXAGON_HMX_VTCM_BYTES;
 constexpr unsigned hmx_tile_bytes = 2048;  // 32 x 32 FP16
@@ -83,6 +85,9 @@ inline void hmx_unlock() { hexkl_micro_hmx_unlock(); }
 // hung the DSP.
 inline unsigned char *hmx_acquire() {
     if (g_hmx.state < 0) return nullptr;
+    // The whole VTCM in one page: give back this session's matrix-vector
+    // lease first (q8_0_vtcm acquires it again when next used).
+    q8_0_vtcm_release();
     if (!g_hmx.powered) {
         // The HMX unit must be powered up before any HMX instruction (as the
         // Hexagon runtime does): unpowered, the matrix instructions hung the DSP.
@@ -171,11 +176,12 @@ inline void hmx_pack_tile(const hmx_call &c, int64_t rt, int64_t kt, unsigned ch
 }
 
 // Panel `panel` (K tiles) -> FP16 HMX weight tiles at `target`.
-inline void hmx_dequantize_panel(const hmx_call &c, int64_t panel, unsigned char *target) {
-    const unsigned char *tiles = hmx_panel_source(c, panel);
+// Tile pairs [first, first + count) of a panel, read from `pairs` (pair
+// `first` at its start), into the panel's FP16 weight tiles at `target`.
+inline void hmx_dequantize_pairs(const unsigned char *pairs, int64_t first, int64_t count, unsigned char *target) {
     auto *dst = reinterpret_cast<HVX_Vector *>(target);
-    for (int64_t pair = 0; pair < c.k_tiles / 2; ++pair) {
-        const auto *vectors = reinterpret_cast<const HVX_UVector *>(tiles + pair * q8_0_pair_bytes);
+    for (int64_t pair = first; pair < first + count; ++pair) {
+        const auto *vectors = reinterpret_cast<const HVX_UVector *>(pairs + (pair - first) * q8_0_pair_bytes);
         const HVX_Vector scales = vectors[16];
         for (int j = 0; j < 2; ++j) {
             // Lanes (2c, 2c + 1) both d[c] of this tile.
@@ -190,6 +196,18 @@ inline void hmx_dequantize_panel(const hmx_call &c, int64_t panel, unsigned char
     }
 }
 
+inline void hmx_dequantize_panel(const hmx_call &c, int64_t panel, unsigned char *target) {
+    hmx_dequantize_pairs(hmx_panel_source(c, panel), 0, c.k_tiles / 2, target);
+}
+
+// Tile pairs per UDMA unit: the largest divisor of the panel's pairs up to
+// q8_0_chunk_pairs_max (one 16-bit UDMA row).
+inline unsigned hmx_chunk_pairs(int64_t k_tiles) {
+    unsigned chunk = q8_0_chunk_pairs_max;
+    while ((k_tiles / 2) % chunk) --chunk;
+    return chunk;
+}
+
 // Producer/consumer per call (the Hexagon runtime's HMX pipeline): pool part 0
 // is the calling thread, which holds HVX and HMX and multiplies the panels in
 // order; parts 1..3 each dequantize every third panel into their own ring of
@@ -198,6 +216,8 @@ struct hmx_pipeline {
     hmx_call *call;
     int64_t slots;  // ring depth per producer
     uint32_t slot_offset[pool_workers];
+    uint32_t stage_offset[pool_workers];  // per producer: udma_in_flight UDMA units
+    unsigned chunk_pairs;
     alignas(64) unsigned produced[pool_workers];
     alignas(64) unsigned consumed[pool_workers];
 };
@@ -206,19 +226,43 @@ inline void hmx_wait_at_least(const unsigned *counter, unsigned value) {
     while (__atomic_load_n(counter, __ATOMIC_ACQUIRE) < value) __asm__ __volatile__("pause(#16)" ::: "memory");
 }
 
+// Producer `worker` (pool part worker + 1): its panels (worker, worker +
+// pool_workers, ...) stream from DDR into its VTCM stage by UDMA, in units of
+// chunk_pairs tile pairs with udma_in_flight units in flight (past L2, as the
+// decode matvec), and are dequantized from there into its ring of slots.
 inline void hmx_produce(hmx_pipeline &pipe, unsigned worker) {
     hmx_call &c = *pipe.call;
+    if (worker >= c.panels) return;
     const uint64_t panel_bytes = uint64_t(c.k_tiles) * hmx_tile_bytes;
-    const uint64_t fetch = (uint64_t(q8_0_pair_bytes) << 32) | (uint64_t(q8_0_pair_bytes) << 16) | uint64_t(c.k_tiles / 2);
-    unsigned index = 0;
-    for (int64_t panel = worker; panel < c.panels; panel += pool_workers, ++index) {
-        if (panel + pool_workers < c.panels)
-            Q6_l2fetch_AP(const_cast<unsigned char *>(hmx_panel_source(c, panel + pool_workers)), fetch);
-        if (index >= pipe.slots) hmx_wait_at_least(&pipe.consumed[worker], index - unsigned(pipe.slots) + 1);
-#if !defined(FTT_HMX_ABLATE) || FTT_HMX_ABLATE != 1
-        hmx_dequantize_panel(c, panel, c.vtcm + pipe.slot_offset[worker] + (index % pipe.slots) * panel_bytes);
+    const unsigned chunk = pipe.chunk_pairs;
+    const uint32_t chunk_bytes = chunk * q8_0_pair_bytes;
+    const int64_t units_per_panel = (c.k_tiles / 2) / chunk;
+    const int64_t panels = (c.panels - worker + pool_workers - 1) / pool_workers;
+    const int64_t total = panels * units_per_panel;
+    udma_ring &ring = g_udma_rings[worker + 1];
+    unsigned char *const stage = c.vtcm + pipe.stage_offset[worker];
+    auto source_of = [&](int64_t unit) {
+        const int64_t panel = worker + (unit / units_per_panel) * pool_workers;
+        return hmx_panel_source(c, panel) + (unit % units_per_panel) * chunk_bytes;
+    };
+    udma_descriptor *pending[udma_in_flight];
+    for (int64_t u = 0; u < total && u < int64_t(udma_in_flight); ++u)
+        pending[u] = udma_push(ring, source_of(u), stage + u * chunk_bytes, chunk_bytes);
+    for (int64_t u = 0; u < total; ++u) {
+        const unsigned index = unsigned(u / units_per_panel);
+        const int64_t part = u % units_per_panel;
+        if (part == 0 && index >= pipe.slots) hmx_wait_at_least(&pipe.consumed[worker], index - unsigned(pipe.slots) + 1);
+        unsigned char *const buffer = stage + (u % udma_in_flight) * chunk_bytes;
+        udma_wait(pending[u % udma_in_flight]);
+#if !defined(FTT_HMX_ABLATE) || (FTT_HMX_ABLATE != 1 && FTT_HMX_ABLATE != 3)
+        FTT_ROWS_TICK(_dq_t);
+        hmx_dequantize_pairs(buffer, part * chunk, chunk,
+                             c.vtcm + pipe.slot_offset[worker] + (index % pipe.slots) * panel_bytes);
+        FTT_ROWS_ADD(7, _dq_t);
 #endif
-        __atomic_store_n(&pipe.produced[worker], index + 1, __ATOMIC_RELEASE);
+        if (u + udma_in_flight < total)
+            pending[u % udma_in_flight] = udma_push(ring, source_of(u + udma_in_flight), buffer, chunk_bytes);
+        if (part == units_per_panel - 1) __atomic_store_n(&pipe.produced[worker], index + 1, __ATOMIC_RELEASE);
     }
 }
 
@@ -242,15 +286,20 @@ inline void hmx_consume(hmx_pipeline &pipe) {
 #endif
         const uint32_t weights = pipe.slot_offset[worker] + uint32_t((index % pipe.slots) * panel_bytes);
         for (int64_t rt = 0; rt < c.row_tiles; ++rt) {
+            FTT_ROWS_TICK(_mm_t);
             hexkl_micro_hmx_acc_clear_f16();
             for (int64_t kt = 0; kt < c.k_tiles; kt += hmx_deep_tiles) {
                 const unsigned tiles = unsigned(c.k_tiles - kt < hmx_deep_tiles ? c.k_tiles - kt : hmx_deep_tiles);
-#if !defined(FTT_HMX_ABLATE) || FTT_HMX_ABLATE != 2
+#if !defined(FTT_HMX_ABLATE) || (FTT_HMX_ABLATE != 2 && FTT_HMX_ABLATE != 3)
                 hmx_deep_mm(c.vtcm + c.activation_offset + (rt * c.k_tiles + kt) * hmx_tile_bytes,
                             c.vtcm + weights + kt * hmx_tile_bytes, tiles);
 #endif
             }
+            FTT_ROWS_ADD(4, _mm_t);
+            FTT_ROWS_TICK(_rd_t);
             if (hexkl_micro_hmx_acc_read_f16(c.vtcm, 0, acc)) __builtin_trap();
+            FTT_ROWS_ADD(5, _rd_t);
+            FTT_ROWS_TICK(_out_t);
             if (rt + 1 == c.row_tiles)  // every HMX read of this slot is done
                 __atomic_store_n(&pipe.consumed[worker], index + 1, __ATOMIC_RELEASE);
             const auto *result = reinterpret_cast<const HVX_Vector *>(c.vtcm + acc);
@@ -262,17 +311,29 @@ inline void hmx_consume(hmx_pipeline &pipe) {
                     const int64_t row = rt * 32 + 2 * q + r;
                     if (row >= c.rows) continue;
                     const HVX_Vector value = r ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair);
-                    if (!c.base_b) {
-                        *reinterpret_cast<HVX_UVector *>(row0 + row * c.out_stride) = value;
-                    } else if (!(panel & 1)) {
-                        reinterpret_cast<HVX_Vector *>(c.glu_gate)[row] = value;
-                    } else {  // glu_combine's arithmetic
+                    float *const dst = row0 + row * c.out_stride;
+                    HVX_Vector result_value = value;
+                    if (c.base_b) {
+                        if (!(panel & 1)) {
+                            reinterpret_cast<HVX_Vector *>(c.glu_gate)[row] = value;
+                            continue;
+                        }
+                        // glu_combine's arithmetic
                         const HVX_Vector gate = reinterpret_cast<const HVX_Vector *>(c.glu_gate)[row];
-                        *reinterpret_cast<HVX_UVector *>(row0 + row * c.out_stride) =
-                            Q6_Vsf_vmpy_VsfVsf(hvx_silu(gate), value);
+#if defined(FTT_GLU_NO_SILU)  // measurement builds only
+                        result_value = Q6_Vsf_vmpy_VsfVsf(gate, value);
+#else
+                        result_value = Q6_Vsf_vmpy_VsfVsf(hvx_silu(gate), value);
+#endif
                     }
+                    // A whole aligned 128-byte line is stored without reading it first.
+                    if (!(reinterpret_cast<uintptr_t>(dst) & 127))
+                        *reinterpret_cast<HVX_Vector *>(dst) = result_value;
+                    else
+                        *reinterpret_cast<HVX_UVector *>(dst) = result_value;
                 }
             }
+            FTT_ROWS_ADD(6, _out_t);
         }
     }
     hmx_unlock();
@@ -292,13 +353,15 @@ inline bool hmx_rows_run(SourceAt source_at, const unsigned char *base, const un
     const uint32_t config = (hexkl_micro_hmx_config_size() + 2047u) & ~2047u;
     const uint64_t activation_bytes = uint64_t(row_tiles) * k_tiles * hmx_tile_bytes;
     const uint64_t panel_bytes = uint64_t(k_tiles) * hmx_tile_bytes;
-    // [config][activation tiles][accumulator][producer rings]
-    const uint64_t fixed = config + activation_bytes + hmx_tile_bytes;
+    const unsigned chunk_pairs = hmx_chunk_pairs(k_tiles);
+    const uint64_t stage_bytes = uint64_t(udma_in_flight) * chunk_pairs * q8_0_pair_bytes;
+    // [config][activation tiles][accumulator][UDMA stages][producer rings]
+    const uint64_t fixed = (config + activation_bytes + hmx_tile_bytes + pool_workers * stage_bytes + 2047) & ~uint64_t(2047);
     if (fixed + pool_workers * panel_bytes > hmx_vtcm_bytes) return false;
     int64_t slots = int64_t((hmx_vtcm_bytes - fixed) / (pool_workers * panel_bytes));
     slots = slots > 4 ? 4 : slots;
     unsigned char *vtcm = hmx_acquire();
-    if (!vtcm) return false;
+    if (!vtcm) __builtin_trap();  // a configuration error, not a slow path: no scalar fallback
     if (!prepare_q8_0(base, rows, K) || (base_b && !prepare_q8_0(base_b, rows, K))) { hmx_release(); return false; }
     FTT_ROWS_MARK(0);
     const float *sources[M];
@@ -311,7 +374,9 @@ inline bool hmx_rows_run(SourceAt source_at, const unsigned char *base, const un
             hmx_pack_tile(c, t / c.k_tiles, t % c.k_tiles, c.vtcm + c.activation_offset + t * hmx_tile_bytes);
     });
     FTT_ROWS_MARK(1);
-    hmx_pipeline pipe{&c, slots, {}, {}, {}};
+    hmx_pipeline pipe{&c, slots, {}, {}, chunk_pairs, {}, {}};
+    for (unsigned w = 0; w < pool_workers; ++w)
+        pipe.stage_offset[w] = uint32_t(config + activation_bytes + hmx_tile_bytes + w * stage_bytes);
     for (unsigned w = 0; w < pool_workers; ++w)
         pipe.slot_offset[w] = uint32_t(fixed + w * slots * panel_bytes);
     parallel_parts([](void *opaque, unsigned part, unsigned) {
