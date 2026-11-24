@@ -11,6 +11,9 @@ from collections.abc import Mapping, Sequence
 from math import prod
 
 from triton.flagmega.codegen.triton.broadcast_renderer import broadcast_to_call
+from triton.flagmega.ir.ops.math._quantized import BLOCK_BYTES as _NATIVE_BLOCK_BYTES
+from triton.flagmega.ir.ops.math._quantized import BLOCK_ELEMENTS as _NATIVE_BLOCK_ELEMENTS
+from triton.flagmega.ir.ops.math._block_scaled import NATIVE_ACTIVATION_QUANTIZATIONS as _NATIVE_QUANTIZATIONS
 from triton.flagmega.codegen.triton.concat_renderer import concat_call
 from triton.flagmega.codegen.triton.delta_rule_block_renderer import delta_rule_block_update_call
 from triton.flagmega.codegen.triton.delta_rule_chunk_renderer import delta_rule_chunk_transfer_call, delta_rule_chunk_fixup_call
@@ -707,9 +710,10 @@ def _embedding_call(raw) -> dict[str, object]:
     encoding = raw.get("semantic_attrs", {}).get("weight_encoding")
     if encoding is not None:
         declared = tuple(raw.get("semantic_attrs", {}).get("output_lanes", ()))
-        if (encoding not in {"IQ4_XS", "Q4_K"} or weight["abi"].get("scalar_dtype") != "uint8"
+        decoded = raw.get("semantic_attrs", {}).get("output_data_type") or "bfloat16"
+        if (encoding not in _NATIVE_BLOCK_BYTES or weight["abi"].get("scalar_dtype") != "uint8"
                 or tuple(weight["abi"].get("scalar_lane_shape", ()))
-                or (result_abi.get("scalar_dtype") != "bfloat16" and not raw.get("semantic_attrs", {}).get("post_ops"))
+                or (result_abi.get("scalar_dtype") != decoded and not raw.get("semantic_attrs", {}).get("post_ops"))
                 or tuple(result_abi.get("scalar_lane_shape", ())) != declared
                 or lanes != prod(declared)):
             raise CodegenError("Native embedding requires scalar UINT8 rows and declared BF16 decoded output lanes.")
@@ -752,16 +756,14 @@ def _embedding_call(raw) -> dict[str, object]:
     if padding_idx is not None and int(padding_idx) < 0:
         padding_idx = int(padding_idx) + _static_shape(weight_abi, "logical_shape")[0]
     encoding = raw.get("semantic_attrs", {}).get("weight_encoding")
-    if encoding not in (None, "IQ4_XS", "Q4_K"):
+    if encoding is not None and encoding not in _NATIVE_BLOCK_BYTES:
         raise CodegenError(f"Unsupported native GGUF embedding encoding {encoding!r}.")
     hidden = _static_shape(weight_abi, "logical_shape")[1]
     if encoding is not None:
-        block_bytes = 136 if encoding == "IQ4_XS" else 144
+        block_bytes = _NATIVE_BLOCK_BYTES[encoding]
         if hidden % block_bytes:
             raise CodegenError("Native GGUF embedding has an incomplete packed row.")
-        hidden = hidden // block_bytes * 256
-    if encoding is not None and hidden % 256:
-        raise CodegenError("Native GGUF quantized embedding requires hidden size divisible by 256.")
+        hidden = hidden // block_bytes * _NATIVE_BLOCK_ELEMENTS[encoding]
     return {
         **producer_post_program(raw, "value"),
         "indices": _pointer(indices),
@@ -792,7 +794,9 @@ def _embedding_call(raw) -> dict[str, object]:
         "weight_encoding":
         encoding,
         "weight_block_bytes":
-        136 if encoding == "IQ4_XS" else 144 if encoding == "Q4_K" else 0,
+        _NATIVE_BLOCK_BYTES.get(encoding, 0),
+        "weight_block_elements":
+        _NATIVE_BLOCK_ELEMENTS.get(encoding, 256),
         "weight_hidden":
         hidden,
     }
@@ -946,13 +950,17 @@ def _block_fp8_call(raw) -> dict[str, object]:
         owner="TIR block-FP8",
     )
     encoding = raw.get("semantic_attrs", {}).get("weight_encoding")
-    if encoding not in (None, "IQ4_XS", "Q4_K"):
+    if encoding is not None and encoding not in _NATIVE_BLOCK_BYTES:
         raise CodegenError(f"Unsupported native GGUF weight encoding {encoding!r}.")
     try:
         precision = normalize_block_scaled_precision(raw["semantic_attrs"], "TIR block-FP8")
     except IRSchemaError as error:
         raise CodegenError(str(error)) from error
-    if precision and (value_abi["scalar_dtype"] not in {"float16", "bfloat16", "float32"}
+    native_quantization = precision.get("activation_quantization") in _NATIVE_QUANTIZATIONS
+    if native_quantization and (value_abi["scalar_dtype"] not in {"float16", "bfloat16", "float32"}
+                                or int(value_abi.get("scalar_lane_count", 1)) != 1):
+        raise CodegenError("Native activation quantization requires scalar F16/BF16/F32 activations.")
+    if precision and not native_quantization and (value_abi["scalar_dtype"] not in {"float16", "bfloat16", "float32"}
                       or weight["abi"]["scalar_dtype"] != "float8_e4m3fn"
                       or scale_abi["scalar_dtype"] != "float32"
                       or int(value_abi.get("scalar_lane_count", 1)) != 1
@@ -975,10 +983,10 @@ def _block_fp8_call(raw) -> dict[str, object]:
     if encoding is None:
         weight_row = emit_local_scalar_offset(weight["abi"], (local_n, "0"))
     else:
-        bytes_per_block = 136 if encoding == "IQ4_XS" else 144
-        if global_k_size % 256:
-            raise CodegenError("Native GGUF quantized GEMV requires K divisible by 256.")
-        weight_row = f"({global_n}) * ({global_k_size} // 256) * {bytes_per_block}"
+        bytes_per_block, elements = _NATIVE_BLOCK_BYTES[encoding], _NATIVE_BLOCK_ELEMENTS[encoding]
+        if global_k_size % elements:
+            raise CodegenError(f"Native GGUF quantized GEMV requires K divisible by {elements}.")
+        weight_row = f"({global_n}) * ({global_k_size} // {elements}) * {bytes_per_block}"
     scale_row = emit_global_scalar_offset(
         scale_abi,
         (f"({global_n}) // {block_n}", f"({value_domain['global_scalar']}) // {block_k}"),
@@ -999,6 +1007,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
         "block_k": block_k,
         "tile_n": int(raw["parameters"]["tile_n"]),
         "weight_encoding": encoding,
+        "activation_quantization": precision.get("activation_quantization") if native_quantization else None,
         "dequant_mma_splits": dequant_mma_splits,
         "scaled_accumulation": _scaled_accumulation_mode(
             raw, precision.get("activation_quantization", "dynamic_fp8"), block_k
@@ -1060,13 +1069,14 @@ def _matmul_glu_call(raw) -> dict[str, object]:
     up_encoding = raw.get("semantic_attrs", {}).get("up_weight_encoding")
     if gate_encoding != up_encoding:
         raise CodegenError("Native GGUF MatMulGlu requires matching gate/up encodings.")
-    if gate_encoding not in (None, "IQ4_XS", "Q4_K"):
+    if gate_encoding is not None and gate_encoding not in _NATIVE_BLOCK_BYTES:
         raise CodegenError(f"Unsupported native GGUF MatMulGlu encoding {gate_encoding!r}.")
     try:
         precision = normalize_glu_activation_quantization(raw.get("semantic_attrs", {}), "TIR MatMulGlu")
     except IRSchemaError as error:
         raise CodegenError(str(error)) from error
-    if precision and (value["abi"]["scalar_dtype"] != "bfloat16"
+    glu_native_quantization = precision.get("activation_quantization") in _NATIVE_QUANTIZATIONS
+    if precision and not glu_native_quantization and (value["abi"]["scalar_dtype"] != "bfloat16"
                       or int(value["abi"].get("scalar_lane_count", 1)) != 1
                       or any(weight["abi"]["scalar_dtype"] != "float8_e4m3fn"
                              for weight in (gate_weight, up_weight))
@@ -1078,10 +1088,10 @@ def _matmul_glu_call(raw) -> dict[str, object]:
         weight_row_offset = emit_local_scalar_offset(gate_weight["abi"], (local_n, "0"))
         up_weight_row_offset = emit_local_scalar_offset(up_weight["abi"], (local_n, "0"))
     else:
-        bytes_per_block = 136 if gate_encoding == "IQ4_XS" else 144
-        if global_k_size % 256:
-            raise CodegenError("Native GGUF quantized MatMulGlu requires K divisible by 256.")
-        weight_row_offset = f"({global_n}) * ({global_k_size} // 256) * {bytes_per_block}"
+        bytes_per_block, elements = _NATIVE_BLOCK_BYTES[gate_encoding], _NATIVE_BLOCK_ELEMENTS[gate_encoding]
+        if global_k_size % elements:
+            raise CodegenError(f"Native GGUF quantized MatMulGlu requires K divisible by {elements}.")
+        weight_row_offset = f"({global_n}) * ({global_k_size} // {elements}) * {bytes_per_block}"
         up_weight_row_offset = weight_row_offset
     context = {
         "value": _pointer(value),
@@ -1110,6 +1120,7 @@ def _matmul_glu_call(raw) -> dict[str, object]:
         "block_k": block_k,
         "tile_n": int(raw["parameters"]["tile_n"]),
         "weight_encoding": gate_encoding,
+        "activation_quantization": precision.get("activation_quantization") if glu_native_quantization else None,
     }
     if raw.get("variant") == "cooperative_wgmma":
         from triton.flagmega.codegen.triton.matmul_glu_cooperative_renderer import cooperative_glu_context
@@ -2240,7 +2251,7 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
     b_encoding = attrs.get("b_weight_encoding")
     a_encoding = attrs.get("a_weight_encoding")
     for encoding in (b_encoding, a_encoding):
-        if encoding not in (None, "IQ4_XS", "Q4_K"):
+        if encoding is not None and encoding not in _NATIVE_BLOCK_BYTES:
             raise CodegenError(f"Unsupported native GGUF recurrent encoding {encoding!r}.")
     distributed_data = result_abi.get("distributed_type")
     uniform_projection_rows = distributed_data is not None and tiles_stay_within_groups(
@@ -2289,6 +2300,11 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
         "writer_active": _distributed_unique_writer_active(result_abi),
         "b_weight_encoding": b_encoding,
         "a_weight_encoding": a_encoding,
+        **{f"{name}_weight_row_bytes": (
+            _static_shape(projection_input["abi"], "logical_shape")[-1] // _NATIVE_BLOCK_ELEMENTS[encoding]
+            * _NATIVE_BLOCK_BYTES[encoding]) for name, encoding in (("b", b_encoding), ("a", a_encoding))
+           if encoding is not None},
+        "projection_activation_quantization": attrs.get("projection_activation_quantization"),
         "tiled_value_heads": attrs.get("value_head_order", "grouped") == "tiled",
     }
     if raw.get("implementation") == "tir.gdn_recurrent.persistent_scalar_head_gates_v1":

@@ -1,0 +1,139 @@
+/* Copyright 2026 FlagOS Contributors
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+// Gated DeltaNet decode (one token) on HVX for the Hexagon target: the
+// gdn_recurrent/persistent core with its per-value-head gates precomputed.
+//
+// For value head h (key head kh = tiled ? h % key_heads : h / repeats) and
+// each value row v of its key_dim x value_dim FP32 state S (rows contiguous,
+// state[(h * value_dim + v) * key_dim + k]):
+//   kn = key[kh] / max(|key[kh]|, eps)            (or / sqrt(|.|^2 + eps))
+//   qn = query[kh] / max(|query[kh]|, eps) * query_scale
+//   t = S[v] * decay;  recalled = t . kn;  delta = (value[h, v] - recalled) * beta
+//   S[v] = t + kn * delta;  core[h, v] = S[v] . qn
+// the arithmetic of the generic template, computed once per key head instead
+// of once per value, with FP32 lanes (summation order differs).
+#include <hexagon_types.h>
+#include <hvx_hexagon_protos.h>
+#include <ftt/arch/hexagon/pool.h>
+#include <math.h>
+#include <type_traits>
+#include <stdint.h>
+#include <string.h>
+
+namespace ftt {
+namespace hexagon {
+
+inline float hvx_sum_sf(HVX_Vector value) {
+    for (int bytes = 64; bytes >= 4; bytes >>= 1) value = Q6_Vsf_vadd_VsfVsf(value, Q6_V_vror_VR(value, bytes));
+    float lanes[32] __attribute__((aligned(128)));
+    *reinterpret_cast<HVX_Vector *>(lanes) = value;
+    return lanes[0];
+}
+
+inline HVX_Vector hvx_splat_sf(float value) {
+    int32_t bits;
+    memcpy(&bits, &value, 4);
+    return Q6_V_vsplat_R(bits);
+}
+
+struct gdn_delta_job {
+    const float *qkv;
+    float *state, *core;
+    const float *gates;  // beta, decay per value head
+    const float *normalized;  // per key head: kn[key_dim] then qn[key_dim]
+    int64_t value_heads, key_heads, repeats, key_dim, value_dim;
+    bool tiled;
+};
+
+template <int KeyDim>
+inline void gdn_delta_part(void *opaque, unsigned part, unsigned parts) {
+    const auto &job = *static_cast<const gdn_delta_job *>(opaque);
+    constexpr int vectors = KeyDim / 32;
+    const int64_t first = job.value_heads * part / parts, last = job.value_heads * (part + 1) / parts;
+    for (int64_t head = first; head < last; ++head) {
+        const int64_t key_head = job.tiled ? head % job.key_heads : head / job.repeats;
+        const auto *kn = reinterpret_cast<const HVX_Vector *>(job.normalized + key_head * 2 * KeyDim);
+        const auto *qn = kn + vectors;
+        const float beta = job.gates[2 * head], decay = job.gates[2 * head + 1];
+        const HVX_Vector decay_v = hvx_splat_sf(decay);
+        for (int64_t v = 0; v < job.value_dim; ++v) {
+            const int64_t value = head * job.value_dim + v;
+            auto *row = reinterpret_cast<HVX_UVector *>(job.state + value * KeyDim);
+            HVX_Vector decayed[vectors];
+            HVX_Vector recall = Q6_V_vzero();
+            for (int i = 0; i < vectors; ++i) {
+                decayed[i] = Q6_Vsf_vmpy_VsfVsf(row[i], decay_v);
+                recall = Q6_Vsf_vadd_VsfVsf(recall, Q6_Vsf_vmpy_VsfVsf(decayed[i], kn[i]));
+            }
+            const float recalled = hvx_sum_sf(recall);
+            const float target = job.qkv[2 * job.key_heads * KeyDim + value];
+            const HVX_Vector delta = hvx_splat_sf((target - recalled) * beta);
+            HVX_Vector core = Q6_V_vzero();
+            for (int i = 0; i < vectors; ++i) {
+                const HVX_Vector updated = Q6_Vsf_vadd_VsfVsf(decayed[i], Q6_Vsf_vmpy_VsfVsf(kn[i], delta));
+                row[i] = updated;
+                core = Q6_Vsf_vadd_VsfVsf(core, Q6_Vsf_vmpy_VsfVsf(updated, qn[i]));
+            }
+            job.core[value] = hvx_sum_sf(core);
+        }
+    }
+}
+
+// True when the call's q/k/v, state and core buffers are FP32 (the HVX path).
+template <class Q, class S, class C>
+constexpr bool gdn_hvx_types() {
+    using q = std::remove_cv_t<std::remove_pointer_t<Q>>;
+    using s = std::remove_cv_t<std::remove_pointer_t<S>>;
+    using c = std::remove_cv_t<std::remove_pointer_t<C>>;
+    return std::is_same_v<q, float> && std::is_same_v<s, float> && std::is_same_v<c, float>;
+}
+
+// The decode delta rule over all value heads; gates[2h], gates[2h + 1] are
+// head h's beta and decay. KeyDim % 32 == 0. Instantiated for any buffer
+// types, it runs only for FP32 ones (gdn_hvx_types) and returns whether it ran.
+template <int KeyDim, class Q, class S, class C>
+inline bool gdn_delta_rule(const Q *qkv_any, S *state_any, C *core_any, const float *gates, int64_t value_heads,
+                           int64_t key_heads, int64_t repeats, int64_t value_dim, bool tiled, float epsilon,
+                           bool norm_add, float query_scale) {
+    static_assert(KeyDim % 32 == 0, "key_dim must fill HVX vectors");
+    if constexpr (!gdn_hvx_types<const Q *, S *, C *>()) {
+        return false;
+    } else {
+    const float *qkv = qkv_any;
+    float *state = state_any, *core = core_any;
+    alignas(128) static float normalized[64 * 2 * KeyDim];  // up to 64 key heads
+    if (key_heads > 64) __builtin_trap();
+    for (int64_t key_head = 0; key_head < key_heads; ++key_head) {
+        const float *query = qkv + key_head * KeyDim;
+        const float *key = qkv + key_heads * KeyDim + key_head * KeyDim;
+        float query_square_sum = 0.0f, key_square_sum = 0.0f;
+        for (int k = 0; k < KeyDim; ++k) {
+            query_square_sum += query[k] * query[k];
+            key_square_sum += key[k] * key[k];
+        }
+        float query_norm, key_norm;
+        if (norm_add) {
+            query_norm = sqrtf(query_square_sum + epsilon);
+            key_norm = sqrtf(key_square_sum + epsilon);
+        } else {
+            query_norm = sqrtf(query_square_sum);
+            key_norm = sqrtf(key_square_sum);
+            query_norm = query_norm > epsilon ? query_norm : epsilon;
+            key_norm = key_norm > epsilon ? key_norm : epsilon;
+        }
+        float *kn = normalized + key_head * 2 * KeyDim, *qn = kn + KeyDim;
+        for (int k = 0; k < KeyDim; ++k) {
+            kn[k] = key[k] / key_norm;
+            qn[k] = (query[k] / query_norm) * query_scale;
+        }
+    }
+    gdn_delta_job job{qkv, state, core, gates, normalized, value_heads, key_heads, repeats, KeyDim, value_dim, tiled};
+    parallel_parts(gdn_delta_part<KeyDim>, &job);
+    return true;
+    }
+}
+
+} // namespace hexagon
+} // namespace ftt

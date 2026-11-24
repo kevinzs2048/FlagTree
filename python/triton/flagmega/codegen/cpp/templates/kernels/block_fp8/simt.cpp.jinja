@@ -1,5 +1,8 @@
 // flagmega-kernel: block_fp8/simt platform=generic
 #include <ftt/quantized_ops.h>
+{% if (platform | default("")) == "hexagon" %}
+#include <ftt/arch/hexagon/q8_0_hvx.h>
+{% endif %}
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% if render_calls is defined %}
 {% for call in render_calls %}
@@ -10,12 +13,21 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     auto *const ftt_source = {{ call.value | cppexpr }};
     auto *const ftt_weight = {{ call.weight | cppexpr }};
     auto *const ftt_result = {{ call.result | cppexpr }};
+{% set ftt_hvx = (platform | default("")) == "hexagon" and call.weight_encoding == "Q8_0" and (call.activation_quantization | default(none)) == "int16_block32" %}
+{% if ftt_hvx %}
+    alignas(128) static float ftt_hvx_rows[{{ call.local_n_capacity }}];
+    const bool ftt_hvx = ftt::hexagon::q8_0_rows<{{ call.k }}>(ftt_source,
+        [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); },
+        [&](ftt::dim_t local_n_offsets) -> bool { return {{ call.n_mask | cppexpr }}; },
+        {{ call.local_n_capacity }}LL, ftt_hvx_rows);
+{% endif %}
+    {{ entry.native_activation(call.activation_quantization | default(none), "ftt_activation", "ftt_source", call.k, "ftt_hvx" if ftt_hvx else none) }}
 {{ entry.strided_loop("local_n_offsets", call.local_n_capacity) }} {
         if (!({{ call.n_mask | cppexpr }})) continue;
         const auto *row = reinterpret_cast<const unsigned char *>(ftt_weight)
             + ({{ call.weight_row_offset | cppexpr }});
-        const float accumulator = ftt::quantized::dot<ftt::quantized::encoding::{{ "iq4_xs" if call.weight_encoding == "IQ4_XS" else "q4_k" }}>(
-            ftt_source, row, {{ call.k }}LL);
+        const float accumulator = {% if ftt_hvx %}ftt_hvx ? ftt_hvx_rows[local_n_offsets] : {% endif %}{{ entry.native_dot(call.weight_encoding, none,
+                                                      "ftt_activation", "row", call.k ~ "LL") }};
         ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, accumulator);
     }
 }

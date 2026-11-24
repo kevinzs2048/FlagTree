@@ -1,5 +1,8 @@
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 #include <ftt/quantized_ops.h>
+{% if (platform | default("")) == "hexagon" %}
+#include <ftt/arch/hexagon/q8_0_hvx.h>
+{% endif %}
 {% for call in render_calls %}
 {% if call.family == "embedding" and call.variant == "decode" %}
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
@@ -18,19 +21,48 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             __builtin_trap();
 #endif
         }
+{% set ftt_hvx = (platform | default("")) == "hexagon" and call.weight_encoding == "Q8_0" %}
+{% if ftt_hvx %}
+        // The matrix may be shared with the LM head, which keeps it in HVX
+        // panel layout: read that layout, or pin the matrix to GGUF rows.
+        const unsigned char *ftt_matrix = reinterpret_cast<const unsigned char *>(ftt_weight);
+        const ftt::dim_t ftt_row_bytes = {{ (call.weight_hidden // 32) * call.weight_block_bytes }}LL;
+{% set ftt_row_expr = (call.native_weight_row_offset | cppexpr) if (call.native_weight_row_offset is defined and call.native_weight_row_offset is not none) else "token_id * ftt_row_bytes" %}
+{% if "local_offsets" in ftt_row_expr %}
+        const bool ftt_panels = false;
+{% else %}
+        // Rows are whole GGUF rows of one matrix: offset(token) = token * row bytes
+        // (an affine offset, so tokens 0 and 1 decide it for every token).
+        auto ftt_row_offset = [&](ftt::dim_t token_id) -> ftt::dim_t { return {{ ftt_row_expr }}; };
+        const bool ftt_dense_rows = ftt_row_offset(0) == 0 && ftt_row_offset(1) == ftt_row_bytes;
+        const bool ftt_panels = ftt_dense_rows
+            && ftt::hexagon::prepare_q8_0(ftt_matrix, {{ call.vocab_size }}LL, {{ call.weight_hidden }}LL);
+        if (ftt_panels && ftt_row_offset(token_id) != token_id * ftt_row_bytes) __builtin_trap();
+{% endif %}
+        if (!ftt_panels && !ftt::hexagon::pin_q8_0_gguf(ftt_matrix, {{ call.vocab_size }}LL, {{ call.weight_hidden }}LL))
+            __builtin_trap();
+{% endif %}
 {{ entry.strided_loop("local_offsets", call.local_capacity) }} {
             if (!(local_offsets < ({{ call.active | cppexpr }}))) continue;
             float value = 0.0f;
             if (token_id != {{ call.padding_idx }}LL) {
-{% if call.weight_encoding in ("IQ4_XS", "Q4_K") %}
+{% if call.weight_encoding in ("IQ4_XS", "Q4_K", "Q8_0") %}
                 const auto *row = reinterpret_cast<const unsigned char *>(ftt_weight)
 {% if call.native_weight_row_offset is defined and call.native_weight_row_offset is not none %}
                     + ({{ call.native_weight_row_offset | cppexpr }});
 {% else %}
-                    + token_id * {{ (call.weight_hidden // 256) * call.weight_block_bytes }}LL;
+                    + token_id * {{ (call.weight_hidden // call.get("weight_block_elements", 32 if call.weight_encoding == "Q8_0" else 256)) * call.weight_block_bytes }}LL;
 {% endif %}
-                value = ftt::quantized::decode<ftt::quantized::encoding::{{ "iq4_xs" if call.weight_encoding == "IQ4_XS" else "q4_k" }}>(
+{% if ftt_hvx %}
+                value = ftt_panels
+                    ? ftt::hexagon::q8_0_panel_value(ftt_matrix, {{ call.weight_hidden }}LL, token_id,
+                                                     {{ call.global_feature | cppexpr }})
+                    : ftt::quantized::decode<{{ entry.native_encoding(call.weight_encoding) }}>(
+                          row, {{ call.global_feature | cppexpr }});
+{% else %}
+                value = ftt::quantized::decode<{{ entry.native_encoding(call.weight_encoding) }}>(
                     row, {{ call.global_feature | cppexpr }});
+{% endif %}
 {% else %}
                 value = ftt::to_float(ftt_weight[{{ call.weight_offset | cppexpr }}]);
 {% endif %}

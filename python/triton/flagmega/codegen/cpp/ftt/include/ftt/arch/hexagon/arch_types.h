@@ -13,6 +13,16 @@
 // FTT_DEVICE_PASS is never defined here: the shared layers take their
 // portable paths (bit-level bf16 conversion, builtin sqrt/exp).
 
+// CUDA spellings that some kernel templates use directly. With one thread
+// per entry, CTA-shared arrays are ordinary function-local arrays, a device
+// global is a normal global, and the fast sin/cos intrinsics are the libm
+// functions (the reference evaluator uses exact sin/cos).
+#include <math.h>
+#define __shared__
+#define __device__
+static inline float __sinf(float x) { return sinf(x); }
+static inline float __cosf(float x) { return cosf(x); }
+
 namespace ftt {
 namespace arch {
 

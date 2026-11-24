@@ -171,6 +171,91 @@ extern "C" int flagmega_launch(void **arguments, void *stream) {
     );
     return 0;
 }
+
+#if defined(FTT_HEXAGON_FASTRPC)
+// FastRPC entry used by the device runtime (hexagon_buffer_runner transport).
+// Request: u32 count, then count x {i32 dmabuf fd, u32 0, u64 byte offset}; a
+// negative fd is a null argument. Every fd is mapped into this session by the
+// AP side (fastrpc_mmap) and resolved here with HAP_mmap_get. Reply: i32
+// flagmega_launch status, u32 0, u64 entry microseconds.
+#include "HAP_mem.h"
+#include "HAP_perf.h"
+#include "qurt_memory.h"
+#include "HAP_power.h"
+// Decode streams the weights once per token: run the DSP core and its bus at
+// their maximum corners with sleep disabled for the life of the session (as
+// the bandwidth measurements did), voted once on the first launch.
+static int _ftt_hexagon_power_vote() {
+    static unsigned client;
+    static int voted;
+    if (voted) return 0;
+    HAP_power_request_t request;
+    __builtin_memset(&request, 0, sizeof(request));
+    request.type = HAP_power_set_apptype;
+    request.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
+    if (HAP_power_set(&client, &request)) return 93;
+    __builtin_memset(&request, 0, sizeof(request));
+    request.type = HAP_power_set_DCVS_v3;
+    request.dcvs_v3.set_dcvs_enable = TRUE;
+    request.dcvs_v3.dcvs_enable = FALSE;
+    request.dcvs_v3.set_bus_params = TRUE;
+    request.dcvs_v3.bus_params.min_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.bus_params.max_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.set_core_params = TRUE;
+    request.dcvs_v3.core_params.min_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.core_params.max_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.set_sleep_disable = TRUE;
+    request.dcvs_v3.sleep_disable = TRUE;
+    if (HAP_power_set(&client, &request)) return 94;
+    voted = 1;
+    return 0;
+}
+extern "C" int main(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+extern "C" int hexagon_forward_buffers(const unsigned char *in, int in_len, unsigned char *out, int out_len,
+                                       unsigned long long *us) {
+    if (in_len < 4 || out_len < 16) return 90;
+    unsigned int count;
+    __builtin_memcpy(&count, in, 4);
+    if (count != {{ signature_arguments | length }}u || in_len < static_cast<int>(4 + 16 * count)) return 91;
+    void *arguments[{{ signature_arguments | length }}];
+    int mapped[{{ signature_arguments | length }}];
+    int status = 0;
+    unsigned int resolved = 0;
+    for (; resolved < count; ++resolved) {
+        int fd;
+        unsigned long long offset;
+        __builtin_memcpy(&fd, in + 4 + 16 * resolved, 4);
+        __builtin_memcpy(&offset, in + 12 + 16 * resolved, 8);
+        mapped[resolved] = fd;
+        if (fd < 0) { arguments[resolved] = nullptr; continue; }
+        void *base = nullptr;
+        uint64 physical = 0;
+        if (HAP_mmap_get(fd, &base, &physical) != 0 || base == nullptr) { status = 92; break; }
+        arguments[resolved] = static_cast<unsigned char *>(base) + offset;
+    }
+    const unsigned long long start = HAP_perf_get_time_us();
+    // The buffers are dmabuf shared with the CPU, which syncs its side around
+    // the call; the DSP data cache is not coherent with it. Clean and
+    // invalidate the whole DSP data cache (a fixed cost: the cache, not the
+    // buffers) so the entry reads what the CPU wrote and the CPU, and any other
+    // session on this DSP, sees everything the entry wrote.
+    if (status == 0) status = _ftt_hexagon_power_vote();
+    if (status == 0) qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE);
+    if (status == 0) status = flagmega_launch(arguments, nullptr);
+    qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE);
+    const unsigned long long elapsed = HAP_perf_get_time_us() - start;
+    for (unsigned int i = 0; i < resolved; ++i)
+        if (mapped[i] >= 0) HAP_mmap_put(mapped[i]);
+    const unsigned int zero = 0;
+    __builtin_memcpy(out, &status, 4);
+    __builtin_memcpy(out + 4, &zero, 4);
+    __builtin_memcpy(out + 8, &elapsed, 8);
+    *us = elapsed;
+    return 0;
+}
+#endif
 {% else %}
 extern "C" int flagmega_launch(void **arguments, void *stream) {
     if (arguments == nullptr) {

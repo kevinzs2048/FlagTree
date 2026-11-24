@@ -108,11 +108,22 @@ def hexagon_v73_toolchain() -> CppToolchain:
     """Qualcomm Hexagon SDK clang (HEXAGON_TOOLS_ROOT = .../HEXAGON_Tools/<version>/Tools)."""
 
     root = Path(os.environ.get("HEXAGON_TOOLS_ROOT", "/opt/hexagon/Tools"))
+    target_flags = ("-mv73", "-mhvx", "-mhvx-length=128B", "-mhvx-ieee-fp", "-G0")
+    link_flags: tuple[str, ...] = ()
+    sdk = os.environ.get("HEXAGON_SDK_ROOT")
+    if sdk:
+        # A DSP-loadable library for the FastRPC runtime: the SDK's HAP headers,
+        # no host start files, and the target's PIC libc/libgcc (as SDK skels).
+        pic = root / "target" / "hexagon" / "lib" / "v73" / "G0" / "pic"
+        target_flags += ("-DFTT_HEXAGON_FASTRPC", f"-I{Path(sdk) / 'incs'}", f"-I{Path(sdk) / 'incs' / 'stddef'}",
+                         f"-I{Path(sdk) / 'rtos' / 'qurt' / 'computev73' / 'include' / 'qurt'}",
+                         "-fno-exceptions", "-fno-rtti")
+        link_flags = ("-nostdlib", str(pic / "libgcc.a"), "-Wl,--no-as-needed", str(pic / "libc.so"))
     return CppToolchain(
         name="hexagon-v73",
         compiler=root / "bin" / "hexagon-clang++",
-        target_flags=("-mv73", "-mhvx", "-mhvx-length=128B", "-G0"),
-        link_flags=(),
+        target_flags=target_flags,
+        link_flags=link_flags,
         arch_define="FTT_ARCH_HEXAGON",
     )
 

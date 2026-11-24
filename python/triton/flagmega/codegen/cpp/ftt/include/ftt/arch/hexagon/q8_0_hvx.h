@@ -1,0 +1,421 @@
+/* Copyright 2026 FlagOS Contributors
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+// Q8_0 weight x int16_block32 activation matrix-vector products on HVX (v73),
+// for the decode projections and the LM head of the Hexagon target.
+//
+// Panel layout. A Q8_0 matrix with N % 32 == 0 rows and K % 64 == 0 columns
+// is rearranged in place, once, into panels of 32 rows. A panel holds K / 64
+// tile pairs of 2176 bytes (exactly the 64 GGUF blocks they replace, so the
+// matrix keeps its size and offsets):
+//   [1024 B quants of tile 2t][1024 B quants of tile 2t + 1][128 B scales]
+// Tile kt covers columns [32 kt, 32 kt + 32). Its quants are in row-pair
+// order, byte p * 64 + 2 c + r = q[row c][32 kt + 2 p + r], so vector g of a
+// tile widens (vunpack) to (q[c][4g], q[c][4g + 1]) in halfword pair c of its
+// low half and (q[c][4g + 2], q[c][4g + 3]) in its high half. The scale
+// vector holds the FP16 block scale d[c] of tile 2t in halfword lane 2c and
+// that of tile 2t + 1 in lane 2c + 1, so one FP16 -> FP32 conversion yields
+// both tiles' 32 scales (even lanes in the low vector, odd in the high).
+//
+// Arithmetic. The activation is rounded exactly as int16_block32 defines it
+// (math._block_scaled): per 32-value block, scale s = amax / 32767 (FP32),
+// code = round-half-even(x / s) clamped to +-32767. Each 32 x 32 tile dot is
+// an exact int32 sum (|dot| <= 32 * 127 * 32767), scaled by d[c] * s in FP32
+// and accumulated over K in FP32: sum_kt (d * s) * dot. The scalar reference
+// rounds each product instead, so results differ only by FP32 rounding.
+//
+// Execution. Panels are split over four parts: the calling thread and three
+// resident QuRT worker threads that sleep on a futex between jobs. Each part
+// streams its contiguous panel range into its own VTCM slots by UDMA
+// (bypassing L2, three chunks in flight) and computes from VTCM; without VTCM
+// it reads the panels directly with L2 prefetch.
+//
+// Ownership. A matrix is either in panel layout (prepare_q8_0 succeeded:
+// every reader must use the panel helpers) or pinned to the GGUF layout by a
+// reader that cannot use panels (pin_q8_0_gguf); prepare refuses a pinned or
+// partially overlapping range, so a shared (tied) matrix is never read in the
+// wrong layout. Both tables live for the life of the loaded library, which is
+// the life of its rdata buffer.
+#include <hexagon_types.h>
+#include <hvx_hexagon_protos.h>
+#include <ftt/arch/hexagon/pool.h>
+#include "HAP_compute_res.h"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <type_traits>
+
+namespace ftt {
+namespace hexagon {
+
+constexpr unsigned q8_0_panel_rows = 32;
+constexpr unsigned q8_0_pair_bytes = 2176;   // 64 GGUF blocks of 34 bytes
+constexpr unsigned q8_0_tile_bytes = 1024;
+
+// ---- layout ownership --------------------------------------------------------
+struct q8_0_range {
+    const unsigned char *base;
+    int64_t rows, k;
+    bool panels;  // true: panel layout; false: pinned to GGUF rows
+};
+constexpr unsigned q8_0_max_ranges = 1024;
+inline q8_0_range g_q8_0_ranges[q8_0_max_ranges];
+inline unsigned g_q8_0_range_count = 0;
+
+inline int64_t q8_0_row_bytes(int64_t k) { return k / 32 * 34; }
+
+// The registered range overlapping [base, base + rows * row_bytes), or null.
+inline q8_0_range *q8_0_find(const unsigned char *base, int64_t rows, int64_t k) {
+    const unsigned char *end = base + rows * q8_0_row_bytes(k);
+    for (unsigned i = 0; i < g_q8_0_range_count; ++i) {
+        q8_0_range &range = g_q8_0_ranges[i];
+        const unsigned char *range_end = range.base + range.rows * q8_0_row_bytes(range.k);
+        if (base < range_end && range.base < end) return &range;
+    }
+    return nullptr;
+}
+
+inline bool q8_0_register(const unsigned char *base, int64_t rows, int64_t k, bool panels) {
+    if (g_q8_0_range_count == q8_0_max_ranges) return false;
+    g_q8_0_ranges[g_q8_0_range_count++] = {base, rows, k, panels};
+    return true;
+}
+
+// Keep a matrix in GGUF row layout (a reader without panel support). False
+// when it is already in panel layout: the caller must then not read it.
+inline bool pin_q8_0_gguf(const unsigned char *base, int64_t rows, int64_t k) {
+    q8_0_range *range = q8_0_find(base, rows, k);
+    if (range) return !range->panels;
+    return q8_0_register(base, rows, k, false);
+}
+
+struct q8_0_prepare_job {
+    unsigned char *base;
+    int64_t panels, k;
+    int failed;
+};
+
+inline void q8_0_prepare_part(void *opaque, unsigned part, unsigned parts) {
+    auto &job = *static_cast<q8_0_prepare_job *>(opaque);
+    const int64_t row_bytes = q8_0_row_bytes(job.k), panel_bytes = row_bytes * q8_0_panel_rows;
+    auto *scratch = static_cast<unsigned char *>(malloc(static_cast<size_t>(panel_bytes)));
+    if (!scratch) {
+        __atomic_store_n(&job.failed, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    const int64_t first = job.panels * part / parts, last = job.panels * (part + 1) / parts;
+    for (int64_t panel = first; panel < last; ++panel) {
+        unsigned char *target = job.base + panel * panel_bytes;
+        memcpy(scratch, target, static_cast<size_t>(panel_bytes));
+        for (int64_t pair = 0; pair < job.k / 64; ++pair) {
+            unsigned char *tiles = target + pair * q8_0_pair_bytes;
+            for (unsigned j = 0; j < 2; ++j) {
+                const int64_t block = 2 * pair + j;
+                for (unsigned c = 0; c < q8_0_panel_rows; ++c) {
+                    const unsigned char *source = scratch + c * row_bytes + block * 34;
+                    for (unsigned k = 0; k < 32; ++k)
+                        tiles[j * q8_0_tile_bytes + (k / 2) * 64 + 2 * c + (k % 2)] = source[2 + k];
+                    memcpy(tiles + 2 * q8_0_tile_bytes + (2 * c + j) * 2, source, 2);
+                }
+            }
+        }
+    }
+    free(scratch);
+}
+
+// Rearrange a GGUF Q8_0 matrix into panel layout in place (once). False when
+// the shape has no panel layout or the range is pinned or overlaps another.
+inline bool prepare_q8_0(const unsigned char *base, int64_t rows, int64_t k) {
+    if (rows <= 0 || rows % q8_0_panel_rows || k <= 0 || k % 64) return false;
+    if (q8_0_range *range = q8_0_find(base, rows, k))
+        return range->panels && range->base == base && range->rows == rows && range->k == k;
+    q8_0_prepare_job job{const_cast<unsigned char *>(base), rows / q8_0_panel_rows, k, 0};
+    parallel_parts(q8_0_prepare_part, &job);
+    if (job.failed) __builtin_trap();  // partly rearranged: the matrix is unusable
+    // UDMA reads past the data cache: write the rearranged bytes back.
+    qurt_mem_cache_clean(reinterpret_cast<qurt_addr_t>(base), static_cast<qurt_size_t>(rows * q8_0_row_bytes(k)),
+                         QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
+    return q8_0_register(base, rows, k, true);
+}
+
+// One weight of a panel-layout matrix, decoded as decode<q8_0> decodes it.
+inline float q8_0_panel_value(const unsigned char *base, int64_t k, int64_t row, int64_t feature) {
+    const unsigned char *panel = base + (row / 32) * q8_0_row_bytes(k) * 32;
+    const int64_t block = feature / 32, lane = feature % 32, column = row % 32;
+    const unsigned char *tiles = panel + (block / 2) * q8_0_pair_bytes;
+    const signed char q = static_cast<signed char>(
+        tiles[(block % 2) * q8_0_tile_bytes + (lane / 2) * 64 + 2 * column + (lane % 2)]);
+    _Float16 d;
+    memcpy(&d, tiles + 2 * q8_0_tile_bytes + (2 * column + block % 2) * 2, 2);
+    return static_cast<float>(d) * static_cast<float>(q);
+}
+
+// ---- UDMA streaming into VTCM ----------------------------------------------
+struct alignas(64) udma_descriptor {  // v73 2D UDMA descriptor (16-bit fields)
+    void *next;
+    uint32_t reserved0 : 24, desc_size : 2, dst_comp : 1, src_comp : 1, dst_bypass : 1, src_bypass : 1, order : 1,
+        done : 1;
+    const void *src;
+    void *dst;
+    uint32_t desc_type : 8, reserved1 : 24;
+    uint32_t row_size : 16, nrows : 16;
+    uint32_t src_stride : 16, dst_stride : 16;
+    uint32_t src_offset : 16, dst_offset : 16;
+};
+static_assert(sizeof(udma_descriptor) == 64, "UDMA descriptor");
+constexpr unsigned udma_in_flight = 3;
+constexpr unsigned udma_ring_size = udma_in_flight + 1;   // a descriptor is reused only after it was waited for
+constexpr unsigned q8_0_chunk_pairs_max = 16;              // 34816-byte chunks at most
+constexpr unsigned q8_0_slot_bytes = udma_in_flight * q8_0_chunk_pairs_max * q8_0_pair_bytes;
+constexpr unsigned q8_0_vtcm_bytes = 512 * 1024;
+static_assert(pool_parts * q8_0_slot_bytes <= q8_0_vtcm_bytes, "VTCM slots");
+
+struct alignas(128) udma_ring {
+    udma_descriptor descriptors[udma_ring_size];
+    udma_descriptor *tail;  // null: the ring starts at its last (zero) descriptor
+    unsigned next;
+};
+inline udma_ring g_udma_rings[pool_parts];
+
+inline udma_descriptor *udma_push(udma_ring &ring, const void *source, void *target, unsigned bytes) {
+    if (!ring.tail) ring.tail = &ring.descriptors[udma_ring_size - 1];
+    udma_descriptor *descriptor = &ring.descriptors[ring.next++ % udma_ring_size];
+    memset(descriptor, 0, sizeof(*descriptor));
+    descriptor->desc_size = 1;  // 2D, one row
+    descriptor->src_bypass = 1; // stream past L2
+    descriptor->dst_bypass = 1;
+    descriptor->src = source;
+    descriptor->dst = target;
+    descriptor->row_size = bytes;
+    descriptor->nrows = 1;
+    descriptor->src_stride = bytes;
+    descriptor->dst_stride = bytes;
+    __asm__ __volatile__(" release(%0):at" : : "r"(descriptor));
+    __asm__ __volatile__(" dmlink(%0, %1)" : : "r"(ring.tail), "r"(descriptor));
+    ring.tail = descriptor;
+    return descriptor;
+}
+
+inline void udma_wait(const udma_descriptor *descriptor) {
+    while (!static_cast<const volatile udma_descriptor *>(descriptor)->done) {
+        unsigned status;
+        __asm__ __volatile__(" %0 = dmpoll" : "=r"(status) : : "memory");
+        (void)status;
+    }
+}
+
+// This session's VTCM for the matrix-vector slots (acquired once, kept), or
+// null when it cannot be had: the products then read DDR directly.
+inline unsigned char *q8_0_vtcm() {
+    static compute_res_attr_t attributes;
+    static unsigned context;
+    static unsigned char *vtcm;
+    static int state;  // 0 not tried, 1 acquired, -1 unavailable
+    if (state == 0) {
+        state = -1;
+        HAP_compute_res_attr_init(&attributes);
+        HAP_compute_res_attr_set_vtcm_param(&attributes, q8_0_vtcm_bytes, 1);
+        context = HAP_compute_res_acquire(&attributes, 100000);
+        if (context) {
+            vtcm = static_cast<unsigned char *>(HAP_compute_res_attr_get_vtcm_ptr(&attributes));
+            if (vtcm) state = 1;
+        }
+    }
+    return state > 0 ? vtcm : nullptr;
+}
+
+// ---- matrix-vector product ---------------------------------------------------
+inline HVX_Vector q8_0_tile_dot(const HVX_UVector *quants, const uint32_t *words) {
+    HVX_Vector dot = Q6_V_vzero();
+    for (unsigned g = 0; g < 8; ++g) {
+        const HVX_VectorPair wide = Q6_Wh_vunpack_Vb(quants[g]);
+        dot = Q6_Vw_vdmpyacc_VwVhRh_sat(dot, Q6_V_lo_W(wide), static_cast<int>(words[2 * g]));
+        dot = Q6_Vw_vdmpyacc_VwVhRh_sat(dot, Q6_V_hi_W(wide), static_cast<int>(words[2 * g + 1]));
+    }
+    return dot;
+}
+
+struct q8_0_matvec_job {
+    const unsigned char *base;
+    int64_t panels, k;
+    const uint32_t *words;  // int16 codes, two per word
+    const float *scales;    // activation scale per 32-block
+    float *out;
+    unsigned char *vtcm;    // pool_parts slots of q8_0_slot_bytes, or null
+};
+
+// acc += tile pair `pair` of a panel (the pair's 2176 bytes at `vectors`).
+inline HVX_Vector q8_0_pair(const q8_0_matvec_job &job, const HVX_UVector *vectors, int64_t pair, HVX_Vector acc) {
+    const HVX_VectorPair d = Q6_Wsf_vcvt_Vhf(vectors[16]);
+    for (unsigned j = 0; j < 2; ++j) {
+        const int64_t block = 2 * pair + j;
+        const HVX_Vector dot = q8_0_tile_dot(vectors + 8 * j, job.words + block * 16);
+        float s = job.scales[block];
+        int32_t s_bits;
+        memcpy(&s_bits, &s, 4);
+        const HVX_Vector scale = Q6_Vsf_vmpy_VsfVsf(j ? Q6_V_hi_W(d) : Q6_V_lo_W(d), Q6_V_vsplat_R(s_bits));
+        acc = Q6_Vsf_vadd_VsfVsf(acc, Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(dot), scale));
+    }
+    return acc;
+}
+
+// One part's panels streamed through its VTCM slots.
+inline void q8_0_matvec_stream(const q8_0_matvec_job &job, unsigned part, int64_t first, int64_t last) {
+    const int64_t pairs = job.k / 64, panel_bytes = q8_0_row_bytes(job.k) * 32;
+    unsigned chunk_pairs = q8_0_chunk_pairs_max;
+    while (pairs % chunk_pairs) chunk_pairs >>= 1;
+    const unsigned chunk_bytes = chunk_pairs * q8_0_pair_bytes;
+    const unsigned char *source = job.base + first * panel_bytes;
+    const int64_t units = (last - first) * pairs / chunk_pairs;
+    unsigned char *slots = job.vtcm + part * q8_0_slot_bytes;
+    udma_ring &ring = g_udma_rings[part];
+    udma_descriptor *pending[udma_in_flight] = {};
+    for (int64_t u = 0; u < udma_in_flight && u < units; ++u)
+        pending[u] = udma_push(ring, source + u * chunk_bytes, slots + u * chunk_bytes, chunk_bytes);
+    HVX_Vector acc = Q6_V_vzero();
+    int64_t panel = first, pair = 0;
+    for (int64_t u = 0; u < units; ++u) {
+        unsigned char *buffer = slots + (u % udma_in_flight) * chunk_bytes;
+        udma_wait(pending[u % udma_in_flight]);
+        for (unsigned p = 0; p < chunk_pairs; ++p, ++pair)
+            acc = q8_0_pair(job, reinterpret_cast<const HVX_UVector *>(buffer + p * q8_0_pair_bytes), pair, acc);
+        if (u + udma_in_flight < units)  // the chunk was consumed: refill its slot
+            pending[u % udma_in_flight] = udma_push(ring, source + (u + udma_in_flight) * chunk_bytes, buffer, chunk_bytes);
+        if (pair == pairs) {
+            *reinterpret_cast<HVX_UVector *>(job.out + panel * 32) = acc;
+            acc = Q6_V_vzero();
+            ++panel;
+            pair = 0;
+        }
+    }
+}
+
+
+inline void q8_0_matvec_part(void *opaque, unsigned part, unsigned parts) {
+    const auto &job = *static_cast<const q8_0_matvec_job *>(opaque);
+    const int64_t panel_bytes = q8_0_row_bytes(job.k) * 32, pairs = job.k / 64;
+    const int64_t first = job.panels * part / parts, last = job.panels * (part + 1) / parts;
+    if (job.vtcm) {
+        if (first < last) q8_0_matvec_stream(job, part, first, last);
+        return;
+    }
+    const uint64_t fetch = (uint64_t(q8_0_pair_bytes) << 32) | (uint64_t(q8_0_pair_bytes) << 16) | uint64_t(pairs);
+    if (first < last) Q6_l2fetch_AP(const_cast<unsigned char *>(job.base + first * panel_bytes), fetch);
+    for (int64_t panel = first; panel < last; ++panel) {
+        const unsigned char *tiles = job.base + panel * panel_bytes;
+        if (panel + 1 < last) Q6_l2fetch_AP(const_cast<unsigned char *>(tiles + panel_bytes), fetch);
+        HVX_Vector acc = Q6_V_vzero();
+        for (int64_t pair = 0; pair < pairs; ++pair)
+            acc = q8_0_pair(job, reinterpret_cast<const HVX_UVector *>(tiles + pair * q8_0_pair_bytes), pair, acc);
+        *reinterpret_cast<HVX_UVector *>(job.out + panel * 32) = acc;
+    }
+}
+
+// The int16_block32 rounding of one activation row (the reference's rule).
+// FP32 rows on HVX, two blocks per step, with the scalar rule's exact result:
+// amax as the integer maximum of |x| bit patterns (non-negative floats order
+// as integers), s = amax / 32767 and 1 / s on the scalar unit, x * (1 / s) in
+// IEEE FP32 and round-half-even by adding 1.5 * 2^23, whose bit pattern then
+// holds 0x4b400000 + code (|code| <= 32767 < 2^22).
+inline int32_t hvx_lane0_bits(HVX_Vector value) {
+    int32_t lanes[32] __attribute__((aligned(128)));
+    *reinterpret_cast<HVX_Vector *>(lanes) = value;
+    return lanes[0];
+}
+
+template <int64_t K>
+inline void quantize_int16_block32_hvx(const float *source, int16_t *codes, float *scales) {
+    static_assert(K % 64 == 0, "two blocks per step");
+    const HVX_Vector magnitude = Q6_V_vsplat_R(0x7fffffff), magic = Q6_V_vsplat_R(0x4b400000);
+    const HVX_Vector high = Q6_V_vsplat_R(32767), low = Q6_V_vsplat_R(-32767);
+    for (int64_t base = 0; base < K; base += 64) {
+        HVX_Vector words[2];
+        for (int j = 0; j < 2; ++j) {
+            const HVX_Vector x = *reinterpret_cast<const HVX_UVector *>(source + base + 32 * j);
+            HVX_Vector m = Q6_V_vand_VV(x, magnitude);
+            for (int bytes = 64; bytes >= 4; bytes >>= 1) m = Q6_Vw_vmax_VwVw(m, Q6_V_vror_VR(m, bytes));
+            const int32_t amax_bits = hvx_lane0_bits(m);
+            float amax;
+            memcpy(&amax, &amax_bits, 4);
+            const float scale = amax / 32767.0f;
+            const float inverse = scale > 0.0f ? 1.0f / scale : 0.0f;
+            scales[(base + 32 * j) / 32] = scale;
+            int32_t inverse_bits;
+            memcpy(&inverse_bits, &inverse, 4);
+            const HVX_Vector rounded = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x, Q6_V_vsplat_R(inverse_bits)), magic);
+            HVX_Vector code = Q6_Vw_vsub_VwVw(rounded, magic);
+            words[j] = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(code, high), low);
+        }
+        // Even halfwords (the low halves of the words): block 0 then block 1.
+        *reinterpret_cast<HVX_UVector *>(codes + base) = Q6_Vh_vpacke_VwVw(words[1], words[0]);
+    }
+}
+
+template <int64_t K, class T>
+inline void quantize_int16_block32(const T *source, int16_t *codes, float *scales) {
+    if constexpr (std::is_same_v<std::remove_cv_t<T>, float> && K % 64 == 0) {
+        quantize_int16_block32_hvx<K>(source, codes, scales);
+        return;
+    }
+    for (int64_t base = 0; base < K; base += 32) {
+        float amax = 0.0f;
+        for (int lane = 0; lane < 32; ++lane) {
+            const float magnitude = __builtin_fabsf(::ftt::to_float(source[base + lane]));
+            amax = magnitude > amax ? magnitude : amax;
+        }
+        const float scale = amax / 32767.0f;
+        const float inverse = scale > 0.0f ? 1.0f / scale : 0.0f;
+        for (int lane = 0; lane < 32; ++lane) {
+            float code = __builtin_rintf(::ftt::to_float(source[base + lane]) * inverse);
+            code = code > 32767.0f ? 32767.0f : (code < -32767.0f ? -32767.0f : code);
+            codes[base + lane] = static_cast<int16_t>(code);
+        }
+        scales[base / 32] = scale;
+    }
+}
+
+// out[n] = row n . source for the rows of one kernel call, on HVX, when its
+// rows are a dense prefix [0, rows) of the call's capacity, laid out as one
+// contiguous GGUF Q8_0 matrix that can take (or has) the panel layout.
+// Returns false without writing anything otherwise: the caller then runs its
+// scalar path.
+#if defined(FTT_HEXAGON_ROWS_PROFILE)
+// Measurement builds only: qtimer ticks and counts of q8_0_rows phases.
+inline unsigned long long g_rows_profile[4][2];
+#include "HAP_perf.h"
+#define FTT_ROWS_MARK(phase) do { const unsigned long long _now = HAP_perf_get_qtimer_count(); \
+    g_rows_profile[phase][0] += _now - _rows_t; g_rows_profile[phase][1] += 1; _rows_t = _now; } while (0)
+#else
+#define FTT_ROWS_MARK(phase) do { } while (0)
+#endif
+
+template <int64_t K, class T, class RowAt, class Active>
+inline bool q8_0_rows(const T *source, RowAt row_at, Active active, int64_t capacity, float *out) {
+#if defined(FTT_HEXAGON_ROWS_PROFILE)
+    unsigned long long _rows_t = HAP_perf_get_qtimer_count();
+#endif
+    if (K % 64) return false;
+    int64_t rows = 0;
+    while (rows < capacity && active(rows)) ++rows;
+    for (int64_t n = rows; n < capacity; ++n)
+        if (active(n)) return false;
+    if (rows == 0 || rows % q8_0_panel_rows) return false;
+    const unsigned char *base = row_at(0);
+    for (int64_t n = 1; n < rows; ++n)
+        if (row_at(n) != base + n * q8_0_row_bytes(K)) return false;
+    if (!prepare_q8_0(base, rows, K)) return false;
+    FTT_ROWS_MARK(0);
+    alignas(128) static int16_t codes[K];
+    alignas(128) static float scales[K / 32];
+    quantize_int16_block32<K>(source, codes, scales);
+    FTT_ROWS_MARK(1);
+    q8_0_matvec_job job{base, rows / q8_0_panel_rows, K, reinterpret_cast<const uint32_t *>(codes), scales, out,
+                        q8_0_vtcm()};
+    parallel_parts(q8_0_matvec_part, &job);
+    FTT_ROWS_MARK(2);
+    return true;
+}
+
+} // namespace hexagon
+} // namespace ftt

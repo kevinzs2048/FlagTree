@@ -10,7 +10,7 @@
 namespace ftt {
 namespace quantized {
 
-enum class encoding { iq4_xs, q4_k };
+enum class encoding { iq4_xs, q4_k, q8_0 };
 
 FTT_DEVICE_INLINE unsigned int load_u16(const unsigned char *p) {
     return static_cast<unsigned int>(p[0]) |
@@ -45,13 +45,23 @@ FTT_DEVICE_INLINE float load_f16(const unsigned char *p) {
 }
 
 template <encoding Format> FTT_DEVICE_INLINE constexpr int block_bytes() {
-    return Format == encoding::iq4_xs ? 136 : 144;
+    return Format == encoding::iq4_xs ? 136 : Format == encoding::q4_k ? 144 : 34;
+}
+
+// Logical features per block: 256-element super-blocks, 32 for Q8_0.
+template <encoding Format> FTT_DEVICE_INLINE constexpr int block_elements() {
+    return Format == encoding::q8_0 ? 32 : 256;
 }
 
 // Feature is relative to the selected complete packed row, never a byte
 // offset into an unquantized view of that row.
 template <encoding Format>
 FTT_DEVICE_INLINE float decode(const unsigned char *row, dim_t feature) {
+    if constexpr (Format == encoding::q8_0) {
+        // One FP16 scale and 32 int8 codes per 34-byte block.
+        const unsigned char *block = row + (feature / 32) * 34;
+        return load_f16(block) * static_cast<float>(static_cast<signed char>(block[2 + feature % 32]));
+    }
     const unsigned char *block = row + (feature / 256) * block_bytes<Format>();
     const int group = static_cast<int>((feature % 256) / 32);
     const int lane = static_cast<int>(feature % 32);
@@ -200,6 +210,19 @@ template <encoding Format, class T>
 FTT_DEVICE_INLINE float dot(const T *source, const unsigned char *row, dim_t k) {
     float accumulator = 0.0f;
     dim_t feature = 0;
+    if constexpr (Format == encoding::q8_0) {
+        // Whole blocks: the FP16 scale multiplies each decoded code, as decode().
+        const dim_t complete = k > 0 ? k - k % 32 : 0;
+        FTT_NO_UNROLL
+        for (; feature < complete; feature += 32) {
+            const unsigned char *block = row + (feature / 32) * 34;
+            const float d = load_f16(block);
+            FTT_NO_UNROLL
+            for (int lane = 0; lane < 32; ++lane)
+                accumulator += (d * static_cast<float>(static_cast<signed char>(block[2 + lane])))
+                             * to_float(source[feature + lane]);
+        }
+    }
     if constexpr (Format == encoding::iq4_xs) {
         // k<=0 must touch neither pointer. A complete prefix also avoids
         // signed overflow in the block bound/increment and any tail preload.
@@ -241,6 +264,68 @@ FTT_DEVICE_INLINE float dot(const T *source, const unsigned char *row, dim_t k) 
         accumulator += decode<Format>(row, feature) * to_float(source[feature]);
     return accumulator;
 }
+
+// Projection with int16_block32 activation quantization: each 32-feature
+// block of the activation is rounded to int16 codes against its own FP32
+// scale amax / 32767 (round to nearest even, clamped to +-32767), and the
+// rounded activation q * scale multiplies the decoded weight. The reference
+// evaluator defines the same rounding (math._block_scaled).
+template <encoding Format, class T>
+FTT_DEVICE_INLINE float dot_int16_block32(const T *source, const unsigned char *row, dim_t k) {
+    float accumulator = 0.0f;
+    FTT_NO_UNROLL
+    for (dim_t base = 0; base + 32 <= k; base += 32) {
+        float amax = 0.0f;
+        FTT_NO_UNROLL
+        for (int lane = 0; lane < 32; ++lane) {
+            const float magnitude = __builtin_fabsf(to_float(source[base + lane]));
+            amax = magnitude > amax ? magnitude : amax;
+        }
+        const float scale = amax / 32767.0f;
+        const float inverse = scale > 0.0f ? 1.0f / scale : 0.0f;
+        FTT_NO_UNROLL
+        for (int lane = 0; lane < 32; ++lane) {
+            float code = __builtin_rintf(to_float(source[base + lane]) * inverse);
+            code = code > 32767.0f ? 32767.0f : (code < -32767.0f ? -32767.0f : code);
+            accumulator += decode<Format>(row, base + lane) * (code * scale);
+        }
+    }
+    return accumulator;
+}
+
+// The int16_block32 activation rounded once per kernel instead of once per
+// weight row: values[i] is the rounded activation q * scale that
+// dot_int16_block32 forms, so dot<Format>(values, row, K) gives the same
+// result. A trailing partial block is dropped, as dot_int16_block32 drops it.
+template <dim_t K>
+struct int16_block32_activation {
+    float values[K];
+
+    // A null source leaves the values unset: the caller does not read them.
+    template <class T>
+    FTT_DEVICE_INLINE explicit int16_block32_activation(const T *source) {
+        if (source == nullptr) return;
+        dim_t base = 0;
+        FTT_NO_UNROLL
+        for (; base + 32 <= K; base += 32) {
+            float amax = 0.0f;
+            FTT_NO_UNROLL
+            for (int lane = 0; lane < 32; ++lane) {
+                const float magnitude = __builtin_fabsf(to_float(source[base + lane]));
+                amax = magnitude > amax ? magnitude : amax;
+            }
+            const float scale = amax / 32767.0f;
+            const float inverse = scale > 0.0f ? 1.0f / scale : 0.0f;
+            FTT_NO_UNROLL
+            for (int lane = 0; lane < 32; ++lane) {
+                float code = __builtin_rintf(to_float(source[base + lane]) * inverse);
+                code = code > 32767.0f ? 32767.0f : (code < -32767.0f ? -32767.0f : code);
+                values[base + lane] = code * scale;
+            }
+        }
+        for (; base < K; ++base) values[base] = 0.0f;
+    }
+};
 
 } // namespace quantized
 } // namespace ftt

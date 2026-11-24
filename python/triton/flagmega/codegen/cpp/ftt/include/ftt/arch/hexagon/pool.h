@@ -1,0 +1,101 @@
+/* Copyright 2026 FlagOS Contributors
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+// A row-parallel worker pool for the Hexagon kernels: a job runs as four
+// parts, part 0 on the calling thread and parts 1-3 on resident QuRT threads
+// that sleep on a futex between jobs. If the workers cannot be started, jobs
+// run serially on the caller. Global state is trivial and zero-initialized
+// (static storage): the DSP library has no C++ runtime for guarded dynamic
+// initialization.
+#include <qurt.h>
+#include <stdint.h>
+
+namespace ftt {
+namespace hexagon {
+
+// ---- worker pool -----------------------------------------------------------
+using part_job = void (*)(void *context, unsigned part, unsigned parts);
+constexpr unsigned pool_parts = 4;
+constexpr unsigned pool_workers = pool_parts - 1;
+constexpr unsigned pool_stack_bytes = 64 * 1024;
+
+struct pool_state {
+    part_job job;
+    void *context;
+    alignas(8) unsigned generation;  // futex word, bumped once per job
+    unsigned remaining;
+    int started;                     // 0 not tried, 1 running, -1 failed (serial)
+    qurt_thread_t threads[pool_workers];
+};
+inline pool_state g_pool;
+alignas(8) inline unsigned char g_pool_stacks[pool_workers][pool_stack_bytes];
+
+inline void pool_worker(void *argument) {
+    const unsigned part = static_cast<unsigned>(reinterpret_cast<uintptr_t>(argument));
+    unsigned seen = 0;
+    for (;;) {
+        const unsigned now = __atomic_load_n(&g_pool.generation, __ATOMIC_ACQUIRE);
+        if (now == seen) {
+            qurt_futex_wait(&g_pool.generation, static_cast<int>(seen));
+            continue;
+        }
+        seen = now;
+        g_pool.job(g_pool.context, part, pool_parts);
+        __atomic_fetch_sub(&g_pool.remaining, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+inline bool pool_start() {
+    if (g_pool.started) return g_pool.started > 0;
+    int priority = qurt_thread_get_priority(qurt_thread_get_id());
+    if (priority < 1) priority = 1;
+    if (priority > 254) priority = 254;
+    for (unsigned i = 0; i < pool_workers; ++i) {
+        qurt_thread_attr_t attributes;
+        qurt_thread_attr_init(&attributes);
+        qurt_thread_attr_set_stack_addr(&attributes, g_pool_stacks[i]);
+        qurt_thread_attr_set_stack_size(&attributes, pool_stack_bytes);
+        qurt_thread_attr_set_priority(&attributes, static_cast<unsigned short>(priority));
+        if (qurt_thread_create(&g_pool.threads[i], &attributes, pool_worker,
+                               reinterpret_cast<void *>(static_cast<uintptr_t>(i + 1))) != QURT_EOK) {
+            g_pool.started = -1;  // workers already started stay idle; jobs run serially
+            return false;
+        }
+    }
+    g_pool.started = 1;
+    return true;
+}
+
+// Run job(context, part, parts) for every part; returns when all are done.
+inline void parallel_parts(part_job job, void *context) {
+    if (!pool_start()) {
+        for (unsigned part = 0; part < pool_parts; ++part) job(context, part, pool_parts);
+        return;
+    }
+    g_pool.job = job;
+    g_pool.context = context;
+    __atomic_store_n(&g_pool.remaining, pool_workers, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_pool.generation, 1u, __ATOMIC_RELEASE);
+    qurt_futex_wake(&g_pool.generation, static_cast<int>(pool_workers));
+    job(context, 0, pool_parts);
+    while (__atomic_load_n(&g_pool.remaining, __ATOMIC_ACQUIRE)) __asm__ __volatile__("pause(#16)" ::: "memory");
+}
+
+// body(begin, end) over [0, n) in pool_parts contiguous ranges, in parallel.
+// The body must not itself start pool jobs.
+template <class Body>
+inline void parallel_for(int64_t n, Body &&body) {
+    struct range_job {
+        Body *body;
+        int64_t n;
+    } job{&body, n};
+    parallel_parts([](void *opaque, unsigned part, unsigned parts) {
+        auto &range = *static_cast<range_job *>(opaque);
+        const int64_t begin = range.n * part / parts, end = range.n * (part + 1) / parts;
+        if (begin < end) (*range.body)(begin, end);
+    }, &job);
+}
+
+} // namespace hexagon
+} // namespace ftt
