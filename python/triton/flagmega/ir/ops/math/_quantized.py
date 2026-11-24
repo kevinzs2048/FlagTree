@@ -6,7 +6,10 @@ from triton.flagmega.errors import IRSchemaError
 from triton.flagmega.ir.types import DType
 from triton.flagmega.ir.model import tensor_type
 
-BLOCK_BYTES = {"IQ4_XS": 136, "Q4_K": 144}
+# Native GGML block layouts: encoding -> (bytes per block, logical elements per block).
+BLOCK_LAYOUT = {"IQ4_XS": (136, 256), "Q4_K": (144, 256), "Q8_0": (34, 32)}
+BLOCK_BYTES = {encoding: layout[0] for encoding, layout in BLOCK_LAYOUT.items()}
+BLOCK_ELEMENTS = {encoding: layout[1] for encoding, layout in BLOCK_LAYOUT.items()}
 
 
 def matrix_width(weight, encoding):
@@ -17,8 +20,8 @@ def matrix_width(weight, encoding):
     width = weight.shape[1]
     block = BLOCK_BYTES[encoding]
     if not width.is_fixed or width.fixed_value % block:
-        raise IRSchemaError("Native GGUF rows must contain whole 256-element quantization blocks.")
-    return tensor_type(DType.UINT8, (width.fixed_value // block * 256, )).shape[0]
+        raise IRSchemaError(f"Native GGUF rows must contain whole {encoding} quantization blocks.")
+    return tensor_type(DType.UINT8, (width.fixed_value // block * BLOCK_ELEMENTS[encoding], )).shape[0]
 
 
 
@@ -49,11 +52,15 @@ def decode_native_rows(weight, encoding, *, logical_k=None):
     if (block_bytes is None or weight.dtype != torch.uint8 or weight.ndim != 2
             or weight.shape[1] % block_bytes):
         raise EvaluationError("Native GGUF decoding requires supported encoding and complete UINT8 rows.")
-    k = weight.shape[1] // block_bytes * 256
+    k = weight.shape[1] // block_bytes * BLOCK_ELEMENTS[encoding]
     if logical_k is not None and k != logical_k:
         raise EvaluationError(f"Native GGUF logical K mismatch: activation {logical_k}, weight {k}.")
     blocks = weight.contiguous().reshape(weight.shape[0], -1, block_bytes)
     d = blocks[..., :2].contiguous().view(torch.float16).float()
+    if encoding == "Q8_0":
+        # One FP16 scale and 32 int8 codes per block; FP32 product, as gguf-py.
+        codes = blocks[..., 2:].contiguous().view(torch.int8).float()
+        return (d * codes).reshape(weight.shape[0], k)
     group = torch.arange(8, device=weight.device)
     if encoding == "IQ4_XS":
         low = (blocks[..., 4:8].long()[..., group // 2] >> (4 * (group % 2))) & 15

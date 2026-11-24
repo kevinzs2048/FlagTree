@@ -8,11 +8,39 @@ from triton.flagmega.errors import EvaluationError, IRSchemaError
 from triton.flagmega.ir.types import DType, VectorType
 
 
+# Activation quantizations defined for native GGUF weights. int16_block32:
+# per row and 32-element K block, d = FP32(amax / 32767), codes round(x / d)
+# clamped to +-32767, operand q * d (W8A16 integer dot products on DSPs).
+NATIVE_ACTIVATION_QUANTIZATIONS = frozenset({"int16_block32"})
+
+
+def quantize_native_activation(value, quantization):
+    """Reference rounding of a projection input for a native activation quantization."""
+    if quantization not in NATIVE_ACTIVATION_QUANTIZATIONS:
+        return value
+    torch = _torch()
+    shape = value.shape
+    if shape[-1] % 32:
+        raise EvaluationError("int16_block32 activation quantization requires K divisible by 32.")
+    blocks = value.float().reshape(*shape[:-1], shape[-1] // 32, 32)
+    scale = blocks.abs().amax(-1, keepdim=True) / 32767.0
+    inverse = torch.where(scale > 0, 1.0 / scale, torch.zeros_like(scale))
+    codes = torch.clamp(torch.round(blocks * inverse), -32767.0, 32767.0)
+    return (codes * scale).reshape(shape)
+
+
 def normalize_block_scaled_precision(attrs, opname):
     """Normalize optional computation precision independently of FP8 storage."""
     quantization = attrs.get("activation_quantization", "dynamic_fp8")
-    if not isinstance(quantization, str) or quantization not in {"dynamic_fp8", "none", "dynamic_fp8_sm90"}:
-        raise IRSchemaError(f"{opname} activation_quantization must be dynamic_fp8, none or dynamic_fp8_sm90.")
+    if not isinstance(quantization, str) or quantization not in {"dynamic_fp8", "none", "dynamic_fp8_sm90",
+                                                                 *NATIVE_ACTIVATION_QUANTIZATIONS}:
+        raise IRSchemaError(f"{opname} activation_quantization must be dynamic_fp8, none, dynamic_fp8_sm90 "
+                            "or int16_block32.")
+    if quantization in NATIVE_ACTIVATION_QUANTIZATIONS:
+        if attrs.get("weight_encoding") is None or attrs.get("weight_dequant_dtype") is not None:
+            raise IRSchemaError(f"{opname} {quantization} activation quantization requires a native GGUF "
+                                "weight encoding and no weight_dequant_dtype.")
+        return {"activation_quantization": quantization}
     dtype = attrs.get("weight_dequant_dtype")
     if dtype is not None:
         try:
@@ -34,6 +62,12 @@ def normalize_block_scaled_precision(attrs, opname):
 
 def verify_block_scaled_precision_inputs(value, weight, scale, attrs, opname):
     if attrs.get("activation_quantization", "dynamic_fp8") == "dynamic_fp8" and attrs.get("weight_dequant_dtype") is None:
+        return
+    if attrs.get("activation_quantization") in NATIVE_ACTIVATION_QUANTIZATIONS:
+        k = value.shape[-1]
+        if value.dtype not in {DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32} or not k.is_fixed or k.fixed_value % 32:
+            raise IRSchemaError(f"{opname} int16_block32 activations must be scalar F16/BF16/F32 with K "
+                                "divisible by 32.")
         return
     scalar_weight = weight.dtype.elem_type if isinstance(weight.dtype, VectorType) else weight.dtype
     if (value.dtype not in {DType.FLOAT16, DType.BFLOAT16, DType.FLOAT32}
@@ -116,16 +150,18 @@ def block_scaled_linear(value, weight, weight_scale_inv, *, block_n: int, block_
     if value.ndim < 2 or weight.ndim != 2 or weight_scale_inv.ndim != 2:
         raise EvaluationError("Block-scaled linear requires value rank >=2 and rank-2 weight/scale.")
     if weight_encoding is not None:
-        from triton.flagmega.ir.ops.math._quantized import native_linear, BLOCK_BYTES
+        from triton.flagmega.ir.ops.math._quantized import native_linear, BLOCK_BYTES, BLOCK_ELEMENTS
         if weight_encoding not in BLOCK_BYTES:
             raise EvaluationError(f"Unsupported native GGUF encoding {weight_encoding!r}.")
-        k = weight.shape[1] // BLOCK_BYTES[weight_encoding] * 256
+        k = weight.shape[1] // BLOCK_BYTES[weight_encoding] * BLOCK_ELEMENTS[weight_encoding]
         expected_scale = ((weight.shape[0] + block_n - 1) // block_n, (k + block_k - 1) // block_k)
         if weight_scale_inv.dtype != torch.float32 or tuple(weight_scale_inv.shape) != expected_scale:
             raise EvaluationError(f"Native projection placeholder scales require FP32 shape {expected_scale}.")
         # Native header scales own dequantization; placeholder FP8 scales and
-        # dynamic activation quantization do not participate in native math.
-        return native_linear(value, weight, weight_encoding, output_dtype=output_dtype)
+        # dynamic FP8 activation quantization do not participate in native
+        # math. A native activation quantization rounds the input first.
+        quantized = quantize_native_activation(value, activation_quantization)
+        return native_linear(quantized, weight, weight_encoding, output_dtype=output_dtype or value.dtype)
     n, k = weight.shape
     if value.shape[-1] != k:
         raise EvaluationError(f"Block-scaled linear K mismatch: value {value.shape[-1]}, weight {k}.")

@@ -1035,6 +1035,7 @@ class _nn:
         padding_idx: int | None = None,
         weight_encoding: str | None = None,
         output_lanes: Sequence[int] = (),
+        output_data_type: str | None = None,
         name: str | None = None,
         metadata: Metadata = None,
     ) -> Node:
@@ -1046,6 +1047,7 @@ class _nn:
             padding_idx=padding_idx,
             weight_encoding=weight_encoding,
             output_lanes=output_lanes,
+            output_data_type=output_data_type,
             name=name,
             metadata=metadata,
         )
@@ -1712,6 +1714,7 @@ class _nn:
         b_weight_encoding: str | None = None,
         a_weight_encoding: str | None = None,
         value_head_order: str = "grouped",
+        projection_activation_quantization: str | None = None,
         name: str | None = None,
         metadata: Metadata = None,
     ) -> Node:
@@ -1742,6 +1745,7 @@ class _nn:
             b_weight_encoding=b_weight_encoding,
             a_weight_encoding=a_weight_encoding,
             value_head_order=value_head_order,
+            projection_activation_quantization=projection_activation_quantization,
             name=name,
             metadata=metadata,
         )

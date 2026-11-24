@@ -1,0 +1,76 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: MIT
+"""Element types of a dense decode graph, chosen per target at import.
+
+FlagMega's GPU decode keeps the residual stream, projection inputs, the KV
+cache and the GDN convolution state in BF16. Other hardware computes in
+other types: Hexagon v73 HMX takes FP16 or u8/int8 operands and has no BF16,
+and its W8A16 projections quantize activations to int16. A profile states
+these choices once; the importer emits explicit types and casts from it, so
+the reference evaluator computes the target's arithmetic and codegen sees it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from triton.flagmega.ir import DType
+from triton.flagmega.ir.ops.math._block_scaled import NATIVE_ACTIVATION_QUANTIZATIONS
+
+
+@dataclass(frozen=True)
+class DenseDecodeNumerics:
+    name: str
+    #: Residual stream and the hidden value passed between decoder layers.
+    hidden: str = "bfloat16"
+    #: RMSNorm outputs, i.e. projection inputs.
+    normalized: str = "bfloat16"
+    #: Projection results; None keeps the input type.
+    projection_output: str | None = None
+    #: Rounding of native-weight projection inputs; None keeps them.
+    activation_quantization: str | None = None
+    #: KV cache element; K and V round to it when stored (decode Q keeps its type).
+    kv_cache: str = "bfloat16"
+    #: GDN convolution state and activations.
+    convolution_state: str = "bfloat16"
+
+    def __post_init__(self) -> None:
+        for field in ("hidden", "normalized", "kv_cache", "convolution_state"):
+            DType(getattr(self, field))
+        if self.projection_output is not None:
+            DType(self.projection_output)
+        if DType(self.kv_cache) not in {DType.BFLOAT16, DType.FLOAT16}:
+            raise ValueError("The KV cache element must be bfloat16 or float16.")
+        if (self.activation_quantization is not None
+                and self.activation_quantization not in NATIVE_ACTIVATION_QUANTIZATIONS):
+            raise ValueError(f"Unknown activation quantization {self.activation_quantization!r}.")
+
+
+#: FlagMega's existing GPU decode numerics (the default).
+FLAGMEGA_BF16 = DenseDecodeNumerics("flagmega-bf16")
+
+#: Hexagon v73 decode: FP32 residual, Q and GDN state, int16 per-32 projection
+#: inputs against Q8_0 weights, FP16 KV cache (HVX decode attention reads FP32 Q).
+HEXAGON_V73_DECODE = DenseDecodeNumerics(
+    "hexagon-v73-decode",
+    hidden="float32",
+    normalized="float32",
+    projection_output="float32",
+    activation_quantization="int16_block32",
+    kv_cache="float16",
+    convolution_state="float32",
+)
+
+PROFILES = {profile.name: profile for profile in (FLAGMEGA_BF16, HEXAGON_V73_DECODE)}
+
+
+def dense_decode_numerics(name: str | None) -> DenseDecodeNumerics:
+    if name is None:
+        return FLAGMEGA_BF16
+    try:
+        return PROFILES[name]
+    except KeyError as error:
+        raise ValueError(f"Unknown dense decode numerics {name!r}; known: {sorted(PROFILES)}.") from error
+
+
+__all__ = ["DenseDecodeNumerics", "FLAGMEGA_BF16", "HEXAGON_V73_DECODE", "PROFILES", "dense_decode_numerics"]

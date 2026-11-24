@@ -1971,6 +1971,7 @@ def _gdn_state_config_from_entry(ir_module) -> GatedDeltaNetStateConfig:
         value_head_dim=value_head_dim,
         conv_kernel_size=history + 1,
         hidden_size=hidden_size,
+        activation_dtype=convolution.dtype.elem_type,
         convolution_lanes=convolution_lanes,
         recurrent_lanes=recurrent_lanes,
     )

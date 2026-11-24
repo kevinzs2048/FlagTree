@@ -34,6 +34,8 @@ class Embedding(OpDefinition):
     padding_idx = attribute_parameter(default=None)
     weight_encoding = attribute_parameter(default=None)
     output_lanes = attribute_parameter(default=())
+    # Element type of decoded native rows (BF16 when None).
+    output_data_type = attribute_parameter(default=None)
 
     @classmethod
     def normalize_attrs(cls, attributes: Mapping[str, object]) -> dict[str, object]:
@@ -48,6 +50,12 @@ class Embedding(OpDefinition):
         result = {"padding_idx": padding_idx, **({"output_lanes": lanes} if lanes else {})}
         if encoding is not None:
             result["weight_encoding"] = encoding
+        output_dtype = attrs.get("output_data_type")
+        if output_dtype is not None:
+            output_dtype = DType(output_dtype)
+            if encoding is None or output_dtype not in {DType.BFLOAT16, DType.FLOAT16, DType.FLOAT32}:
+                raise IRSchemaError("F.nn.embedding output_data_type requires a native encoding and BF16, F16 or F32.")
+            result["output_data_type"] = output_dtype.value
         return result
 
     @classmethod
@@ -63,7 +71,8 @@ class Embedding(OpDefinition):
             if normalized < 0 or normalized >= vocabulary.fixed_value:
                 raise IRSchemaError(
                     f"F.nn.embedding padding_idx {padding_idx} is outside vocabulary size {vocabulary.fixed_value}.")
-        output_dtype = DType.BFLOAT16 if attrs.get("weight_encoding") is not None else weight.dtype
+        output_dtype = (DType(attrs.get("output_data_type") or DType.BFLOAT16.value)
+                        if attrs.get("weight_encoding") is not None else weight.dtype)
         lanes = tuple(attrs.get("output_lanes", ()))
         if lanes and attrs.get("weight_encoding") is None:
             raise IRSchemaError("Embedding output_lanes requires native decoded weights; scalar tables use table packing.")
@@ -106,6 +115,8 @@ class Embedding(OpDefinition):
             cls.weight.read(arguments),
             padding_idx=cls.padding_idx.read(arguments, node.attrs),
             weight_encoding=node.attrs.get("weight_encoding"), output_lanes=node.attrs.get("output_lanes", ()),
+            output_dtype=(context.torch_dtype(DType(node.attrs["output_data_type"]))
+                          if node.attrs.get("output_data_type") else None),
         )
 
     @classmethod
@@ -118,7 +129,8 @@ class Embedding(OpDefinition):
         return OpCost(flops=0, bytes_read=output_bytes, bytes_written=output_bytes, notes=notes)
 
 
-def embedding(indices, weight, *, padding_idx: int | None = None, weight_encoding=None, output_lanes=()):
+def embedding(indices, weight, *, padding_idx: int | None = None, weight_encoding=None, output_lanes=(),
+              output_dtype=None):
     """Gather embedding rows and apply nncase/HuggingFace padding semantics."""
 
     flat_indices = indices.to(dtype=_torch().int64).reshape(-1)
@@ -127,7 +139,7 @@ def embedding(indices, weight, *, padding_idx: int | None = None, weight_encodin
     rows = weight.index_select(0, flat_indices)
     if weight_encoding is not None:
         from triton.flagmega.ir.ops.math._quantized import decode_native_rows
-        rows = decode_native_rows(rows, weight_encoding).bfloat16()
+        rows = decode_native_rows(rows, weight_encoding).to(output_dtype or _torch().bfloat16)
     result = rows.reshape((*indices.shape, *rows.shape[1:]))
     if padding_idx is not None:
         normalized = padding_idx + weight.shape[0] if padding_idx < 0 else padding_idx

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from triton.flagmega.errors import ImporterError
 from triton.flagmega.importer.checkpoint import checkpoint_from_path
+from triton.flagmega.importer.numerics.dense_decode import DenseDecodeNumerics, dense_decode_numerics
 from triton.flagmega.importer.qwen3_5 import Qwen35Layer0Importer, Qwen35LayerConfig, _positive_int
 from triton.flagmega.importer.source import attach_import_source_locations
 from triton.flagmega.ir import F, Module, TupleType, effect, tensor_type, verify_module
@@ -16,14 +17,14 @@ from triton.flagmega.ir.ops.nn._gdn_state import GatedDeltaNetStateConfig
 from triton.flagmega.ir.ops.nn._paged_attention_state import PagedAttentionStateConfig
 
 
-def rms_norm(value, weight, epsilon, *, name):
+def rms_norm(value, weight, epsilon, *, name, output_dtype='bfloat16'):
     wide = F.tensors.cast(value, 'float32')
     scale = F.tensors.cast(weight, 'float32')
     scale = F.math.add(scale, F.builtin.splat_const(scale.type, 1.0))
     stats = F.nn.norm_stats(wide, axis=-1, use_mean=False)
     zero = F.builtin.splat_const(scale.type, 0.0)
     return F.nn.norm_apply(value, stats, scale, zero, axis=-1, epsilon=epsilon, use_mean=False,
-                           round_before_scale=False, output_dtype='bfloat16', name=name)
+                           round_before_scale=False, output_dtype=output_dtype, name=name)
 
 
 @dataclass(frozen=True)
@@ -92,8 +93,19 @@ class Qwen35DenseConfig(Qwen35LayerConfig):
 
 class Qwen35DenseImporter:
 
-    def __init__(self, checkpoint, *, revision=None, layers=None, block_size=256, num_blocks=16):
+    def __init__(self, checkpoint, *, revision=None, layers=None, block_size=256, num_blocks=16, numerics=None,
+                 part=None):
+        """``part`` splits the decoder into pipelined modules, e.g. when one
+        device context cannot map every weight: ``"prefix"`` embeds the token
+        and runs ``layers``, returning the hidden state; ``"middle"`` takes a
+        hidden state and returns one; ``"suffix"`` takes the hidden state,
+        runs ``layers`` and produces logits. Each part owns the recurrent and
+        KV state of its own layers."""
+        if part not in (None, 'prefix', 'middle', 'suffix'):
+            raise ImporterError("Dense Qwen3.5 part must be None, 'prefix', 'middle' or 'suffix'.")
+        self.part = part
         self.checkpoint = checkpoint_from_path(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
+        self.numerics = numerics if isinstance(numerics, DenseDecodeNumerics) else dense_decode_numerics(numerics)
         self.config = Qwen35DenseConfig.parse(self.checkpoint.config)
         quant = self.checkpoint.config.get("quantization_config", {})
         if quant.get("quant_method") != "gguf":
@@ -111,20 +123,29 @@ class Qwen35DenseImporter:
         counts = Counter(c.layer_types[i] for i in self.layers)
         self.gdn_config = GatedDeltaNetStateConfig(max(1,
                                                        counts['linear_attention']), c.num_key_heads, c.num_value_heads,
-                                                   c.key_head_dim, c.value_head_dim, c.conv_kernel_size, c.hidden_size)
+                                                   c.key_head_dim, c.value_head_dim, c.conv_kernel_size, c.hidden_size,
+                                                   activation_dtype=self.numerics.convolution_state)
         self.paged_config = PagedAttentionStateConfig(max(1, counts['full_attention']), c.num_key_value_heads,
-                                                      c.head_dim, block_size=block_size, num_blocks=num_blocks)
+                                                      c.head_dim, block_size=block_size, num_blocks=num_blocks,
+                                                      cache_dtype=self.numerics.kv_cache)
 
     def info(self, key, shape):
         info = self.checkpoint.tensor_info(key)
         if info.shape != shape:
             raise ImporterError(f'Tensor {key!r} requires shape {shape}, got {info.shape}.')
-        if info.quant_type not in (None, 'IQ4_XS', 'Q4_K'):
+        if info.quant_type not in (None, 'IQ4_XS', 'Q4_K', 'Q8_0'):
             raise ImporterError(f'Unsupported GGUF encoding {info.quant_type!r} for {key!r}.')
         return info
 
     def import_module(self):
-        importer, c = self, self.config
+        importer, c, numerics = self, self.config, self.numerics
+        quantization = {} if numerics.activation_quantization is None else {
+            'activation_quantization': numerics.activation_quantization}
+        normalize = lambda value, weight, name: rms_norm(value, weight, c.epsilon, name=name, output_dtype=numerics.normalized)
+
+        def cast(value, dtype, name):
+            return value if value.type.dtype.value == dtype else F.tensors.cast(value, dtype, rounding_contract='preserve',
+                                                                                 name=name)
 
         class Graph(Module):
 
@@ -135,13 +156,15 @@ class Qwen35DenseImporter:
 
             def project(self, value, weights, infos, key, *, name, output_dtype=None):
                 encoding = infos[key].quant_type
+                output_dtype = output_dtype or numerics.projection_output
                 if encoding is None:
                     return F.math.matmul(value, weights[key], transpose_b=True, output_data_type=output_dtype,
                                          name=name)
                 n, k = infos[key].shape
                 scale = F.builtin.splat_const(tensor_type('float32', ((n + 127) // 128, (k + 127) // 128)), 1.0)
                 return F.math.block_scaled_matmul(value, weights[key], scale, weight_block_n=128, weight_block_k=128,
-                                                  weight_encoding=encoding, output_data_type=output_dtype, name=name)
+                                                  weight_encoding=encoding, output_data_type=output_dtype,
+                                                  **quantization, name=name)
 
             def linear_attention(self, value, state, layer_id, weights, infos, name):
                 p = lambda key, x=value: self.project(x, weights, infos, 'linear_attn.' + key + '.weight', name=name +
@@ -155,6 +178,8 @@ class Qwen35DenseImporter:
                     for part in ('b', 'a')
                     if infos['linear_attn.in_proj_' + part + '.weight'].quant_type is not None
                 }
+                if numerics.activation_quantization is not None and len(encodings) == 2:
+                    encodings['projection_activation_quantization'] = numerics.activation_quantization
                 recurrent = F.nn.gated_delta_net_recurrent_core(
                     updated, convolved, p('in_proj_z'), value, weights['linear_attn.in_proj_b.weight'],
                     weights['linear_attn.in_proj_a.weight'], weights['linear_attn.A_log'],
@@ -173,10 +198,11 @@ class Qwen35DenseImporter:
                 query, gate = (F.tensors.reshape(F.tensors.slice(qg, starts=(i, ), ends=(i + 1, ), axes=(2, )),
                                                  (1, c.num_attention_heads, c.head_dim)) for i in (0, 1))
                 key, val = (F.tensors.reshape(p(part), (1, c.num_key_value_heads, c.head_dim)) for part in ('k', 'v'))
-                query = rms_norm(query, weights['self_attn.q_norm.weight'], c.epsilon, name=name + '_q_norm')
-                key = rms_norm(key, weights['self_attn.k_norm.weight'], c.epsilon, name=name + '_k_norm')
+                query = normalize(query, weights['self_attn.q_norm.weight'], name + '_q_norm')
+                key = normalize(key, weights['self_attn.k_norm.weight'], name + '_k_norm')
                 query, key = (F.nn.rope(x, cosine, sine, rotary_dim=c.rotary_dim, name=name + '_' + part + '_rope')
                               for part, x in (('q', query), ('k', key)))
+                # K and V round to the cache element type when stored; decode Q stays in its type.
                 packed_q, packed_k, packed_v = (F.tensors.pack(x, 8, axis=-1) for x in (query, key, val))
                 no_advance = F.builtin.scalar_const(tensor_type('bool', ()), False)
                 layout = ('seq', 'head', 'dim')
@@ -186,7 +212,9 @@ class Qwen35DenseImporter:
                                                              layout=layout)
                 attended = F.nn.paged_attention(packed_q, state, layer_id, scale=c.head_dim**-0.5, layout=layout,
                                                 hidden_size=c.query_size)
-                gated = F.math.mul(F.tensors.unpack(attended, axis=-1), F.math.sigmoid(gate))
+                attended = F.tensors.unpack(attended, axis=-1)
+                gate = F.math.sigmoid(gate)
+                gated = F.math.mul(cast(attended, gate.type.dtype.value, name + '_attention_result'), gate)
                 output = self.project(F.tensors.reshape(gated, (1, c.query_size)), weights, infos,
                                       'self_attn.o_proj.weight', name=name + '_attention_output')
                 return output, state
@@ -201,22 +229,22 @@ class Qwen35DenseImporter:
                     params.append(node)
                     return node
 
-                hidden = parameter('hidden', tensor_type('bfloat16', (1, c.hidden_size)))
+                hidden = parameter('hidden', tensor_type(numerics.hidden, (1, c.hidden_size)))
                 state = parameter('state', state_type)
                 layer_id = parameter('layer_id', tensor_type('int32', ()))
                 if kind == 'full_attention':
                     advance = parameter('advance_sequence', tensor_type('bool', ()))
                     cosine, sine = (parameter(k, rotary_type) for k in ('rotary_cos', 'rotary_sin'))
                 weights = {key: parameter(key, info.storage_type) for key, info in infos.items()}
-                normalized = rms_norm(hidden, weights['input_layernorm.weight'], c.epsilon, name=name + '_input_norm')
+                normalized = normalize(hidden, weights['input_layernorm.weight'], name + '_input_norm')
                 if kind == 'linear_attention':
                     attention, updated = self.linear_attention(normalized, state, layer_id, weights, infos, name)
                 else:
                     attention, updated = self.full_attention(normalized, state, layer_id, advance, cosine, sine,
                                                              weights, infos, name)
-                residual = F.math.add(hidden, attention, name=name + '_attention_residual')
-                normalized = rms_norm(residual, weights['post_attention_layernorm.weight'], c.epsilon,
-                                      name=name + '_post_norm')
+                residual = F.math.add(hidden, cast(attention, numerics.hidden, name + '_attention_hidden'),
+                                      name=name + '_attention_residual')
+                normalized = normalize(residual, weights['post_attention_layernorm.weight'], name + '_post_norm')
                 gate_key, up_key = 'mlp.gate_proj.weight', 'mlp.up_proj.weight'
                 if infos[gate_key].quant_type is not None and infos[up_key].quant_type is not None:
                     scale = F.builtin.splat_const(
@@ -224,27 +252,34 @@ class Qwen35DenseImporter:
                     mlp = F.nn.matmul_glu(normalized, weights[gate_key], weights[up_key], scale, scale,
                                           activation='silu', weight_block_n=128, weight_block_k=128,
                                           gate_weight_encoding=infos[gate_key].quant_type,
-                                          up_weight_encoding=infos[up_key].quant_type, name=name + '_mlp_gate_up')
+                                          up_weight_encoding=infos[up_key].quant_type, **quantization,
+                                          name=name + '_mlp_gate_up')
                 else:
                     gate = self.project(normalized, weights, infos, gate_key, name=name + '_mlp_gate')
                     up = self.project(normalized, weights, infos, up_key, name=name + '_mlp_up')
                     mlp = F.math.mul(F.math.mul(gate, F.math.sigmoid(gate)), up)
                 mlp = self.project(mlp, weights, infos, 'mlp.down_proj.weight', name=name + '_mlp_down')
-                output = F.math.add(residual, mlp, name=name + '_output')
+                output = F.math.add(residual, cast(mlp, numerics.hidden, name + '_mlp_hidden'), name=name + '_output')
                 self.function(name, params, (output, updated),
                               attrs={'calling_convention': 'device', 'noinline': True, 'reusable': True})
                 return name, tuple(infos)
 
             def forward(self):
-                ids = self.input('input_ids', tensor_type('int32', (1, )), id='input_ids')
+                emb_key = importer.model_prefix + 'embed_tokens.weight'
+                emb_info = importer.info(emb_key, (c.vocab_size, c.hidden_size))
+                if importer.part in ('middle', 'suffix'):
+                    ids = hidden = self.input('hidden', tensor_type(numerics.hidden, (1, c.hidden_size)), id='hidden')
+                else:
+                    ids = self.input('input_ids', tensor_type('int32', (1, )), id='input_ids')
                 entry_gdn = gdn = self.input('gated_delta_net_state', importer.gdn_config.ref_type, id='gdn_state')
                 entry_paged = paged = self.input('paged_attention_state', importer.paged_config.ref_type,
                                                  id='paged_state')
-                emb_key = importer.model_prefix + 'embed_tokens.weight'
-                emb_info = importer.info(emb_key, (c.vocab_size, c.hidden_size))
-                embedding = self.weight_at(emb_key, emb_info.shape)
-                attrs = {} if emb_info.quant_type is None else {'weight_encoding': emb_info.quant_type}
-                hidden = F.nn.embedding(ids, embedding, padding_idx=c.padding_idx, **attrs, name='token_embedding')
+                if importer.part in (None, 'prefix'):
+                    embedding = self.weight_at(emb_key, emb_info.shape)
+                    attrs = {} if emb_info.quant_type is None else {'weight_encoding': emb_info.quant_type}
+                    if emb_info.quant_type is not None and numerics.hidden != 'bfloat16':
+                        attrs['output_data_type'] = numerics.hidden
+                    hidden = F.nn.embedding(ids, embedding, padding_idx=c.padding_idx, **attrs, name='token_embedding')
                 positions = F.nn.rotary_embedding(hidden, paged, head_dim=c.rotary_dim, theta=c.rope_theta,
                                                   name='position_embeddings')
                 cosine, sine = F.tensors.get_items(positions, 0, 1, name_prefix='main_rotary')
@@ -279,8 +314,13 @@ class Qwen35DenseImporter:
                         gdn = updated
                     else:
                         paged = updated
+                if importer.part in ('prefix', 'middle'):
+                    self.function('main', (ids, entry_gdn, entry_paged), (hidden, gdn, paged))
+                    return
+                if importer.part == 'suffix':
+                    embedding = self.weight_at(emb_key, emb_info.shape)
                 norm = self.weight_at(importer.model_prefix + 'norm.weight', (c.hidden_size, ))
-                hidden = rms_norm(hidden, norm, c.epsilon, name='final_norm')
+                hidden = rms_norm(hidden, norm, c.epsilon, name='final_norm', output_dtype=numerics.normalized)
                 lm_key = 'lm_head.weight' if 'lm_head.weight' in importer.checkpoint.keys else emb_key
                 lm_info = importer.info(lm_key, (c.vocab_size, c.hidden_size))
                 head = embedding if lm_key == emb_key else self.weight_at(lm_key, lm_info.shape)
@@ -297,6 +337,10 @@ class Qwen35DenseImporter:
                                                                                              for i in self.layers),
             'hidden_size': c.hidden_size, 'vocab_size': c.vocab_size, 'numerical_contract': 'nncase'
         }
+        if self.numerics.name != 'flagmega-bf16':
+            metadata['numerics_profile'] = self.numerics.name
+        if self.part is not None:
+            metadata['model_part'] = self.part
         graph = Graph(dialect='high_level', stage='imported', entry='main', metadata=metadata).build()
         return verify_module(
             attach_import_source_locations(graph, architecture=metadata['architecture'], revision=self.revision))

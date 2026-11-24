@@ -255,7 +255,9 @@ def paged_attention_scalar_value(
         probabilities = context.torch.softmax(
             scores, dim=-1, dtype=context.torch.float32
         ).to(dtype=query.dtype)
-        results.append(context.torch.einsum("hs,hsd->hd", probabilities, expanded_value[:, :length]))
+        # A cache narrower than the query (FP16 KV, FP32 decode Q) widens to it.
+        values = expanded_value[:, :length].to(probabilities.dtype)
+        results.append(context.torch.einsum("hs,hsd->hd", probabilities, values))
     result = context.torch.stack(results)
     return from_seq_head_dim(result, layout).contiguous()
 
