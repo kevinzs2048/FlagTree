@@ -23,4 +23,6 @@ TLE_SUPPORTED_PRIMITIVES = [
     "gpu.warp_specialize",
     "gpu.buffered_tensor.load",
     "gpu.buffered_tensor.store",
+    "gpu.buffered_tensor.subslice",
+    "gpu.set_layout",
 ]
