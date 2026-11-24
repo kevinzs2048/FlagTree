@@ -14,6 +14,54 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     auto *const ftt_result_0 = {{ call.result_0 | cppexpr }};
     auto *const ftt_result_1 = {{ call.result_1 | cppexpr }};
 {% set ftt_hmx = call.weight_encoding == "Q8_0" and (call.activation_quantization | default(none)) == "fp16_hmx" and call.local_m > 1 %}
+{% if ftt_hmx and call.local_n_capacity % 32 == 0 %}
+    {
+        // Every 32-column block of a row lands contiguously in one of the two
+        // FP32 outputs at a fixed row stride (checked once): HMX writes there.
+        // Offsets (and which output) are fixed per call site; the buffers'
+        // addresses are not (a new FastRPC call may map them elsewhere).
+        auto ftt_field_at = [&](ftt::dim_t interleaved_m, ftt::dim_t interleaved_offsets) -> int {
+            return ({{ call.field | cppexpr }}) == 0 ? 0 : 1; };
+        auto ftt_offset_at = [&](ftt::dim_t interleaved_m, ftt::dim_t interleaved_offsets) -> ftt::dim_t {
+            return (({{ call.field | cppexpr }}) == 0) ? ({{ call.destination_0_offset | cppexpr }})
+                                                        : ({{ call.destination_1_offset | cppexpr }}); };
+        static int ftt_direct;  // 0 unchecked, 1 dense blocks, -1 not
+        static unsigned char ftt_block_field[{{ call.local_n_capacity // 32 }}];
+        static ftt::dim_t ftt_block_offset[{{ call.local_n_capacity // 32 }}];
+        static ftt::dim_t ftt_direct_stride;
+        if (!ftt_direct) {
+            bool ok = std::is_same_v<std::remove_pointer_t<decltype(ftt_result_0)>, float>
+                && std::is_same_v<std::remove_pointer_t<decltype(ftt_result_1)>, float>;
+            const ftt::dim_t stride = ftt_offset_at(1, 0) - ftt_offset_at(0, 0);
+            for (ftt::dim_t block = 0; ok && block < {{ call.local_n_capacity // 32 }}LL; ++block) {
+                ftt_block_field[block] = static_cast<unsigned char>(ftt_field_at(0, block * 32));
+                ftt_block_offset[block] = ftt_offset_at(0, block * 32);
+                for (ftt::dim_t interleaved_m = 0; ok && interleaved_m < {{ call.local_m }}LL; ++interleaved_m)
+                    for (ftt::dim_t j = 0; ok && j < 32; ++j) {
+                        const ftt::dim_t interleaved_offsets = block * 32 + j;
+                        ok = ({{ call.n_mask | cppexpr }})
+                            && ftt_field_at(interleaved_m, interleaved_offsets) == ftt_block_field[block]
+                            && ftt_offset_at(interleaved_m, interleaved_offsets) == ftt_block_offset[block] + interleaved_m * stride + j;
+                    }
+            }
+            ftt_direct = ok ? 1 : -1;
+            ftt_direct_stride = stride;
+        }
+        float *ftt_blocks[{{ call.local_n_capacity // 32 }}];
+        if (ftt_direct > 0)
+            for (ftt::dim_t block = 0; block < {{ call.local_n_capacity // 32 }}LL; ++block)
+                ftt_blocks[block] = (ftt_block_field[block] ? reinterpret_cast<float *>(ftt_result_1)
+                                                            : reinterpret_cast<float *>(ftt_result_0)) + ftt_block_offset[block];
+        if (ftt_direct > 0 && ftt::hexagon::q8_0_hmx_rows<{{ call.k }}, {{ call.local_m }}>(
+                [&](ftt::dim_t interleaved_m) { return ftt_source + ({{ call.source_row_offset | cppexpr }}); },
+                [&](ftt::dim_t interleaved_offsets) { const ftt::dim_t interleaved_m = 0; (void)interleaved_m;
+                    return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); },
+                [&](ftt::dim_t interleaved_offsets) -> bool { const ftt::dim_t interleaved_m = 0; (void)interleaved_m;
+                    return {{ call.n_mask | cppexpr }}; },
+                {{ call.local_n_capacity }}LL, nullptr, ftt_direct_stride, ftt_blocks))
+            return;
+    }
+{% endif %}
 {% if ftt_hmx %}
     // Every row of the chunk on HMX at once (the weights stream once).
     alignas(128) static float ftt_hmx_rows[{{ call.local_m * call.local_n_capacity }}];

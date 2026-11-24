@@ -17,6 +17,7 @@
 #include <hexagon_types.h>
 #include <hvx_hexagon_protos.h>
 #include <ftt/arch/hexagon/pool.h>
+#include <ftt/arch/hexagon/math_hvx.h>
 #include <math.h>
 #include <type_traits>
 #include <stdint.h>
@@ -138,6 +139,51 @@ inline bool gdn_delta_rule(const Q *qkv_any, S *state_any, C *core_any, const fl
     parallel_parts(gdn_delta_part<KeyDim>, &job);
     return true;
     }
+}
+
+// The GDN output norm of prefill rows on HVX, in place: per token t and value
+// head h over x = rows + t * stride + h * ValueDim,
+//   x = ((x * rsqrt(mean(x^2) + epsilon)) * weight) * silu(z)
+// with z at the same offsets from `z` (the template's arithmetic; summation
+// order and the exponential differ by FP32 rounding).
+template <int ValueDim>
+inline void gdn_norm_gate_rows(float *rows, const float *z, const float *weight, int64_t stride, int64_t tokens,
+                               int64_t heads, float epsilon, bool accurate_silu) {
+    static_assert(ValueDim % 32 == 0, "value_dim must fill HVX vectors");
+    (void)accurate_silu;  // both forms are x / (1 + exp(-x)) here
+    constexpr int vectors = ValueDim / 32;
+#if defined(FTT_GDN_NO_NORM_ROWS)
+    for (int64_t t = 0; t < tokens; ++t)
+        for (int64_t h = 0; h < heads; ++h) {
+            float *x = rows + t * stride + h * ValueDim;
+            const float *g = z + t * stride + h * ValueDim;
+            float square_sum = 0.0f;
+            for (int v = 0; v < ValueDim; ++v) square_sum += x[v] * x[v];
+            const float inverse_rms = ftt::rsqrt(square_sum / float(ValueDim) + epsilon);
+            for (int v = 0; v < ValueDim; ++v) x[v] = ((x[v] * inverse_rms) * weight[v]) * ftt::silu(g[v]);
+        }
+    return;
+#endif
+    parallel_for(tokens * heads, [&](int64_t begin, int64_t end) {
+        for (int64_t i = begin; i < end; ++i) {
+            const int64_t t = i / heads, h = i % heads;
+            float *x = rows + t * stride + h * ValueDim;
+            const float *g = z + t * stride + h * ValueDim;
+            HVX_Vector value[vectors];
+            HVX_Vector squares = Q6_V_vzero();
+            for (int k = 0; k < vectors; ++k) {
+                value[k] = *reinterpret_cast<const HVX_UVector *>(x + 32 * k);
+                squares = Q6_Vsf_vadd_VsfVsf(squares, Q6_Vsf_vmpy_VsfVsf(value[k], value[k]));
+            }
+            const HVX_Vector inverse_rms = hvx_splat_sf(ftt::rsqrt(hvx_sum_sf(squares) / float(ValueDim) + epsilon));
+            for (int k = 0; k < vectors; ++k) {
+                const HVX_Vector gate = *reinterpret_cast<const HVX_UVector *>(g + 32 * k);
+                const HVX_Vector w = *reinterpret_cast<const HVX_UVector *>(weight + 32 * k);
+                *reinterpret_cast<HVX_UVector *>(x + 32 * k) =
+                    Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(value[k], inverse_rms), w), hvx_silu(gate));
+            }
+        }
+    });
 }
 
 } // namespace hexagon

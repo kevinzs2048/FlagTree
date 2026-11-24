@@ -1,0 +1,143 @@
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == attention_combine_family|default("paged_attention_combine") and call.variant == "decode" %}
+{# Merge per-context-shard online-softmax states into one attention output.
+
+   Two passes over the shards, as in the Triton form: the first finds the
+   merged maximum, the second rescales each shard's sum and accumulator by
+   exp(shard_max - merged_max). The two-pass structure is what makes the merge
+   numerically stable -- rescaling against a running maximum instead would
+   change the result. #}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const ftt_partial_max = {{ call.partial_max | cppexpr }};
+    auto *const ftt_partial_sum = {{ call.partial_sum | cppexpr }};
+    auto *const ftt_partial_accumulator = {{ call.partial_accumulator | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.family == "paged_attention_gated_combine" %}
+    auto *const ftt_gate = {{ call.gate | cppexpr }};
+{% endif %}
+{% if call.context_shards == 1 and call.family == "paged_attention_combine" and call.head_dim | default(0) %}
+    {
+        // One context shard: merged = acc / sum (the factor exp(max - max) is
+        // exactly 1). With every output active, the result and accumulator at
+        // base + index and the sum at base + index / head_dim (checked once),
+        // the rows run through plain pointers over the worker pool.
+        auto ftt_offsets = [&](ftt::dim_t attention_output_offsets, ftt::dim_t &result, ftt::dim_t &sum, ftt::dim_t &acc) {
+            const ftt::dim_t attention_part = 0;
+            const ftt::dim_t attention_index = {{ call.partial_owner | cppexpr }};
+            const ftt::dim_t attention_sum_index = {{ call.partial_sum_owner | cppexpr }};
+            const ftt::dim_t attention_accumulator_index = {{ call.partial_accumulator_owner | cppexpr }};
+            (void)attention_part; (void)attention_index; (void)attention_sum_index; (void)attention_accumulator_index;
+            result = {{ call.result_offset | cppexpr }};
+            sum = attention_sum_index * {{ call.partial_sum_owner_stride }}LL + ({{ call.partial_sum_offset | cppexpr }});
+            acc = attention_accumulator_index * {{ call.partial_accumulator_owner_stride }}LL + ({{ call.partial_accumulator_offset | cppexpr }});
+        };
+        constexpr ftt::dim_t ftt_dim = {{ call.head_dim }}LL;
+        static int ftt_dense;  // 0 unchecked, 1 dense, -1 not
+        static ftt::dim_t ftt_result_base, ftt_sum_base, ftt_acc_base;
+        if (!ftt_dense) {
+            bool ok = {{ "true" if call.local_capacity % call.head_dim == 0 else "false" }};
+            ftt_offsets(0, ftt_result_base, ftt_sum_base, ftt_acc_base);
+            for (ftt::dim_t attention_output_offsets = 0; ok && attention_output_offsets < {{ call.local_capacity }}LL;
+                 ++attention_output_offsets) {
+                ftt::dim_t result, sum, acc;
+                ftt_offsets(attention_output_offsets, result, sum, acc);
+                ok = ({{ call.active | cppexpr }}) && ({{ call.writer_active | cppexpr }})
+                    && result == ftt_result_base + attention_output_offsets && acc == ftt_acc_base + attention_output_offsets
+                    && sum == ftt_sum_base + attention_output_offsets / ftt_dim;
+            }
+            ftt_dense = ok ? 1 : -1;
+        }
+        if (ftt_dense > 0) {
+            ftt::hexagon::parallel_for({{ call.local_capacity }}LL / ftt_dim, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+                for (ftt::dim_t row = ftt_begin; row < ftt_end; ++row) {
+                    const float sum = ftt::to_float(ftt_partial_sum[ftt_sum_base + row]);
+                    for (ftt::dim_t d = 0; d < ftt_dim; ++d) {
+                        const ftt::dim_t i = row * ftt_dim + d;
+                        ftt_result[ftt_result_base + i] = ftt::store_as(ftt_result,
+                            ftt::to_float(ftt_partial_accumulator[ftt_acc_base + i]) / sum);
+                    }
+                }
+            });
+            return;
+        }
+    }
+{% endif %}
+{{ entry.parallel_loop("attention_output_offsets", call.local_capacity) }} {
+        if (!(({{ call.active | cppexpr }})
+              && ({{ call.writer_active | cppexpr }}))) {
+            continue;
+        }
+        const ftt::dim_t attention_head = {{ call.head | cppexpr }};
+        const ftt::dim_t attention_dimension = {{ call.dimension | cppexpr }};
+        (void)attention_head;
+        (void)attention_dimension;
+        float attention_merged_max = -__builtin_inff();
+        FTT_UNROLL
+        for (ftt::dim_t attention_part = 0;
+             attention_part < {{ call.context_shards }}LL; ++attention_part) {
+            const ftt::dim_t attention_index = {{ call.partial_owner | cppexpr }};
+            attention_merged_max = ftt::max(
+                attention_merged_max,
+                ftt::to_float(ftt_partial_max[
+                    attention_index * {{ call.partial_max_owner_stride }}LL
+                    + ({{ call.partial_max_offset | cppexpr }})]));
+        }
+        float attention_merged_sum = 0.0f;
+        float attention_merged_accumulator = 0.0f;
+{# Each state is read from its own source owner: a state with a unit Dim
+   extent (max, sum) can live on a different owner than the accumulator when
+   Dim is sharded. Owners equal to the max owner reuse attention_index. #}
+{% set sum_index = "attention_index" if call.partial_sum_owner == call.partial_owner else "attention_sum_index" %}
+{% set accumulator_index = "attention_index" if call.partial_accumulator_owner == call.partial_owner else "attention_accumulator_index" %}
+        FTT_UNROLL
+        for (ftt::dim_t attention_part = 0;
+             attention_part < {{ call.context_shards }}LL; ++attention_part) {
+            const ftt::dim_t attention_index = {{ call.partial_owner | cppexpr }};
+{% if sum_index != "attention_index" %}
+            const ftt::dim_t attention_sum_index = {{ call.partial_sum_owner | cppexpr }};
+{% endif %}
+{% if accumulator_index != "attention_index" %}
+            const ftt::dim_t attention_accumulator_index = {{ call.partial_accumulator_owner | cppexpr }};
+{% endif %}
+            const float attention_factor = ftt::exp(
+                ftt::to_float(ftt_partial_max[
+                    attention_index * {{ call.partial_max_owner_stride }}LL
+                    + ({{ call.partial_max_offset | cppexpr }})])
+                - attention_merged_max);
+            attention_merged_sum +=
+                ftt::to_float(ftt_partial_sum[
+                    {{ sum_index }} * {{ call.partial_sum_owner_stride }}LL
+                    + ({{ call.partial_sum_offset | cppexpr }})])
+                * attention_factor;
+            attention_merged_accumulator +=
+                ftt::to_float(ftt_partial_accumulator[
+                    {{ accumulator_index }} * {{ call.partial_accumulator_owner_stride }}LL
+                    + ({{ call.partial_accumulator_offset | cppexpr }})])
+                * attention_factor;
+        }
+        float attention_merged =
+            attention_merged_accumulator / attention_merged_sum;
+{% if call.family == "paged_attention_gated_combine" %}
+{# The gate is rounded to the output dtype before and after multiplying, as in
+   the Triton form. #}
+        const float attention_sigmoid = ftt::to_float(ftt::store_as(
+            ftt_result,
+            ftt::sigmoid(
+                ftt::to_float(ftt_gate[{{ call.gate_offset | cppexpr }}]))));
+        attention_merged = ftt::to_float(ftt::store_as(
+            ftt_result,
+            ftt::to_float(ftt::store_as(ftt_result, attention_merged))
+                * attention_sigmoid));
+{% endif %}
+        ftt_result[{{ call.result_offset | cppexpr }}] =
+            ftt::store_as(ftt_result, attention_merged);
+    }
+{{ entry.parallel_loop_end() }}
+}
+
+
+{% endif %}
+{% endfor %}

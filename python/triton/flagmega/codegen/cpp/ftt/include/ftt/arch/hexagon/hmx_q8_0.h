@@ -146,7 +146,18 @@ struct hmx_call {
     unsigned char *vtcm;
     uint32_t activation_offset, weight_offset;  // from vtcm
     int64_t group_first, group_count;
+    // A fused GLU: panels alternate gate (base) and up (base_b) of one column
+    // block; the gate rows wait in glu_gate, out takes silu(gate) * up.
+    const unsigned char *base_b = nullptr;
+    float *glu_gate = nullptr;
+    // Per column block (32 columns), the destination of row 0 (null: out + column).
+    float *const *panel_out = nullptr;
 };
+
+inline const unsigned char *hmx_panel_source(const hmx_call &c, int64_t panel) {
+    const int64_t bytes = int64_t(q8_0_row_bytes(c.k)) * 32;
+    return c.base_b ? ((panel & 1) ? c.base_b : c.base) + (panel >> 1) * bytes : c.base + panel * bytes;
+}
 
 // Activation tile (row tile rt, K tile kt): row pairs interleaved as FP16.
 inline void hmx_pack_tile(const hmx_call &c, int64_t rt, int64_t kt, unsigned char *target) {
@@ -161,7 +172,7 @@ inline void hmx_pack_tile(const hmx_call &c, int64_t rt, int64_t kt, unsigned ch
 
 // Panel `panel` (K tiles) -> FP16 HMX weight tiles at `target`.
 inline void hmx_dequantize_panel(const hmx_call &c, int64_t panel, unsigned char *target) {
-    const unsigned char *tiles = c.base + panel * q8_0_row_bytes(c.k) * 32;
+    const unsigned char *tiles = hmx_panel_source(c, panel);
     auto *dst = reinterpret_cast<HVX_Vector *>(target);
     for (int64_t pair = 0; pair < c.k_tiles / 2; ++pair) {
         const auto *vectors = reinterpret_cast<const HVX_UVector *>(tiles + pair * q8_0_pair_bytes);
@@ -198,12 +209,11 @@ inline void hmx_wait_at_least(const unsigned *counter, unsigned value) {
 inline void hmx_produce(hmx_pipeline &pipe, unsigned worker) {
     hmx_call &c = *pipe.call;
     const uint64_t panel_bytes = uint64_t(c.k_tiles) * hmx_tile_bytes;
-    const uint64_t source_bytes = uint64_t(q8_0_row_bytes(c.k)) * 32;
     const uint64_t fetch = (uint64_t(q8_0_pair_bytes) << 32) | (uint64_t(q8_0_pair_bytes) << 16) | uint64_t(c.k_tiles / 2);
     unsigned index = 0;
     for (int64_t panel = worker; panel < c.panels; panel += pool_workers, ++index) {
         if (panel + pool_workers < c.panels)
-            Q6_l2fetch_AP(const_cast<unsigned char *>(c.base + (panel + pool_workers) * source_bytes), fetch);
+            Q6_l2fetch_AP(const_cast<unsigned char *>(hmx_panel_source(c, panel + pool_workers)), fetch);
         if (index >= pipe.slots) hmx_wait_at_least(&pipe.consumed[worker], index - unsigned(pipe.slots) + 1);
 #if !defined(FTT_HMX_ABLATE) || FTT_HMX_ABLATE != 1
         hmx_dequantize_panel(c, panel, c.vtcm + pipe.slot_offset[worker] + (index % pipe.slots) * panel_bytes);
@@ -244,14 +254,23 @@ inline void hmx_consume(hmx_pipeline &pipe) {
             if (rt + 1 == c.row_tiles)  // every HMX read of this slot is done
                 __atomic_store_n(&pipe.consumed[worker], index + 1, __ATOMIC_RELEASE);
             const auto *result = reinterpret_cast<const HVX_Vector *>(c.vtcm + acc);
-            const int64_t column = panel * 32;
+            const int64_t block = c.base_b ? panel >> 1 : panel;
+            float *const row0 = c.panel_out ? c.panel_out[block] : c.out + block * 32;
             for (int q = 0; q < 16; ++q) {
                 const HVX_VectorPair pair = Q6_Wsf_vcvt_Vhf(result[q]);  // even lanes row 2q, odd 2q + 1
                 for (int r = 0; r < 2; ++r) {
                     const int64_t row = rt * 32 + 2 * q + r;
-                    if (row < c.rows)
-                        *reinterpret_cast<HVX_UVector *>(c.out + row * c.out_stride + column) =
-                            r ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair);
+                    if (row >= c.rows) continue;
+                    const HVX_Vector value = r ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair);
+                    if (!c.base_b) {
+                        *reinterpret_cast<HVX_UVector *>(row0 + row * c.out_stride) = value;
+                    } else if (!(panel & 1)) {
+                        reinterpret_cast<HVX_Vector *>(c.glu_gate)[row] = value;
+                    } else {  // glu_combine's arithmetic
+                        const HVX_Vector gate = reinterpret_cast<const HVX_Vector *>(c.glu_gate)[row];
+                        *reinterpret_cast<HVX_UVector *>(row0 + row * c.out_stride) =
+                            Q6_Vsf_vmpy_VsfVsf(hvx_silu(gate), value);
+                    }
                 }
             }
         }
@@ -260,17 +279,15 @@ inline void hmx_consume(hmx_pipeline &pipe) {
     if (hvx_locked) qurt_hvx_unlock();
 }
 
-// out: row m of the product at out + m * out_stride (default: capacity).
-template <int64_t K, int64_t M, class SourceAt, class RowAt, class Active>
-inline bool q8_0_hmx_rows(SourceAt source_at, RowAt row_at, Active active, int64_t capacity, float *out,
-                          int64_t out_stride = -1) {
+// The products of M activation rows with `rows` planned matrix rows (base; and
+// as many of base_b for a fused GLU) on HMX; see hmx_call for the outputs.
+template <int64_t K, int64_t M, class SourceAt>
+inline bool hmx_rows_run(SourceAt source_at, const unsigned char *base, const unsigned char *base_b, int64_t rows,
+                         float *out, int64_t out_stride, float *const *panel_out) {
     static_assert(K % 64 == 0, "panel tile pairs");
 #if defined(FTT_HEXAGON_ROWS_PROFILE)
     unsigned long long _rows_t = HAP_perf_get_qtimer_count();
 #endif
-    int64_t rows;
-    const unsigned char *base = q8_0_plan<K>(row_at, active, capacity, rows);
-    if (!base) return false;
     constexpr int64_t k_tiles = K / 32, row_tiles = (M + 31) / 32;
     const uint32_t config = (hexkl_micro_hmx_config_size() + 2047u) & ~2047u;
     const uint64_t activation_bytes = uint64_t(row_tiles) * k_tiles * hmx_tile_bytes;
@@ -282,12 +299,13 @@ inline bool q8_0_hmx_rows(SourceAt source_at, RowAt row_at, Active active, int64
     slots = slots > 4 ? 4 : slots;
     unsigned char *vtcm = hmx_acquire();
     if (!vtcm) return false;
-    if (!prepare_q8_0(base, rows, K)) { hmx_release(); return false; }
+    if (!prepare_q8_0(base, rows, K) || (base_b && !prepare_q8_0(base_b, rows, K))) { hmx_release(); return false; }
     FTT_ROWS_MARK(0);
     const float *sources[M];
     for (int64_t m = 0; m < M; ++m) sources[m] = source_at(m);
-    hmx_call c{base, rows / q8_0_panel_rows, K, k_tiles, M, row_tiles, out_stride < 0 ? capacity : out_stride, sources, out, vtcm,
-               config, uint32_t(config + activation_bytes), 0, 0};
+    alignas(128) static float glu_gate[row_tiles * 32 * 32];
+    hmx_call c{base, (base_b ? 2 : 1) * rows / q8_0_panel_rows, K, k_tiles, M, row_tiles, out_stride, sources, out, vtcm,
+               config, uint32_t(config + activation_bytes), 0, 0, base_b, base_b ? glu_gate : nullptr, panel_out};
     parallel_for(row_tiles * k_tiles, [&c](int64_t begin, int64_t end) {
         for (int64_t t = begin; t < end; ++t)
             hmx_pack_tile(c, t / c.k_tiles, t % c.k_tiles, c.vtcm + c.activation_offset + t * hmx_tile_bytes);
@@ -306,6 +324,35 @@ inline bool q8_0_hmx_rows(SourceAt source_at, RowAt row_at, Active active, int64
     return true;
 }
 
+// out: row m of the product at out + m * out_stride (default: capacity).
+// panel_out: per block of 32 columns, its row-0 destination instead.
+template <int64_t K, int64_t M, class SourceAt, class RowAt, class Active>
+inline bool q8_0_hmx_rows(SourceAt source_at, RowAt row_at, Active active, int64_t capacity, float *out,
+                          int64_t out_stride = -1, float *const *panel_out = nullptr) {
+#if defined(FTT_HMX_NO_PANEL_OUT)
+    if (panel_out) return false;
+#endif
+    int64_t rows;
+    const unsigned char *base = q8_0_plan<K>(row_at, active, capacity, rows);
+    if (!base) return false;
+    return hmx_rows_run<K, M>(source_at, base, nullptr, rows, out, out_stride < 0 ? capacity : out_stride, panel_out);
+}
+
+// A GLU on HMX: out row m = silu(x_m gate^T) * (x_m up^T) at out + m * out_stride;
+// both matrices stream once, gate and up panels alternating.
+template <int64_t K, int64_t M, class SourceAt, class RowAtA, class RowAtB, class Active>
+inline bool q8_0_hmx_rows_glu(SourceAt source_at, RowAtA gate_at, RowAtB up_at, Active active, int64_t capacity,
+                              float *out, int64_t out_stride) {
+#if defined(FTT_HMX_NO_GLU)
+    return false;
+#endif
+    int64_t rows_a, rows_b;
+    const unsigned char *a = q8_0_plan<K>(gate_at, active, capacity, rows_a);
+    const unsigned char *b = q8_0_plan<K>(up_at, active, capacity, rows_b);
+    if (!a || !b || a == b || rows_a != rows_b) return false;
+    return hmx_rows_run<K, M>(source_at, a, b, rows_a, out, out_stride, nullptr);
+}
+
 // A GLU's gate and up rows on HMX: both or neither.
 template <int64_t K, int64_t M, class SourceAt, class RowAtA, class RowAtB, class Active>
 inline bool q8_0_hmx_rows_pair(SourceAt source_at, RowAtA a_at, RowAtB b_at, Active active, int64_t capacity,
@@ -322,7 +369,9 @@ inline bool q8_0_hmx_rows_pair(SourceAt source_at, RowAtA a_at, RowAtB b_at, Act
 #else  // no HexKL at build time: the callers take their scalar fp16_hmx path
 
 template <int64_t K, int64_t M, class SourceAt, class RowAt, class Active>
-inline bool q8_0_hmx_rows(SourceAt, RowAt, Active, int64_t, float *) { return false; }
+inline bool q8_0_hmx_rows(SourceAt, RowAt, Active, int64_t, float *, int64_t = -1, float *const * = nullptr) { return false; }
+template <int64_t K, int64_t M, class SourceAt, class RowAtA, class RowAtB, class Active>
+inline bool q8_0_hmx_rows_glu(SourceAt, RowAtA, RowAtB, Active, int64_t, float *, int64_t) { return false; }
 template <int64_t K, int64_t M, class SourceAt, class RowAtA, class RowAtB, class Active>
 inline bool q8_0_hmx_rows_pair(SourceAt, RowAtA, RowAtB, Active, int64_t, float *, float *) { return false; }
 

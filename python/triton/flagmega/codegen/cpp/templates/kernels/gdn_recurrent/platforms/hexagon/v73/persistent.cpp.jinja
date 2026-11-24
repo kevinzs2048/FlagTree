@@ -311,6 +311,39 @@ static FTT_DEVICE void {{ call.symbol }}__norm({{ entry.device_signature(call) }
     auto *const ftt_gdn_scratch = {{ call.core_scratch | cppexpr }};
 {% if call.tokens | default(1) > 1 %}
     (void)ftt_gdn_scratch;
+{% if call.value_dim % 32 == 0 %}
+    {
+        // Rows of FP32 values, z and results at token * stride + head * value_dim
+        // + v (checked once): every (token, head) on HVX, in place.
+        auto ftt_z_at = [&](ftt::dim_t gdn_token, ftt::dim_t local_values) -> ftt::dim_t {
+            const ftt::dim_t global_value = local_values; (void)global_value; return {{ call.z_offset | cppexpr }}; };
+        auto ftt_out_at = [&](ftt::dim_t gdn_token, ftt::dim_t local_values) -> ftt::dim_t {
+            const ftt::dim_t global_value = local_values; (void)global_value; return {{ call.result_offset | cppexpr }}; };
+        static int ftt_norm_rows;  // 0 unchecked, 1 dense, -1 not
+        static ftt::dim_t ftt_norm_stride;
+        if (!ftt_norm_rows) {
+            bool ok = std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_gdn_result)>>, float>
+                && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_gdn_z)>>, float>
+                && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_gdn_norm_weight)>>, float>;
+            const ftt::dim_t stride = ftt_out_at(1, 0) - ftt_out_at(0, 0);
+            for (ftt::dim_t gdn_token = 0; ok && gdn_token < {{ call.tokens }}LL; ++gdn_token) {
+                const ftt::dim_t core = {{ call.result_token_offset | cppexpr }};
+                for (ftt::dim_t v = 0; ok && v < {{ call.value_heads * call.value_dim }}LL; ++v)
+                    ok = core == gdn_token * stride && ftt_out_at(gdn_token, v) == gdn_token * stride + v
+                        && ftt_z_at(gdn_token, v) == ftt_z_at(0, 0) + gdn_token * stride + v;
+            }
+            ftt_norm_rows = ok ? 1 : -1;
+            ftt_norm_stride = stride;
+        }
+        if (ftt_norm_rows > 0) {
+            ftt::hexagon::gdn_norm_gate_rows<{{ call.value_dim }}>(reinterpret_cast<float *>(ftt_gdn_result),
+                reinterpret_cast<const float *>(ftt_gdn_z) + ftt_z_at(0, 0), reinterpret_cast<const float *>(ftt_gdn_norm_weight),
+                ftt_norm_stride, {{ call.tokens }}LL, {{ call.value_heads }}LL, {{ call.epsilon | cppfloat }},
+                {{ "true" if call.accurate_norm_silu else "false" }});
+            return;
+        }
+    }
+{% endif %}
     for (ftt::dim_t gdn_token = 0; gdn_token < {{ call.tokens }}LL; ++gdn_token) {
         const auto *const ftt_gdn_core = ftt_gdn_result + ({{ call.result_token_offset | cppexpr }});
         ftt::hexagon::parallel_for({{ call.value_heads }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {

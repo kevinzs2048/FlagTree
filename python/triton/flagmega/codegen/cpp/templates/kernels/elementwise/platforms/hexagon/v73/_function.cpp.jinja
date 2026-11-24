@@ -1,0 +1,100 @@
+#include <cmath>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{# ftt_value from lhs_value (and rhs_value): the generic template's arithmetic. #}
+{% macro ftt_value_code(call) -%}
+{% if call.fusion_lines | default(()) %}
+{% set program = call | cppfusion %}
+{% for line in program.lines %}
+        {{ line }}
+{% endfor %}
+        const float ftt_value = {{ program.value }};
+{% else %}
+{% if call.variant == "add" %}
+        const float ftt_value = lhs_value + rhs_value;
+{% elif call.variant == "mul" %}
+        const float ftt_value = lhs_value * rhs_value;
+{% elif call.variant == "div" %}
+        const float ftt_value = lhs_value / rhs_value;
+{% elif call.variant == "sigmoid" %}
+        const float ftt_value = ftt::sigmoid(lhs_value);
+{% elif call.variant == "silu" %}
+{% if call.math_mode | default('fast') == 'accurate' %}
+        const float ftt_value = lhs_value / (1.0f + expf(-lhs_value));
+{% else %}
+        const float ftt_value = lhs_value * ftt::sigmoid(lhs_value);
+{% endif %}
+{% elif call.variant == "cast" %}
+        const float ftt_value = lhs_value;
+{% endif %}
+{% endif %}
+{%- endmacro %}
+{% for call in render_calls %}
+{% if call.family == "elementwise" and call.variant == elementwise_variant %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+{% set ftt_binary = call.variant in ("add", "mul", "div") %}
+    {
+        // Every element active and every operand at base + index (checked
+        // once): the loop reads and writes through plain pointers.
+        auto ftt_lhs_at = [&](ftt::dim_t local_offsets) -> ftt::dim_t { return {{ call.lhs_offset | cppexpr }}; };
+{% if ftt_binary %}
+        auto ftt_rhs_at = [&](ftt::dim_t local_offsets) -> ftt::dim_t { return {{ call.rhs_offset | cppexpr }}; };
+{% endif %}
+        auto ftt_out_at = [&](ftt::dim_t local_offsets) -> ftt::dim_t { return {{ call.result_offset | cppexpr }}; };
+        static int ftt_dense;  // 0 unchecked, 1 dense, -1 not
+        if (!ftt_dense) {
+            bool ok = true;
+            for (ftt::dim_t local_offsets = 0; ok && local_offsets < {{ call.local_capacity }}LL; ++local_offsets)
+                ok = ({{ call.active | cppexpr }}) && ({{ call.lhs_read_active | default('True') | cppexpr }})
+{% if ftt_binary %}
+                    && ({{ call.rhs_read_active | default('True') | cppexpr }}) && ftt_rhs_at(local_offsets) == ftt_rhs_at(0) + local_offsets
+{% endif %}
+                    && ftt_lhs_at(local_offsets) == ftt_lhs_at(0) + local_offsets
+                    && ftt_out_at(local_offsets) == ftt_out_at(0) + local_offsets;
+            ftt_dense = ok ? 1 : -1;
+        }
+        if (ftt_dense > 0) {
+            const ftt::dim_t local_offsets = 0;
+            (void)local_offsets;
+            const auto *const ftt_lhs = ({{ call.lhs | cppexpr }}) + ftt_lhs_at(0);
+{% if ftt_binary %}
+            const auto *const ftt_rhs = ({{ call.rhs | cppexpr }}) + ftt_rhs_at(0);
+{% endif %}
+            auto *const ftt_result = ({{ call.result | cppexpr }}) + ftt_out_at(0);
+            ftt::hexagon::parallel_for({{ call.local_capacity }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+                for (ftt::dim_t ftt_index = ftt_begin; ftt_index < ftt_end; ++ftt_index) {
+                    const float lhs_value = ftt::to_float(ftt_lhs[ftt_index]);
+{% if ftt_binary %}
+                    const float rhs_value = ftt::to_float(ftt_rhs[ftt_index]);
+{% endif %}
+{{ ftt_value_code(call) | indent(12) }}
+                    ftt_result[ftt_index] = ftt::store_as(ftt_result, ftt_value);
+                }
+            });
+            return;
+        }
+    }
+{{ entry.parallel_loop("local_offsets", call.local_capacity) }} {
+        if (!({{ call.active | cppexpr }})) {
+            continue;
+        }
+        const float lhs_value = ({{ call.lhs_read_active | default('True') | cppexpr }})
+            ? ftt::to_float(({{ call.lhs | cppexpr }})[{{ call.lhs_offset | cppexpr }}])
+            : ftt::to_float(ftt::store_as({{ call.lhs | cppexpr }}, {{ call.lhs_other | default(0.0) }}));
+{% if call.variant in ("add", "mul", "div") %}
+        const float rhs_value = ({{ call.rhs_read_active | default('True') | cppexpr }})
+            ? ftt::to_float(({{ call.rhs | cppexpr }})[{{ call.rhs_offset | cppexpr }}])
+            : ftt::to_float(ftt::store_as({{ call.rhs | cppexpr }}, {{ call.rhs_other | default(0.0) }}));
+{% endif %}
+{{ ftt_value_code(call) }}
+        auto *const ftt_result = {{ call.result | cppexpr }};
+        ftt_result[{{ call.result_offset | cppexpr }}] =
+            ftt::store_as(ftt_result, ftt_value);
+    }
+{{ entry.parallel_loop_end() }}
+}
+
+
+{% endif %}
+{% endfor %}
