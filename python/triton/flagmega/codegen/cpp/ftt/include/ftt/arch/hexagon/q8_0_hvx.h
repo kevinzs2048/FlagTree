@@ -519,6 +519,150 @@ inline bool q8_0_rows_pair(const T *source, RowAtA a_at, RowAtB b_at, Active act
     return true;
 }
 
+// ---- several activation rows (a prefill chunk) ------------------------------
+// out[m * stride + n] = row n . source_m for M activation rows: the weights
+// stream once (UDMA into VTCM) and every chunk is applied to the rows eight at
+// a time; per-panel FP32 accumulators carry across a panel's chunks.
+constexpr int q8_0_row_group = 8;
+
+struct q8_0_matmul_job {
+    const unsigned char *base;
+    int64_t panels, k, rows, out_stride;
+    const int16_t *codes;   // rows x k int16 codes
+    const float *scales;    // rows x k / 32 activation scales
+    float *out;
+    unsigned char *vtcm;
+};
+
+// acc[r] += the tile pair at `vectors` for rows [m0, m0 + group).
+template <int Group>
+inline void q8_0_pair_rows(const q8_0_matmul_job &job, const HVX_UVector *vectors, int64_t pair, int64_t m0,
+                           HVX_Vector *acc) {
+    const HVX_VectorPair d = Q6_Wsf_vcvt_Vhf(vectors[16]);
+    for (unsigned j = 0; j < 2; ++j) {
+        const int64_t block = 2 * pair + j;
+        HVX_Vector dot[Group];
+        for (int r = 0; r < Group; ++r) dot[r] = Q6_V_vzero();
+        for (unsigned g = 0; g < 8; ++g) {
+            const HVX_VectorPair wide = Q6_Wh_vunpack_Vb(vectors[8 * j + g]);
+            for (int r = 0; r < Group; ++r) {
+                const uint32_t *words = reinterpret_cast<const uint32_t *>(job.codes + (m0 + r) * job.k) + block * 16;
+                dot[r] = Q6_Vw_vdmpyacc_VwVhRh_sat(dot[r], Q6_V_lo_W(wide), static_cast<int>(words[2 * g]));
+                dot[r] = Q6_Vw_vdmpyacc_VwVhRh_sat(dot[r], Q6_V_hi_W(wide), static_cast<int>(words[2 * g + 1]));
+            }
+        }
+        const HVX_Vector weight_scale = j ? Q6_V_hi_W(d) : Q6_V_lo_W(d);
+        for (int r = 0; r < Group; ++r) {
+            const HVX_Vector scale = Q6_Vsf_vmpy_VsfVsf(weight_scale, hvx_f32(job.scales[(m0 + r) * (job.k / 32) + block]));
+            acc[r] = Q6_Vsf_vadd_VsfVsf(acc[r], Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(dot[r]), scale));
+        }
+    }
+}
+
+template <int Group>
+inline void q8_0_chunk_rows(const q8_0_matmul_job &job, const unsigned char *buffer, unsigned chunk_pairs,
+                            int64_t pair, int64_t m0, float *panel_acc, bool fresh) {
+    HVX_Vector acc[Group];
+    for (int r = 0; r < Group; ++r)
+        acc[r] = fresh ? Q6_V_vzero() : *reinterpret_cast<const HVX_Vector *>(panel_acc + (m0 + r) * 32);
+    for (unsigned p = 0; p < chunk_pairs; ++p)
+        q8_0_pair_rows<Group>(job, reinterpret_cast<const HVX_UVector *>(buffer + p * q8_0_pair_bytes), pair + p, m0, acc);
+    for (int r = 0; r < Group; ++r) *reinterpret_cast<HVX_Vector *>(panel_acc + (m0 + r) * 32) = acc[r];
+}
+
+inline void q8_0_matmul_part(void *opaque, unsigned part, unsigned parts) {
+    const auto &job = *static_cast<const q8_0_matmul_job *>(opaque);
+    const int64_t first = job.panels * part / parts, last = job.panels * (part + 1) / parts;
+    if (first >= last) return;
+    const int64_t pairs = job.k / 64, panel_bytes = q8_0_row_bytes(job.k) * 32;
+    unsigned chunk_pairs = q8_0_chunk_pairs_max;
+    while (pairs % chunk_pairs) chunk_pairs >>= 1;
+    const unsigned chunk_bytes = chunk_pairs * q8_0_pair_bytes;
+    const unsigned char *source = job.base + first * panel_bytes;
+    const int64_t units = (last - first) * pairs / chunk_pairs;
+    unsigned char *slots = job.vtcm + part * q8_0_slot_bytes;
+    udma_ring &ring = g_udma_rings[part];
+    udma_descriptor *pending[udma_in_flight] = {};
+    for (int64_t u = 0; u < udma_in_flight && u < units; ++u)
+        pending[u] = udma_push(ring, source + u * chunk_bytes, slots + u * chunk_bytes, chunk_bytes);
+    alignas(128) float panel_acc[64 * 32];
+    int64_t panel = first, pair = 0;
+    for (int64_t u = 0; u < units; ++u) {
+        unsigned char *buffer = slots + (u % udma_in_flight) * chunk_bytes;
+        udma_wait(pending[u % udma_in_flight]);
+        int64_t m0 = 0;
+        for (; m0 + q8_0_row_group <= job.rows; m0 += q8_0_row_group)
+            q8_0_chunk_rows<q8_0_row_group>(job, buffer, chunk_pairs, pair, m0, panel_acc, pair == 0);
+        for (; m0 < job.rows; ++m0) q8_0_chunk_rows<1>(job, buffer, chunk_pairs, pair, m0, panel_acc, pair == 0);
+        pair += chunk_pairs;
+        if (u + udma_in_flight < units)
+            pending[u % udma_in_flight] = udma_push(ring, source + (u + udma_in_flight) * chunk_bytes, buffer, chunk_bytes);
+        if (pair == pairs) {
+            for (int64_t m = 0; m < job.rows; ++m)
+                *reinterpret_cast<HVX_UVector *>(job.out + m * job.out_stride + panel * 32) =
+                    *reinterpret_cast<const HVX_Vector *>(panel_acc + m * 32);
+            ++panel;
+            pair = 0;
+        }
+    }
+}
+
+template <int64_t K, int64_t M>
+inline void q8_0_activation_rows(const int16_t *&codes_out, const float *&scales_out) {
+    alignas(128) static int16_t codes[M * K];
+    alignas(128) static float scales[M * (K / 32)];
+    codes_out = codes;
+    scales_out = scales;
+}
+
+// M activation rows (SourceAt(m) -> row m) against one call's weight rows.
+// out[m * capacity + n]; false (nothing written or rearranged) as q8_0_rows.
+template <int64_t K, int64_t M, class SourceAt, class RowAt, class Active>
+inline bool q8_0_rows_m(SourceAt source_at, RowAt row_at, Active active, int64_t capacity, float *out) {
+    static_assert(M >= 1 && M <= 64, "rows of one call");
+    int64_t rows;
+    const unsigned char *base = q8_0_plan<K>(row_at, active, capacity, rows);
+    unsigned char *vtcm = q8_0_vtcm();  // the row form streams through VTCM only
+    if (!base || !vtcm || !prepare_q8_0(base, rows, K)) return false;
+    const int16_t *codes;
+    const float *scales;
+    q8_0_activation_rows<K, M>(codes, scales);
+    for (int64_t m = 0; m < M; ++m)
+        quantize_int16_block32<K>(source_at(m), const_cast<int16_t *>(codes) + m * K,
+                                  const_cast<float *>(scales) + m * (K / 32));
+    q8_0_matmul_job job{base, rows / q8_0_panel_rows, K, M, capacity, codes, scales, out, vtcm};
+    parallel_parts(q8_0_matmul_part, &job);
+    return true;
+}
+
+// Gate and up of a GLU for M rows in one pool job (both or neither).
+template <int64_t K, int64_t M, class SourceAt, class RowAtA, class RowAtB, class Active>
+inline bool q8_0_rows_pair_m(SourceAt source_at, RowAtA a_at, RowAtB b_at, Active active, int64_t capacity,
+                             float *out_a, float *out_b) {
+    int64_t rows_a, rows_b;
+    const unsigned char *a = q8_0_plan<K>(a_at, active, capacity, rows_a);
+    const unsigned char *b = q8_0_plan<K>(b_at, active, capacity, rows_b);
+    unsigned char *vtcm = q8_0_vtcm();
+    if (!a || !b || rows_a != rows_b || a == b || !vtcm) return false;
+    if (!prepare_q8_0(a, rows_a, K) || !prepare_q8_0(b, rows_b, K)) __builtin_trap();
+    const int16_t *codes;
+    const float *scales;
+    q8_0_activation_rows<K, M>(codes, scales);
+    for (int64_t m = 0; m < M; ++m)
+        quantize_int16_block32<K>(source_at(m), const_cast<int16_t *>(codes) + m * K,
+                                  const_cast<float *>(scales) + m * (K / 32));
+    struct pair_job {
+        q8_0_matmul_job first, second;
+    } job{{a, rows_a / q8_0_panel_rows, K, M, capacity, codes, scales, out_a, vtcm},
+          {b, rows_b / q8_0_panel_rows, K, M, capacity, codes, scales, out_b, vtcm}};
+    parallel_parts([](void *opaque, unsigned part, unsigned parts) {
+        auto &pair = *static_cast<pair_job *>(opaque);
+        q8_0_matmul_part(&pair.first, part, parts);
+        q8_0_matmul_part(&pair.second, part, parts);
+    }, &job);
+    return true;
+}
+
 // out[n] = silu(gate[n]) * up[n] over [0, n) on HVX (a fused GLU's combine;
 // silu with the HVX exp, a few ulp from the scalar form). n % 32 == 0.
 inline void glu_combine(const float *gate, const float *up, float *out, int64_t n) {

@@ -76,12 +76,17 @@ def render_triton_package(
         if required is not None and required != "triton":
             raise CodegenError(f"Selected implementation {call.get('implementation')!r} requires codegen backend {required!r}.")
         # The Triton kernels decode the 256-element IQ4_XS/Q4_K super-blocks and
-        # take activations as given; Q8_0 rows and int16 activation rounding
-        # are implemented by the C++ backend only.
+        # take activations as given; Q8_0 rows, int16 activation rounding and
+        # several native GEMV rows (a prefill chunk) are implemented by the C++
+        # backend only. (Other activation_quantization values, e.g.
+        # dynamic_fp8, are Triton's own.)
+        native = {"int16_block32"}
         if (any(call.get(key) == "Q8_0" for key in ("weight_encoding", "b_weight_encoding", "a_weight_encoding"))
-                or call.get("activation_quantization") or call.get("projection_activation_quantization")):
-            raise CodegenError(f"Triton kernels do not implement Q8_0 weights or native activation quantization "
-                               f"(call {call.get('call')!r}); use the C++ backend.")
+                or call.get("activation_quantization") in native
+                or call.get("projection_activation_quantization") in native
+                or (call.get("family") in {"block_fp8", "matmul_glu"} and int(call.get("local_m", 1)) > 1)):
+            raise CodegenError(f"Triton kernels do not implement Q8_0 weights, native activation quantization "
+                               f"or multi-row native GEMV (call {call.get('call')!r}); use the C++ backend.")
     prepared = spec.prepare(descriptor, RENDERER_VERSION) if spec.prepare is not None else descriptor
     source = spec.render(prepared, RENDERER_VERSION)
     source_path = destination / "generated_kernels.py"

@@ -82,6 +82,66 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
     // All CTA threads publish and observe the final F32 gate bits each invocation.
     ftt::arch::cta_sync();
 {% endif %}
+{% if call.tokens | default(1) > 1 %}
+{% if (platform | default("")) != "hexagon" %}
+#error "A multi-token (prefill) GDN recurrence is implemented for the Hexagon target only."
+{% else %}
+    {
+        // Prefill chunk: the recurrence token by token. Each token's core
+        // values go to its result row; the norm phase finishes them in place.
+        static int ftt_dense_state;  // 0 unchecked, 1 dense, -1 not
+        if (!ftt_dense_state) {
+            bool ftt_dense = {{ "true" if call.local_capacity == call.value_heads * call.value_dim else "false" }};
+            for (ftt::dim_t local_values = 0; local_values < {{ call.local_capacity }}LL && ftt_dense; ++local_values)
+                ftt_dense = (local_values < ({{ call.active_values | cppexpr }})) && ({{ call.writer_active | cppexpr }})
+                    && ({{ call.global_value | cppexpr }}) == local_values;
+            ftt_dense_state = ftt_dense ? 1 : -1;
+        }
+        if (ftt_dense_state < 0) __builtin_trap();  // a multi-token recurrence needs the whole state locally
+        auto *const ftt_gdn_qkv_rows = ftt_gdn_qkv;
+        auto *const ftt_gdn_projection_rows = ftt_gdn_projection_input;
+        auto *const ftt_gdn_result_rows = {{ call.result | cppexpr }};
+        alignas(128) static float ftt_gates[2 * {{ call.value_heads }}];
+{% set ftt_hvx_gate_rows = call.b_weight_encoding == "Q8_0" and call.a_weight_encoding == "Q8_0"
+    and (call.projection_activation_quantization | default(none)) == "int16_block32" %}
+{% if ftt_hvx_gate_rows %}
+        alignas(128) static float ftt_hvx_b[{{ call.value_heads }}];
+        alignas(128) static float ftt_hvx_a[{{ call.value_heads }}];
+{% endif %}
+        for (ftt::dim_t gdn_token = 0; gdn_token < {{ call.tokens }}LL; ++gdn_token) {
+            auto *const ftt_gdn_qkv = ftt_gdn_qkv_rows + ({{ call.qkv_token_offset | cppexpr }});
+            auto *const ftt_gdn_projection_input = ftt_gdn_projection_rows + ({{ call.projection_token_offset | cppexpr }});
+{% if ftt_hvx_gate_rows %}
+            auto ftt_hvx_heads = [&](ftt::dim_t value_head) -> bool { return value_head < {{ call.value_heads }}LL; };
+            const bool ftt_hvx_gates = ftt::hexagon::q8_0_rows_pair<{{ call.projection_dim }}>(ftt_gdn_projection_input,
+                [&](ftt::dim_t value_head) { return reinterpret_cast<const unsigned char *>(ftt_gdn_b_weight) + value_head * {{ call.b_weight_row_bytes }}LL; },
+                [&](ftt::dim_t value_head) { return reinterpret_cast<const unsigned char *>(ftt_gdn_a_weight) + value_head * {{ call.a_weight_row_bytes }}LL; },
+                ftt_hvx_heads, {{ call.value_heads }}LL, ftt_hvx_b, ftt_hvx_a);
+{% endif %}
+            for (ftt::dim_t value_head = 0; value_head < {{ call.value_heads }}LL; ++value_head) {
+{% if ftt_hvx_gate_rows %}
+                if (ftt_hvx_gates) {
+{{ gate_compute(call, true) }}
+                } else {
+{{ gate_compute(call, false) }}
+                }
+{% else %}
+{{ gate_compute(call) }}
+{% endif %}
+                ftt_gates[2 * value_head] = beta;
+                ftt_gates[2 * value_head + 1] = decay;
+            }
+            if (!ftt::hexagon::gdn_delta_rule<{{ call.key_dim }}>(ftt_gdn_qkv, ftt_gdn_state,
+                    ftt_gdn_result_rows + ({{ call.result_token_offset | cppexpr }}), ftt_gates,
+                    {{ call.value_heads }}LL, {{ call.key_heads }}LL, {{ call.repeats }}LL, {{ call.value_dim }}LL,
+                    {{ "true" if call.tiled_value_heads else "false" }}, {{ call.qk_norm_epsilon | cppfloat }},
+                    {{ "true" if call.qk_norm_add else "false" }}, {{ call.query_scale | cppfloat }}))
+                __builtin_trap();  // FP32 buffers only
+        }
+        return;
+    }
+{% endif %}
+{% endif %}
 {% set ftt_hvx_gdn = (platform | default("")) == "hexagon" and not (call.head_gate_cache | default(false))
     and not call.round_normalized_qk and not call.round_core and call.key_dim % 32 == 0
     and call.local_capacity == call.value_heads * call.value_dim %}
@@ -210,6 +270,41 @@ static FTT_DEVICE void {{ call.symbol }}__norm({{ entry.device_signature(call) }
     auto *const ftt_gdn_norm_weight = {{ call.norm_weight | cppexpr }};
     auto *const ftt_gdn_result = {{ call.result | cppexpr }};
     auto *const ftt_gdn_scratch = {{ call.core_scratch | cppexpr }};
+{% if call.tokens | default(1) > 1 %}
+{% if (platform | default("")) != "hexagon" %}
+#error "A multi-token (prefill) GDN recurrence is implemented for the Hexagon target only."
+{% else %}
+    (void)ftt_gdn_scratch;
+    for (ftt::dim_t gdn_token = 0; gdn_token < {{ call.tokens }}LL; ++gdn_token) {
+        const auto *const ftt_gdn_core = ftt_gdn_result + ({{ call.result_token_offset | cppexpr }});
+        ftt::hexagon::parallel_for({{ call.value_heads }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+            for (ftt::dim_t head = ftt_begin; head < ftt_end; ++head) {
+                // Every value of the head is read before any is overwritten.
+                float square_sum = 0.0f;
+                FTT_NO_UNROLL
+                for (ftt::dim_t v = 0; v < {{ call.value_dim }}LL; ++v) {
+                    const float value = ftt::to_float(ftt_gdn_core[head * {{ call.value_dim }}LL + v]);
+                    square_sum += value * value;
+                }
+                const float inverse_rms = ftt::rsqrt(square_sum / {{ call.value_dim }}.0f + {{ call.epsilon | cppfloat }});
+                for (ftt::dim_t v = 0; v < {{ call.value_dim }}LL; ++v) {
+                    const ftt::dim_t local_values = head * {{ call.value_dim }}LL + v;
+                    const ftt::dim_t global_value = local_values;
+                    const float gate = ftt::to_float(ftt_gdn_z[{{ call.z_offset | cppexpr }}]);
+{% if call.accurate_norm_silu %}
+                    const float activation = gate / (1.0f + expf(-gate));
+{% else %}
+                    const float activation = ftt::silu(gate);
+{% endif %}
+                    const float output = ((ftt::to_float(ftt_gdn_core[global_value]) * inverse_rms)
+                        * ftt::to_float(ftt_gdn_norm_weight[global_value % {{ call.value_dim }}LL])) * activation;
+                    ftt_gdn_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_gdn_result, output);
+                }
+            }
+        });
+    }
+{% endif %}
+{% else %}
 {{ entry.parallel_loop("local_values", call.local_capacity,
     "ftt::dim_t ftt_rms_head = -1; float ftt_rms = 0.0f;" if (platform | default("")) == "hexagon" else "") }} {
         if (!(local_values < ({{ call.active_values | cppexpr }})) || !({{ call.writer_active | cppexpr }})) continue;
@@ -248,6 +343,7 @@ static FTT_DEVICE void {{ call.symbol }}__norm({{ entry.device_signature(call) }
         ftt_gdn_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_gdn_result, output);
     }
 {{ entry.parallel_loop_end() }}
+{% endif %}
 }
 
 // Publish every complete core coordinate before any owner reads its head.

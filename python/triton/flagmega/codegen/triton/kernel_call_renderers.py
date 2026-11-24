@@ -937,8 +937,12 @@ def _block_fp8_call(raw) -> dict[str, object]:
     if len(value_shape) != 2 or len(result_local) != 2:
         raise CodegenError("TIR block-FP8 renderer requires rank-two GEMV buffers.")
     local_n = "local_n_offsets"
-    output_domain = _scalar_last_axis_domain(result_abi, local_n, owner="TIR block-FP8 output")
-    value_domain = _scalar_last_axis_domain(value_abi, "0", owner="TIR block-FP8 activation")
+    # Several owner-local rows (a prefill chunk) loop over `native_m`; one row
+    # renders exactly as the GEMV form.
+    local_rows = prod(result_local[:-1], start=1)
+    row = "native_m" if local_rows > 1 else None
+    output_domain = _scalar_last_axis_domain(result_abi, local_n, owner="TIR block-FP8 output", row_coordinate=row)
+    value_domain = _scalar_last_axis_domain(value_abi, "0", owner="TIR block-FP8 activation", row_coordinate=row)
     global_n = output_domain["global_scalar"]
     global_k_size = _scalar_logical_axis_extent(value_abi, -1)
     global_n_size = _scalar_logical_axis_extent(result_abi, -1)
@@ -991,8 +995,10 @@ def _block_fp8_call(raw) -> dict[str, object]:
         scale_abi,
         (f"({global_n}) // {block_n}", f"({value_domain['global_scalar']}) // {block_k}"),
     )
+    # One row: the owner's base; several rows: row native_m of the owner.
+    value_offset = value_domain["owner_base_offset"] if row is None else value_domain["offset"]
     context = {
-        "value": f"({_pointer(value)} + ({value_domain['owner_base_offset']}))",
+        "value": f"({_pointer(value)} + ({value_offset}))",
         "weight": _pointer(weight),
         "scale": _pointer(scale),
         "result": _pointer(result),
@@ -1008,6 +1014,7 @@ def _block_fp8_call(raw) -> dict[str, object]:
         "tile_n": int(raw["parameters"]["tile_n"]),
         "weight_encoding": encoding,
         "activation_quantization": precision.get("activation_quantization") if native_quantization else None,
+        "local_m": local_rows,
         "dequant_mma_splits": dequant_mma_splits,
         "scaled_accumulation": _scaled_accumulation_mode(
             raw, precision.get("activation_quantization", "dynamic_fp8"), block_k
@@ -1055,6 +1062,8 @@ def _matmul_glu_call(raw) -> dict[str, object]:
     if len(value_shape) != 2 or len(result_local) != 2:
         raise CodegenError("TIR MatMulGlu renderer requires rank-two GEMV buffers.")
     local_n = "local_n_offsets"
+    local_rows = result_local[0]
+    row = "native_m" if local_rows > 1 else "0"
     global_n = emit_logical_coordinate(result_abi, 1, ("0", local_n))
     global_k_size = _scalar_logical_axis_extent(value["abi"], -1)
     global_n_size = _scalar_logical_axis_extent(result_abi, -1)
@@ -1115,13 +1124,16 @@ def _matmul_glu_call(raw) -> dict[str, object]:
             gate_scale["abi"],
             (f"({global_n}) // {block_n}", "0"),
         ),
-        "destination_offset": emit_local_scalar_offset(result_abi, ("0", local_n)),
+        "destination_offset": emit_local_scalar_offset(result_abi, (row, local_n)),
         "k": global_k_size,
         "block_k": block_k,
         "tile_n": int(raw["parameters"]["tile_n"]),
         "weight_encoding": gate_encoding,
         "activation_quantization": precision.get("activation_quantization") if glu_native_quantization else None,
+        "local_m": local_rows,
     }
+    if local_rows > 1:
+        context["source_row_offset"] = emit_local_scalar_offset(value["abi"], ("native_m", "0"))
     if raw.get("variant") == "cooperative_wgmma":
         from triton.flagmega.codegen.triton.matmul_glu_cooperative_renderer import cooperative_glu_context
 
@@ -2306,7 +2318,19 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
            if encoding is not None},
         "projection_activation_quantization": attrs.get("projection_activation_quantization"),
         "tiled_value_heads": attrs.get("value_head_order", "grouped") == "tiled",
+        "tokens": local_shape[0] if len(local_shape) == 2 else 1,
     }
+    if result_context["tokens"] > 1:
+        # A prefill chunk: the recurrence runs token by token (gdn_token), each
+        # token's rows located through the same local ABIs.
+        token = ("gdn_token", "0")
+        result_context.update({
+            "qkv_token_offset": emit_local_scalar_offset(qkv["abi"], token),
+            "projection_token_offset": emit_local_scalar_offset(projection_input["abi"], token),
+            "result_token_offset": emit_local_scalar_offset(result_abi, token),
+            "z_offset": emit_local_scalar_offset(z["abi"], ("gdn_token", local_value)),
+            "result_offset": emit_local_scalar_offset(result_abi, ("gdn_token", local_value)),
+        })
     if raw.get("implementation") == "tir.gdn_recurrent.persistent_scalar_head_gates_v1":
         from triton.flagmega.codegen.triton.gdn_head_gates import prepare_fields
         result_context.update(prepare_fields(raw, result_context))

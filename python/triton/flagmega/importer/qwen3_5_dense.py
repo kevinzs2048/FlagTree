@@ -94,7 +94,7 @@ class Qwen35DenseConfig(Qwen35LayerConfig):
 class Qwen35DenseImporter:
 
     def __init__(self, checkpoint, *, revision=None, layers=None, block_size=256, num_blocks=16, numerics=None,
-                 part=None):
+                 part=None, execution_phase="decode", num_tokens=1):
         """``part`` splits the decoder into pipelined modules, e.g. when one
         device context cannot map every weight: ``"prefix"`` embeds the token
         and runs ``layers``, returning the hidden state; ``"middle"`` takes a
@@ -103,6 +103,14 @@ class Qwen35DenseImporter:
         KV state of its own layers."""
         if part not in (None, 'prefix', 'middle', 'suffix'):
             raise ImporterError("Dense Qwen3.5 part must be None, 'prefix', 'middle' or 'suffix'.")
+        if execution_phase not in ('decode', 'prefill'):
+            raise ImporterError('Dense Qwen3.5 execution_phase must be decode or prefill; it is not inferred from state.')
+        if type(num_tokens) is not int or num_tokens <= 0 or execution_phase == 'decode' and num_tokens != 1:
+            raise ImporterError('Dense Qwen3.5 decode takes one token per call; prefill takes num_tokens >= 1.')
+        # Prefill: num_tokens consecutive tokens per call (a chunk of the
+        # prompt). Every token of the chunk flows through to the logits (no
+        # runtime slice); the caller samples from the chunk's last row.
+        self.execution_phase, self.num_tokens = execution_phase, num_tokens
         self.part = part
         self.checkpoint = checkpoint_from_path(checkpoint) if isinstance(checkpoint, (str, Path)) else checkpoint
         self.numerics = numerics if isinstance(numerics, DenseDecodeNumerics) else dense_decode_numerics(numerics)
@@ -194,10 +202,12 @@ class Qwen35DenseImporter:
                                              + key)
                 # Qwen stores [query, gate] rows interleaved per head. Split the
                 # projected activations, leaving the original packed weights intact.
-                qg = F.tensors.reshape(p('q'), (1, c.num_attention_heads, 2, c.head_dim))
+                tokens = importer.num_tokens
+                qg = F.tensors.reshape(p('q'), (tokens, c.num_attention_heads, 2, c.head_dim))
                 query, gate = (F.tensors.reshape(F.tensors.slice(qg, starts=(i, ), ends=(i + 1, ), axes=(2, )),
-                                                 (1, c.num_attention_heads, c.head_dim)) for i in (0, 1))
-                key, val = (F.tensors.reshape(p(part), (1, c.num_key_value_heads, c.head_dim)) for part in ('k', 'v'))
+                                                 (tokens, c.num_attention_heads, c.head_dim)) for i in (0, 1))
+                key, val = (F.tensors.reshape(p(part), (tokens, c.num_key_value_heads, c.head_dim))
+                            for part in ('k', 'v'))
                 query = normalize(query, weights['self_attn.q_norm.weight'], name + '_q_norm')
                 key = normalize(key, weights['self_attn.k_norm.weight'], name + '_k_norm')
                 query, key = (F.nn.rope(x, cosine, sine, rotary_dim=c.rotary_dim, name=name + '_' + part + '_rope')
@@ -215,7 +225,7 @@ class Qwen35DenseImporter:
                 attended = F.tensors.unpack(attended, axis=-1)
                 gate = F.math.sigmoid(gate)
                 gated = F.math.mul(cast(attended, gate.type.dtype.value, name + '_attention_result'), gate)
-                output = self.project(F.tensors.reshape(gated, (1, c.query_size)), weights, infos,
+                output = self.project(F.tensors.reshape(gated, (tokens, c.query_size)), weights, infos,
                                       'self_attn.o_proj.weight', name=name + '_attention_output')
                 return output, state
 
@@ -229,7 +239,7 @@ class Qwen35DenseImporter:
                     params.append(node)
                     return node
 
-                hidden = parameter('hidden', tensor_type(numerics.hidden, (1, c.hidden_size)))
+                hidden = parameter('hidden', tensor_type(numerics.hidden, (importer.num_tokens, c.hidden_size)))
                 state = parameter('state', state_type)
                 layer_id = parameter('layer_id', tensor_type('int32', ()))
                 if kind == 'full_attention':
@@ -268,9 +278,10 @@ class Qwen35DenseImporter:
                 emb_key = importer.model_prefix + 'embed_tokens.weight'
                 emb_info = importer.info(emb_key, (c.vocab_size, c.hidden_size))
                 if importer.part in ('middle', 'suffix'):
-                    ids = hidden = self.input('hidden', tensor_type(numerics.hidden, (1, c.hidden_size)), id='hidden')
+                    ids = hidden = self.input('hidden', tensor_type(numerics.hidden, (importer.num_tokens, c.hidden_size)),
+                                              id='hidden')
                 else:
-                    ids = self.input('input_ids', tensor_type('int32', (1, )), id='input_ids')
+                    ids = self.input('input_ids', tensor_type('int32', (importer.num_tokens, )), id='input_ids')
                 entry_gdn = gdn = self.input('gated_delta_net_state', importer.gdn_config.ref_type, id='gdn_state')
                 entry_paged = paged = self.input('paged_attention_state', importer.paged_config.ref_type,
                                                  id='paged_state')
@@ -330,8 +341,10 @@ class Qwen35DenseImporter:
                 self.function('main', (ids, entry_gdn, entry_paged), (logits, token, gdn, paged))
 
         metadata = {
-            'architecture': 'Qwen3_5ForConditionalGeneration', 'model_type': 'qwen3_5', 'mode': 'decode-1',
-            'execution_phase': 'decode', 'tokens_per_call': 1, 'scope': 'text-decoder', 'revision': self.revision,
+            'architecture': 'Qwen3_5ForConditionalGeneration', 'model_type': 'qwen3_5',
+            'mode': 'decode-1' if self.execution_phase == 'decode' else 'prefill',
+            'execution_phase': self.execution_phase, 'tokens_per_call': self.num_tokens, 'scope': 'text-decoder',
+            'revision': self.revision,
             'model_prefix': self.model_prefix, 'num_hidden_layers': len(self.layers), 'source_num_hidden_layers':
             c.num_hidden_layers, 'imported_layer_indices': self.layers, 'layer_types': tuple(c.layer_types[i]
                                                                                              for i in self.layers),
