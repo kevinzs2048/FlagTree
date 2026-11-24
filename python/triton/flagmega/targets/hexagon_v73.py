@@ -40,10 +40,12 @@ class HexagonV73Capability:
     supports_fp8: bool = False
     supports_fp8_mma: bool = False
     supports_async_copy: bool = False
-    supports_cooperative_grid: bool = False
+    # One participant: the whole grid is co-resident and a grid barrier is a
+    # memory fence (ftt/arch/hexagon), so grid-cooperative kernels are valid.
+    supports_cooperative_grid: bool = True
     supports_tma: bool = False
     supports_warp_specialize: bool = False
-    supports_grid_sync: bool = False
+    supports_grid_sync: bool = True
     supports_mma_v3: bool = False
     supports_wmma: bool = False
 
@@ -65,7 +67,7 @@ class HexagonV73Capability:
 
     @property
     def features(self) -> frozenset[str]:
-        return frozenset({"hvx", "hmx_fp16", "hmx_u8i8"})
+        return frozenset({"hvx", "hmx_fp16", "hmx_u8i8", "cooperative_grid", "grid_sync"})
 
     def missing(self, requirements: Iterable[object]) -> tuple[str, ...]:
         return tuple(sorted({str(value) for value in requirements} - self.features))
@@ -87,11 +89,50 @@ class HexagonV73Capability:
         return cls(**{k: v for k, v in data.items() if k != "schema"})
 
 
+# Implementations whose C++ template only serves native GGUF weights: they
+# do not use the FP8 instructions their GPU catalog entry requires.
+_NATIVE_ONLY_CPP = frozenset({"tir.block_fp8.simt", "tir.matmul_glu.simt"})
+
+
+def hexagon_implementation_model():
+    """The portable catalog restricted to what the C++ (FTT) backend renders here.
+
+    An implementation stays when its family/variant has a C++ template, it
+    needs no CUDA tensor-map descriptor or transfer pipeline, and the v73
+    capability provides its requirements. These generic FTT kernels are the
+    correctness baseline; Hexagon-specific (HVX/HMX) variants are added per
+    family and preferred over them.
+    """
+    from dataclasses import replace
+    from pathlib import Path
+    from triton.flagmega.targets.portable_triton_implementations import portable_triton_implementation_model
+
+    model = portable_triton_implementation_model()
+    capability = HexagonV73Capability()
+    templates = Path(__file__).resolve().parents[1] / "codegen" / "cpp" / "templates" / "kernels"
+    implementations = []
+    for implementation in model.implementations:
+        if implementation.id in _NATIVE_ONLY_CPP:
+            implementation = replace(implementation, requires=())
+        if (implementation.facts.get("host_tensor_descriptor") or implementation.transfer_pipeline is not None
+                or implementation.shared_workspaces or not capability.supports(implementation.requires)
+                or not (templates / implementation.family / f"{implementation.variant}.cpp.jinja").is_file()):
+            continue
+        implementations.append(implementation)
+    supported = {value.id for value in implementations}
+    preferences = {family: tuple(candidate for candidate in candidates if candidate in supported)
+                   for family, candidates in model.preferences.items()}
+    return replace(model, implementations=tuple(implementations),
+                   preferences={family: values for family, values in preferences.items() if values},
+                   name="hexagon-v73-cpp/v1")
+
+
 class HexagonV73Machine(_AmdRdnaMachine):
     codegen_platform = "hexagon"
 
     def __init__(self, capability: HexagonV73Capability | None = None, *, implementation_model=None) -> None:
-        super().__init__(capability or HexagonV73Capability(), implementation_model=implementation_model)
+        super().__init__(capability or HexagonV73Capability(),
+                         implementation_model=implementation_model or hexagon_implementation_model())
         self.codegen_architecture = "v73"
         self.name = "hexagon-v73"
         self.policy_version = "hexagon-v73-machine/v0"
@@ -105,6 +146,11 @@ class HexagonV73Machine(_AmdRdnaMachine):
 class HexagonV73Target(PyNttTarget):
     name = "hexagon-v73"
     policy_version = "pyntt-hexagon-v73/v0"
+    # One DSP participant owns the whole attention context.
+    single_participant_attention = True
+    # Entry tensors arrive contiguous: an innermost-axis pack of one is a view
+    # (a pipelined model part takes the previous part's hidden state as is).
+    entry_parameter_pack_views = True
 
     def __init__(self, capability: HexagonV73Capability | None = None, *, options: NttTargetOptions | None = None,
                  triton_implementation_model=None, **kwargs):
@@ -114,4 +160,4 @@ class HexagonV73Target(PyNttTarget):
                          triton_implementation_model=triton_implementation_model, **kwargs)
 
 
-__all__ = ["HexagonV73Capability", "HexagonV73Machine", "HexagonV73Target"]
+__all__ = ["HexagonV73Capability", "HexagonV73Machine", "HexagonV73Target", "hexagon_implementation_model"]
