@@ -2,6 +2,7 @@
 #include <ftt/quantized_ops.h>
 {% if (platform | default("")) == "hexagon" %}
 #include <ftt/arch/hexagon/q8_0_hvx.h>
+#include <ftt/arch/hexagon/hmx_q8_0.h>
 {% endif %}
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% if render_calls is defined %}
@@ -12,7 +13,10 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.thread_identity() }}
 {% set rows = call.local_m | default(1) %}
 {% set ftt_hvx = (platform | default("")) == "hexagon" and call.weight_encoding == "Q8_0" and (call.activation_quantization | default(none)) == "int16_block32" %}
+{% set ftt_hmx = (platform | default("")) == "hexagon" and call.weight_encoding == "Q8_0" and (call.activation_quantization | default(none)) == "fp16_hmx" %}
 {% if rows > 1 %}
+{% set ftt_pair_kernel = "q8_0_hmx_rows_pair" if ftt_hmx else "q8_0_rows_pair_m" %}
+{% set ftt_hvx = ftt_hvx or ftt_hmx %}
     // Several activation rows (a prefill chunk): native_m is the row.
     auto ftt_source_at = [&](ftt::dim_t native_m) { return {{ call.value | cppexpr }} + ({{ call.source_row_offset | cppexpr }}); };
     auto *const ftt_gate = {{ call.gate_weight | cppexpr }};
@@ -22,10 +26,27 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     alignas(128) static float ftt_hvx_gate[{{ rows * call.local_n_capacity }}];
     alignas(128) static float ftt_hvx_up[{{ rows * call.local_n_capacity }}];
     auto ftt_hvx_active = [&](ftt::dim_t local_n_offsets) -> bool { return local_n_offsets < ({{ call.active_n | cppexpr }}); };
-    const bool ftt_hvx = ftt::hexagon::q8_0_rows_pair_m<{{ call.k }}, {{ rows }}>(ftt_source_at,
+    const bool ftt_hvx = ftt::hexagon::{{ ftt_pair_kernel }}<{{ call.k }}, {{ rows }}>(ftt_source_at,
         [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_gate) + ({{ call.weight_row_offset | cppexpr }}); },
         [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_up) + ({{ call.up_weight_row_offset | cppexpr }}); },
         ftt_hvx_active, {{ call.local_n_capacity }}LL, ftt_hvx_gate, ftt_hvx_up);
+    if (ftt_hvx && {{ "true" if (rows * call.local_n_capacity) % 32 == 0 else "false" }}) {
+        // Every row's results dense as m * N + n in FP32: one HVX combine (checked once).
+        static int ftt_dense;
+        if (!ftt_dense) {
+            bool ok = std::is_same_v<std::remove_pointer_t<decltype(ftt_result)>, float>;
+            for (ftt::dim_t native_m = 0; ok && native_m < {{ rows }}LL; ++native_m)
+                for (ftt::dim_t local_n_offsets = 0; ok && local_n_offsets < {{ call.local_n_capacity }}LL; ++local_n_offsets)
+                    ok = local_n_offsets < ({{ call.active_n | cppexpr }})
+                        && ({{ call.destination_offset | cppexpr }}) == native_m * {{ call.local_n_capacity }}LL + local_n_offsets;
+            ftt_dense = ok ? 1 : -1;
+        }
+        if (ftt_dense > 0) {
+            ftt::hexagon::glu_combine(ftt_hvx_gate, ftt_hvx_up, reinterpret_cast<float *>(ftt_result),
+                                      {{ rows * call.local_n_capacity }}LL);
+            return;
+        }
+    }
 {% endif %}
     for (ftt::dim_t native_m = 0; native_m < {{ rows }}LL; ++native_m) {
     auto *const ftt_source = ftt_source_at(native_m);
@@ -34,9 +55,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         if (!(local_n_offsets < ({{ call.active_n | cppexpr }}))) continue;
         const auto *gate_row = reinterpret_cast<const unsigned char *>(ftt_gate) + ({{ call.weight_row_offset | cppexpr }});
         const auto *up_row = reinterpret_cast<const unsigned char *>(ftt_up) + ({{ call.up_weight_row_offset | cppexpr }});
-        const float gate = {% if ftt_hvx %}ftt_hvx ? ftt_hvx_gate[native_m * {{ call.local_n_capacity }}LL + local_n_offsets] : {% endif %}{{ entry.native_dot(call.weight_encoding, none,
+        const float gate = {% if ftt_hvx %}ftt_hvx ? ftt_hvx_gate[native_m * {{ call.local_n_capacity }}LL + local_n_offsets] : {% endif %}{{ entry.native_dot(call.weight_encoding, "fp16_hmx" if (call.activation_quantization | default(none)) == "fp16_hmx" else none,
                                                "ftt_activation", "gate_row", call.k ~ "LL") }};
-        const float up = {% if ftt_hvx %}ftt_hvx ? ftt_hvx_up[native_m * {{ call.local_n_capacity }}LL + local_n_offsets] : {% endif %}{{ entry.native_dot(call.weight_encoding, none,
+        const float up = {% if ftt_hvx %}ftt_hvx ? ftt_hvx_up[native_m * {{ call.local_n_capacity }}LL + local_n_offsets] : {% endif %}{{ entry.native_dot(call.weight_encoding, "fp16_hmx" if (call.activation_quantization | default(none)) == "fp16_hmx" else none,
                                              "ftt_activation", "up_row", call.k ~ "LL") }};
         ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt::silu(gate) * up);
     }
@@ -70,9 +91,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         if (!(local_n_offsets < ({{ call.active_n | cppexpr }}))) continue;
         const auto *gate_row = reinterpret_cast<const unsigned char *>(ftt_gate) + ({{ call.weight_row_offset | cppexpr }});
         const auto *up_row = reinterpret_cast<const unsigned char *>(ftt_up) + ({{ call.up_weight_row_offset | cppexpr }});
-        const float gate = {% if ftt_hvx %}ftt_hvx ? ftt_hvx_gate[local_n_offsets] : {% endif %}{{ entry.native_dot(call.weight_encoding, none,
+        const float gate = {% if ftt_hvx %}ftt_hvx ? ftt_hvx_gate[local_n_offsets] : {% endif %}{{ entry.native_dot(call.weight_encoding, "fp16_hmx" if (call.activation_quantization | default(none)) == "fp16_hmx" else none,
                                                "ftt_activation", "gate_row", call.k ~ "LL") }};
-        const float up = {% if ftt_hvx %}ftt_hvx ? ftt_hvx_up[local_n_offsets] : {% endif %}{{ entry.native_dot(call.weight_encoding, none,
+        const float up = {% if ftt_hvx %}ftt_hvx ? ftt_hvx_up[local_n_offsets] : {% endif %}{{ entry.native_dot(call.weight_encoding, "fp16_hmx" if (call.activation_quantization | default(none)) == "fp16_hmx" else none,
                                              "ftt_activation", "up_row", call.k ~ "LL") }};
         // Native fused GLU has no BF16 boundary between projection and SiLU.
         ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt::silu(gate) * up);

@@ -11,13 +11,18 @@ from triton.flagmega.ir.types import DType, VectorType
 # Activation quantizations defined for native GGUF weights. int16_block32:
 # per row and 32-element K block, d = FP32(amax / 32767), codes round(x / d)
 # clamped to +-32767, operand q * d (W8A16 integer dot products on DSPs).
-NATIVE_ACTIVATION_QUANTIZATIONS = frozenset({"int16_block32"})
+# fp16_hmx: the FP16 matrix-unit form (Hexagon HMX prefill): the activation
+# rounded to FP16, each decoded weight rounded to FP16, products summed in
+# FP32 and the sum rounded to FP16.
+NATIVE_ACTIVATION_QUANTIZATIONS = frozenset({"int16_block32", "fp16_hmx"})
 
 
 def quantize_native_activation(value, quantization):
     """Reference rounding of a projection input for a native activation quantization."""
     if quantization not in NATIVE_ACTIVATION_QUANTIZATIONS:
         return value
+    if quantization == "fp16_hmx":
+        return value.half().float()
     torch = _torch()
     shape = value.shape
     if shape[-1] % 32:
@@ -34,8 +39,8 @@ def normalize_block_scaled_precision(attrs, opname):
     quantization = attrs.get("activation_quantization", "dynamic_fp8")
     if not isinstance(quantization, str) or quantization not in {"dynamic_fp8", "none", "dynamic_fp8_sm90",
                                                                  *NATIVE_ACTIVATION_QUANTIZATIONS}:
-        raise IRSchemaError(f"{opname} activation_quantization must be dynamic_fp8, none, dynamic_fp8_sm90 "
-                            "or int16_block32.")
+        raise IRSchemaError(f"{opname} activation_quantization must be dynamic_fp8, none, dynamic_fp8_sm90, "
+                            "int16_block32 or fp16_hmx.")
     if quantization in NATIVE_ACTIVATION_QUANTIZATIONS:
         if attrs.get("weight_encoding") is None or attrs.get("weight_dequant_dtype") is not None:
             raise IRSchemaError(f"{opname} {quantization} activation quantization requires a native GGUF "
@@ -161,6 +166,11 @@ def block_scaled_linear(value, weight, weight_scale_inv, *, block_n: int, block_
         # dynamic FP8 activation quantization do not participate in native
         # math. A native activation quantization rounds the input first.
         quantized = quantize_native_activation(value, activation_quantization)
+        if activation_quantization == "fp16_hmx":
+            from triton.flagmega.ir.ops.math._quantized import decode_native_rows
+            decoded = decode_native_rows(weight, weight_encoding, logical_k=value.shape[-1]).half().float()
+            result = torch.matmul(quantized, decoded.transpose(0, 1)).half().float()
+            return result.to(output_dtype or value.dtype)
         return native_linear(quantized, weight, weight_encoding, output_dtype=output_dtype or value.dtype)
     n, k = weight.shape
     if value.shape[-1] != k:

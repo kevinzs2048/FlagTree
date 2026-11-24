@@ -327,5 +327,19 @@ struct int16_block32_activation {
     }
 };
 
+// fp16_hmx (math._block_scaled): the activation and each decoded weight
+// rounded to FP16, products summed in FP32, the sum rounded to FP16.
+template <encoding Format, class T>
+FTT_DEVICE_INLINE float dot_fp16_hmx(const T *source, const unsigned char *row, dim_t k) {
+    float accumulator = 0.0f;
+    FTT_NO_UNROLL
+    for (dim_t i = 0; i < k; ++i) {
+        const float x = static_cast<float>(static_cast<_Float16>(to_float(source[i])));
+        const float w = static_cast<float>(static_cast<_Float16>(decode<Format>(row, i)));
+        accumulator += x * w;
+    }
+    return static_cast<float>(static_cast<_Float16>(accumulator));
+}
+
 } // namespace quantized
 } // namespace ftt

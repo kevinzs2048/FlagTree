@@ -68,7 +68,11 @@ def _host_library(path: str | None):
                                     ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_int),
                                     ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_double))
         host.fmh_close.argtypes = (ctypes.c_int,)
+        host.fmh_launch_program.argtypes = (ctypes.c_int, ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+                                            ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_int),
+                                            ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_double))
         host.fmh_set_host_access.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
+        host.fmh_import.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t)
         _HOST = host
     return _HOST
 
@@ -97,6 +101,7 @@ class HexagonSession:
                                        f"loader {loader.value}, {text.value.decode(errors='replace')!r}.")
         self.index = session
         self._buffers: dict[int, HexagonBuffer] = {}
+        self._imported: set[int] = set()
         self.library = str(library)
         HexagonSession._open[session] = self
         if HexagonSession._active is None:
@@ -109,6 +114,15 @@ class HexagonSession:
             raise RuntimeContractError(f"Hexagon dmabuf allocation of {nbytes} bytes failed with {status}.")
         buffer = HexagonBuffer(fd.value, int(address.value), int(nbytes))
         self._buffers[buffer.address] = buffer
+        return buffer
+
+    def import_buffer(self, buffer: HexagonBuffer) -> HexagonBuffer:
+        """Map another session's buffer into this one (one memory, both sessions).
+        It is device-only here: its owner session keeps the CPU view and frees it."""
+        status = self._host.fmh_import(self.index, buffer.fd, ctypes.c_void_p(buffer.address), buffer.nbytes)
+        if status:
+            raise RuntimeContractError(f"Hexagon buffer import into session {self.index} failed with {status}.")
+        self._imported.add(buffer.address)
         return buffer
 
     def free(self, buffer: HexagonBuffer) -> None:
@@ -129,14 +143,15 @@ class HexagonSession:
                 return buffer, address - buffer.address
         raise RuntimeContractError(f"Address {address:#x} is not in a Hexagon session buffer.")
 
-    def launch(self, arguments: Sequence[tuple[HexagonBuffer | None, int]]) -> tuple[int, int, float]:
-        """Run the entry once; returns (entry status, DSP microseconds, host microseconds)."""
+    def launch(self, arguments: Sequence[tuple[HexagonBuffer | None, int]], program: int = 0) -> tuple[int, int, float]:
+        """Run the entry (``program`` of a multi-program library) once; returns
+        (entry status, DSP microseconds, host microseconds)."""
         count = len(arguments)
         fds = (ctypes.c_int * count)(*(-1 if buffer is None else buffer.fd for buffer, _ in arguments))
         offsets = (ctypes.c_ulonglong * count)(*(int(offset) for _, offset in arguments))
         entry, dsp_us, host_us = ctypes.c_int(-1), ctypes.c_ulonglong(0), ctypes.c_double(0)
-        status = self._host.fmh_launch(self.index, count, fds, offsets, ctypes.byref(entry), ctypes.byref(dsp_us),
-                                       ctypes.byref(host_us))
+        status = self._host.fmh_launch_program(self.index, int(program), count, fds, offsets, ctypes.byref(entry),
+                                               ctypes.byref(dsp_us), ctypes.byref(host_us))
         if status:
             raise RuntimeContractError(f"Hexagon launch failed with transport status {status}.")
         return entry.value, int(dsp_us.value), float(host_us.value)

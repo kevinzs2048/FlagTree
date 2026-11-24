@@ -186,8 +186,8 @@ class Qwen35DenseImporter:
                     for part in ('b', 'a')
                     if infos['linear_attn.in_proj_' + part + '.weight'].quant_type is not None
                 }
-                if numerics.activation_quantization is not None and len(encodings) == 2:
-                    encodings['projection_activation_quantization'] = numerics.activation_quantization
+                if numerics.gate_quantization is not None and len(encodings) == 2:
+                    encodings['projection_activation_quantization'] = numerics.gate_quantization
                 recurrent = F.nn.gated_delta_net_recurrent_core(
                     updated, convolved, p('in_proj_z'), value, weights['linear_attn.in_proj_b.weight'],
                     weights['linear_attn.in_proj_a.weight'], weights['linear_attn.A_log'],

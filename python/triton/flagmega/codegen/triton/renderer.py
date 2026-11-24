@@ -80,7 +80,7 @@ def render_triton_package(
         # several native GEMV rows (a prefill chunk) are implemented by the C++
         # backend only. (Other activation_quantization values, e.g.
         # dynamic_fp8, are Triton's own.)
-        native = {"int16_block32"}
+        native = {"int16_block32", "fp16_hmx"}
         if (any(call.get(key) == "Q8_0" for key in ("weight_encoding", "b_weight_encoding", "a_weight_encoding"))
                 or call.get("activation_quantization") in native
                 or call.get("projection_activation_quantization") in native

@@ -6,7 +6,14 @@ The decoder may be split into pipelined artifacts (importer ``part`` prefix /
 suffix) when one DSP session cannot map every weight: each artifact runs in
 its own cDSP session and the hidden state passes between them. Every buffer
 is dmabuf shared with the DSP; a token is one synchronous launch per part.
-Prefill is a token scan of the compiled one-token entries. The recurrent
+Prefill: with prefill artifacts (importer execution_phase="prefill", one
+chunk of tokens per call, the same layer split) each part's decode and
+prefill programs are one DSP library (libflagmega_programs.so in the prefill
+artifact, codegen.cpp.build.build_hexagon_program_library) in one session,
+on one rdata buffer and the same state buffers, so a prompt streams the
+weights once per chunk; the tokens a chunk does not cover and the
+prompt's last token (whose logits are sampled) run on the decode parts.
+Without them prefill is a token scan of the one-token entries. The recurrent
 (GDN) state cannot be rewound, so a rewind to a shorter prefix resets the
 sessions and replays that prefix.
 """
@@ -53,7 +60,11 @@ def _local_type(value_type):
 class HexagonPart:
     """One artifact in one cDSP session: its states, results and pools in dmabuf."""
 
-    def __init__(self, index, artifact, library):
+    def __init__(self, index, artifact, library, shared_states=None, program=0):
+        """``shared_states``: another part over the same layers whose state
+        buffers, rdata buffer (when this artifact's rdata is a byte prefix of
+        its) and session this part uses: ``program`` of that part's
+        multi-program library."""
         import torch
         from triton.flagmega.artifacts import load_artifact
         from triton.flagmega.ir import RefType
@@ -96,13 +107,43 @@ class HexagonPart:
                                      dtype=getattr(torch, value_type.dtype.value))
         self.first_name = signature[0]
         self.metadata, self.manifest, self.artifact = module.metadata, manifest, artifact
-        self._initial = {name: host[name].clone() for name in signature[1:position]}
-        self.session = HexagonSession(library, session=index)
+        state_names = set(signature[1:position])
+        if shared_states is not None:
+            if set(shared_states._initial) != state_names:
+                raise ValueError(f"{artifact}: its state arguments differ from the part it shares them with.")
+            for name in state_names:
+                if tuple(shared_states.views[name].shape) != tuple(host[name].shape) \
+                        or shared_states.views[name].dtype != host[name].dtype:
+                    raise ValueError(f"{artifact}: state {name!r} differs from the shared part's.")
+        # A shared state is reset by its owner.
+        self._initial = {} if shared_states is not None else {name: host[name].clone() for name in state_names}
+        self.program = program
+        self._owns_session = shared_states is None
+        self.session = HexagonSession(library, session=index) if shared_states is None else shared_states.session
+        shared_rdata = None
+        if shared_states is not None and "rdata" in pools and "rdata" in shared_states._signature:
+            owner = shared_states.views["rdata"]
+            nbytes = int(pools["rdata"]["nbytes"])
+            with open(artifact / manifest["rdata"]["image"], "rb") as image:
+                mine = image.read()
+            if len(mine) > owner.numel() or mine != owner[:len(mine)].numpy().tobytes():
+                raise ValueError(f"{artifact}: its rdata is not a prefix of the shared part's.")
+            if nbytes > owner.numel():
+                raise ValueError(f"{artifact}: its rdata pool exceeds the shared part's.")
+            shared_rdata = shared_states.buffer("rdata"), owner
         self.views, self.arguments, self._signature = {}, [], signature
+        allocated = {}
         try:
-            for name in signature:
+            # The rdata pool first: one session maps at most ~1.9 GB contiguously,
+            # and earlier small mappings fragment that address space.
+            for name in sorted(signature, key=lambda name: name != "rdata"):
                 pool = pools.get(name)
-                if pool is None:
+                if shared_states is not None and name in state_names:
+                    buffer = shared_states.buffer(name)
+                    view = shared_states.views[name]
+                elif shared_rdata is not None and name == "rdata":
+                    buffer, view = shared_rdata
+                elif pool is None:
                     value = host[name]
                     buffer = self.session.allocate(value.numel() * value.element_size())
                     view = buffer.tensor(value.dtype, tuple(value.shape))
@@ -116,21 +157,27 @@ class HexagonPart:
                     else:
                         view.zero_()
                 self.views[name] = view
-                self.arguments.append((buffer, 0))
+                allocated[name] = buffer
+            self.arguments = [(allocated[name], 0) for name in signature]
             # Only the input and the results cross to the host per token; the
             # weights, pools and states stay device-only between launches.
             for (buffer, _), name in zip(self.arguments, signature):
-                if name != self.first_name and name not in self.results:
+                shared = shared_states is not None and (name in state_names or name == "rdata")
+                if name != self.first_name and name not in self.results and not shared:
                     self.session.set_host_access(buffer, False)
         except BaseException:
-            self.session.close()
+            if self._owns_session:
+                self.session.close()
             raise
         self.dsp_us = self.host_us = 0.0
+
+    def buffer(self, name):
+        return self.arguments[self._signature.index(name)][0]
 
     def run(self, first):
         """One launch; returns the result views (aliasing the dmabuf memory)."""
         self.views[self.first_name].copy_(first.reshape(self.views[self.first_name].shape))
-        status, dsp_us, host_us = self.session.launch(self.arguments)
+        status, dsp_us, host_us = self.session.launch(self.arguments, self.program)
         if status:
             raise RuntimeError(f"Hexagon entry returned {status}.")
         self.dsp_us, self.host_us = dsp_us, host_us
@@ -144,28 +191,47 @@ class HexagonPart:
             self.session.set_host_access(buffers[name], False)
 
     def close(self):
-        self.session.close()
+        if self._owns_session:
+            self.session.close()
 
 
 class HexagonPipelineBackend:
     """The serving backend interface (append/sample/rewind/reset/info/close) on cDSP sessions."""
 
-    def __init__(self, parts, *, sampling=SamplingConfig()):
-        """``parts``: pipelined artifact directories in order, or (artifact, library) pairs."""
+    def __init__(self, parts, *, prefill=(), sampling=SamplingConfig()):
+        """``parts``: pipelined artifact directories in order, or (artifact, library)
+        pairs; ``prefill``: optional prefill chunk artifacts, one per part."""
         import torch
         started = time.perf_counter()
         self.parts = []
         try:
+            if prefill and len(prefill) != len(parts):
+                raise ValueError("Prefill artifacts must match the decode parts one to one.")
             for index, part in enumerate(parts):
                 artifact, library = (part, None) if isinstance(part, (str, Path)) else part
+                if prefill:
+                    library = Path(prefill[index]) / "libflagmega_programs.so"
+                    if not library.is_file():
+                        raise ValueError(f"{library} is missing: build it with build_hexagon_program_library "
+                                         "from the decode and prefill sources.")
                 if library is None:
                     manifest = json.loads((Path(artifact) / "artifact.json").read_text())
                     library = Path(artifact) / manifest["codegen"]["library"]
                 self.parts.append(HexagonPart(index, artifact, library))
+            self.prefill_parts = [HexagonPart(index, artifact, None, shared_states=self.parts[index], program=1)
+                                  for index, artifact in enumerate(prefill)]
         except BaseException:
-            for part in self.parts:
+            for part in [*self.parts, *getattr(self, "prefill_parts", [])]:
                 part.close()
             raise
+        self.prefill_tokens = 0
+        if self.prefill_parts:
+            chunks = {int(p.metadata.get("tokens_per_call", 1)) for p in self.prefill_parts}
+            layers_of = lambda part: tuple(part.metadata.get("imported_layer_indices", ()))
+            if (len(chunks) != 1 or min(chunks) < 2
+                    or [layers_of(p) for p in self.prefill_parts] != [layers_of(p) for p in self.parts]):
+                raise ValueError("Prefill artifacts need one chunk size and the decode parts' layers.")
+            self.prefill_tokens = chunks.pop()
         if self.parts[0].first_name != "input_ids" or any(p.first_name != "hidden" for p in self.parts[1:]):
             raise ValueError("A Hexagon pipeline starts at input_ids and continues with hidden states.")
         self.vocab_size = int(self.parts[-1].metadata["vocab_size"])
@@ -186,8 +252,11 @@ class HexagonPipelineBackend:
         # kernels (once per load): run it here, not in the first request.
         started = time.perf_counter()
         self.append(0)
+        if self.prefill_parts:
+            self._prefill_chunk([0] * self.prefill_tokens)
         self.reset()
         self.prepare_ms = (time.perf_counter() - started) * 1000
+        self.prefill_chunks = 0
 
     @classmethod
     def load(cls, parts, **kwargs):
@@ -231,6 +300,33 @@ class HexagonPipelineBackend:
             self.append(token)
         self.recomputed_tokens += len(prefix)
 
+    def _prefill_chunk(self, tokens):
+        import torch
+        value = torch.tensor(tokens, dtype=torch.int32)
+        for part in self.prefill_parts:
+            value = part.run(value)[0]
+
+    def prefill(self, tokens):
+        """Run a whole prompt from the empty prefix (the engine's batched prefill)."""
+        self._require_open()
+        tokens = [int(token) for token in tokens]
+        if self.length:
+            self.reset()
+        if any(not 0 <= token < self.vocab_size for token in tokens):
+            raise ValueError("Token ID is outside the artifact vocabulary")
+        if len(tokens) > self.capacity:
+            raise ValueError("Context capacity exhausted; reset the conversation")
+        chunk, done = self.prefill_tokens, 0
+        if chunk:
+            # The last prompt token runs on the decode parts: its logits are sampled.
+            while len(tokens) - 1 - done >= chunk:
+                self._prefill_chunk(tokens[done:done + chunk])
+                done += chunk
+                self.prefill_chunks += 1
+            self.length, self.history = done, tokens[:done]
+        for token in tokens[done:]:
+            self.append(token)
+
     def reset(self):
         self._require_open()
         for part in self.parts:
@@ -243,7 +339,9 @@ class HexagonPipelineBackend:
     def info(self):
         import torch
         self._require_open()
-        return {"backend": "flagmega", "device": "hexagon-v73", "prefill": "compiled_token_scan", "vllm": False,
+        return {"backend": "flagmega", "device": "hexagon-v73",
+                "prefill": f"chunks of {self.prefill_tokens}" if self.prefill_tokens else "compiled_token_scan",
+                "vllm": False, "prefill_chunks": self.prefill_chunks,
                 "gpu": f"Hexagon v73 cDSP, {len(self.parts)} FastRPC sessions",
                 "recomputed_tokens": self.recomputed_tokens,
                 "sessions": len(self.parts), "capacity": self.capacity, "vocab_size": self.vocab_size,
@@ -260,7 +358,7 @@ class HexagonPipelineBackend:
 
     def close(self):
         if not self.closed:
-            for part in self.parts:
+            for part in [*self.prefill_parts, *self.parts]:  # importers before owners
                 part.close()
             self.closed = True
 

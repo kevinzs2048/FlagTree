@@ -1,0 +1,316 @@
+/* Copyright 2026 FlagOS Contributors
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+// Q8_0 weight x FP16 activation products for several activation rows (a
+// prefill chunk) on HMX (v73), through the HexKL micro API (QTI Hexagon KL
+// add-on, linked from HEXKL_ROOT at build time; not part of this tree).
+//
+// Arithmetic (the llama.cpp / I8 HMX form): activations rounded to FP16,
+// weights dequantized on HVX to FP16 as fp16(fp16(q) * d), HMX accumulating
+// over K in 32 x 32 tiles, the FP16 accumulator read back and widened to
+// FP32.
+//
+// Execution per call: one cached compute resource (VTCM + HMX) leased for
+// the call; activation tiles packed by the pool; weight panels (the in-place
+// panel layout of q8_0_hvx.h) dequantized by the pool in groups into VTCM
+// panel buffers; the calling thread holds the HMX lock and multiplies each
+// group's panels for every 32-row activation tile.
+#include <ftt/arch/hexagon/q8_0_hvx.h>
+#if __has_include("hexkl_micro.h")
+#define FTT_HEXAGON_HMX 1
+#include "HAP_compute_res.h"
+#include "HAP_power.h"
+#include "hexkl_micro.h"
+#include <qurt_hvx.h>
+#endif
+
+namespace ftt {
+namespace hexagon {
+
+#if defined(FTT_HEXAGON_HMX)
+
+#ifndef FTT_HEXAGON_HMX_VTCM_BYTES
+#define FTT_HEXAGON_HMX_VTCM_BYTES (4 * 1024 * 1024)
+#endif
+constexpr unsigned hmx_vtcm_bytes = FTT_HEXAGON_HMX_VTCM_BYTES;
+constexpr unsigned hmx_tile_bytes = 2048;  // 32 x 32 FP16
+
+#if defined(FTT_HEXAGON_HMX_DEBUG)
+inline int g_hmx_debug_stop;  // measurement builds: return after this phase (0: run all)
+#define FTT_HMX_PHASE(n) do { if (g_hmx_debug_stop == (n)) { if ((n) >= 6) hmx_unlock(); if (hvx_locked) qurt_hvx_unlock(); hmx_release(); return true; } } while (0)
+#else
+#define FTT_HMX_PHASE(n) do { } while (0)
+#endif
+
+struct hmx_state {
+    unsigned resource;
+    unsigned char *vtcm;
+    int state;  // 0 untried, 1 ready, -1 unavailable
+    int powered;
+    unsigned power_client;
+};
+inline hmx_state g_hmx;
+
+#if defined(FTT_HEXAGON_HMX_SIM)
+// hexagon-sim (no compute resource manager): the HexKL test hooks.
+inline unsigned char *hmx_acquire() {
+    if (g_hmx.state == 0) {
+        unsigned char *base = nullptr;
+        uint32_t size = 0;
+        g_hmx.state = (!hexkl_micro_hw_init(&base, &size) && size >= hmx_vtcm_bytes) ? 1 : -1;
+        g_hmx.vtcm = base;
+    }
+    return g_hmx.state > 0 ? g_hmx.vtcm : nullptr;
+}
+inline void hmx_release() {}
+inline bool hmx_lock() { return !hexkl_micro_hmx_lock(); }
+inline void hmx_unlock() { hexkl_micro_hmx_unlock(); }
+#else
+// Lease VTCM (and the right to lock HMX) for one call, released at its end
+// (null: unavailable): several sessions share the DSP's VTCM, so none keeps
+// this lease between calls. The HMX unit is locked separately (hmx_lock),
+// only while no pool worker runs: HVX work of the workers under an HMX lock
+// hung the DSP.
+inline unsigned char *hmx_acquire() {
+    if (g_hmx.state < 0) return nullptr;
+    if (!g_hmx.powered) {
+        // The HMX unit must be powered up before any HMX instruction (as the
+        // Hexagon runtime does): unpowered, the matrix instructions hung the DSP.
+        HAP_power_request_t request;
+        memset(&request, 0, sizeof(request));
+        request.type = HAP_power_set_HMX;
+        request.hmx.power_up = TRUE;
+        if (HAP_power_set(&g_hmx.power_client, &request)) {
+            g_hmx.state = -1;
+            return nullptr;
+        }
+        g_hmx.powered = 1;
+    }
+    compute_res_attr_t attributes;
+    if (HAP_compute_res_attr_init(&attributes) || HAP_compute_res_attr_set_serialize(&attributes, 0)
+        || HAP_compute_res_attr_set_hmx_param(&attributes, 1)
+        || HAP_compute_res_attr_set_vtcm_param_v2(&attributes, hmx_vtcm_bytes, hmx_vtcm_bytes, hmx_vtcm_bytes)) {
+        g_hmx.state = -1;
+        return nullptr;
+    }
+    g_hmx.resource = HAP_compute_res_acquire(&attributes, 100000);
+    if (!g_hmx.resource) return nullptr;
+    void *base = nullptr;
+    unsigned size = 0;
+    if (HAP_compute_res_attr_get_vtcm_ptr_v2(&attributes, &base, &size) || !base || size < hmx_vtcm_bytes) {
+        HAP_compute_res_release(g_hmx.resource);
+        g_hmx.resource = 0;
+        return nullptr;
+    }
+    g_hmx.state = 1;
+    g_hmx.vtcm = static_cast<unsigned char *>(base);
+    return g_hmx.vtcm;
+}
+
+inline void hmx_release() {
+    HAP_compute_res_release(g_hmx.resource);
+    g_hmx.resource = 0;
+}
+inline bool hmx_lock() { return !HAP_compute_res_hmx_lock(g_hmx.resource); }
+inline void hmx_unlock() { HAP_compute_res_hmx_unlock(g_hmx.resource); }
+
+// Power the HMX unit down when the library is unloaded.
+__attribute__((destructor, used)) static void hmx_unload() {
+    if (g_hmx.powered) {
+        HAP_power_request_t request;
+        memset(&request, 0, sizeof(request));
+        request.type = HAP_power_set_HMX;
+        request.hmx.power_up = FALSE;
+        HAP_power_set(&g_hmx.power_client, &request);
+        g_hmx.powered = 0;
+    }
+}
+
+#endif
+
+struct hmx_call {
+    const unsigned char *base;  // panel-layout Q8_0 matrix
+    int64_t panels, k, k_tiles, rows, row_tiles, out_stride;
+    const float *const *row_source;  // rows pointers
+    float *out;
+    unsigned char *vtcm;
+    uint32_t activation_offset, weight_offset;  // from vtcm
+    int64_t group_first, group_count;
+};
+
+// Activation tile (row tile rt, K tile kt): row pairs interleaved as FP16.
+inline void hmx_pack_tile(const hmx_call &c, int64_t rt, int64_t kt, unsigned char *target) {
+    auto *tile = reinterpret_cast<HVX_Vector *>(target);
+    for (int p = 0; p < 16; ++p) {
+        const int64_t r0 = rt * 32 + 2 * p, r1 = r0 + 1;
+        const HVX_Vector a = r0 < c.rows ? *reinterpret_cast<const HVX_UVector *>(c.row_source[r0] + kt * 32) : Q6_V_vzero();
+        const HVX_Vector b = r1 < c.rows ? *reinterpret_cast<const HVX_UVector *>(c.row_source[r1] + kt * 32) : Q6_V_vzero();
+        tile[p] = Q6_Vhf_vcvt_VsfVsf(a, b);
+    }
+}
+
+// Panel `panel` (K tiles) -> FP16 HMX weight tiles at `target`.
+inline void hmx_dequantize_panel(const hmx_call &c, int64_t panel, unsigned char *target) {
+    const unsigned char *tiles = c.base + panel * q8_0_row_bytes(c.k) * 32;
+    auto *dst = reinterpret_cast<HVX_Vector *>(target);
+    for (int64_t pair = 0; pair < c.k_tiles / 2; ++pair) {
+        const auto *vectors = reinterpret_cast<const HVX_UVector *>(tiles + pair * q8_0_pair_bytes);
+        const HVX_Vector scales = vectors[16];
+        for (int j = 0; j < 2; ++j) {
+            // Lanes (2c, 2c + 1) both d[c] of this tile.
+            const HVX_Vector scale = j ? Q6_Vh_vshuffo_VhVh(scales, scales) : Q6_Vh_vshuffe_VhVh(scales, scales);
+            HVX_Vector *out = dst + (2 * pair + j) * 16;
+            for (int i = 0; i < 8; ++i) {
+                const HVX_VectorPair h = Q6_Wh_vunpack_Vb(vectors[8 * j + i]);
+                out[2 * i] = Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_lo_W(h)), scale);
+                out[2 * i + 1] = Q6_Vhf_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_hi_W(h)), scale);
+            }
+        }
+    }
+}
+
+// Producer/consumer per call (the Hexagon runtime's HMX pipeline): pool part 0
+// is the calling thread, which holds HVX and HMX and multiplies the panels in
+// order; parts 1..3 each dequantize every third panel into their own ring of
+// VTCM slots, `slots` deep, published and released through two counters.
+struct hmx_pipeline {
+    hmx_call *call;
+    int64_t slots;  // ring depth per producer
+    uint32_t slot_offset[pool_workers];
+    alignas(64) unsigned produced[pool_workers];
+    alignas(64) unsigned consumed[pool_workers];
+};
+
+inline void hmx_wait_at_least(const unsigned *counter, unsigned value) {
+    while (__atomic_load_n(counter, __ATOMIC_ACQUIRE) < value) __asm__ __volatile__("pause(#16)" ::: "memory");
+}
+
+inline void hmx_produce(hmx_pipeline &pipe, unsigned worker) {
+    hmx_call &c = *pipe.call;
+    const uint64_t panel_bytes = uint64_t(c.k_tiles) * hmx_tile_bytes;
+    const uint64_t source_bytes = uint64_t(q8_0_row_bytes(c.k)) * 32;
+    const uint64_t fetch = (uint64_t(q8_0_pair_bytes) << 32) | (uint64_t(q8_0_pair_bytes) << 16) | uint64_t(c.k_tiles / 2);
+    unsigned index = 0;
+    for (int64_t panel = worker; panel < c.panels; panel += pool_workers, ++index) {
+        if (panel + pool_workers < c.panels)
+            Q6_l2fetch_AP(const_cast<unsigned char *>(c.base + (panel + pool_workers) * source_bytes), fetch);
+        if (index >= pipe.slots) hmx_wait_at_least(&pipe.consumed[worker], index - unsigned(pipe.slots) + 1);
+        hmx_dequantize_panel(c, panel, c.vtcm + pipe.slot_offset[worker] + (index % pipe.slots) * panel_bytes);
+        __atomic_store_n(&pipe.produced[worker], index + 1, __ATOMIC_RELEASE);
+    }
+}
+
+inline void hmx_consume(hmx_pipeline &pipe) {
+    hmx_call &c = *pipe.call;
+    const uint64_t panel_bytes = uint64_t(c.k_tiles) * hmx_tile_bytes;
+    const uint32_t acc = c.weight_offset;  // the accumulator tile (see q8_0_hmx_rows)
+    bool hvx_locked = false;
+    if (qurt_hvx_get_lock_val() != QURT_HVX_LOCKED) hvx_locked = !qurt_hvx_lock(QURT_HVX_MODE_128B);
+    if (!hmx_lock()) __builtin_trap();
+    if (hexkl_micro_hmx_setup_acc_read_f16(c.vtcm, 0)) __builtin_trap();
+    for (int64_t panel = 0; panel < c.panels; ++panel) {
+        const unsigned worker = unsigned(panel % pool_workers), index = unsigned(panel / pool_workers);
+#if defined(FTT_HEXAGON_ROWS_PROFILE)
+        const unsigned long long _wait_t = HAP_perf_get_qtimer_count();
+#endif
+        hmx_wait_at_least(&pipe.produced[worker], index + 1);
+#if defined(FTT_HEXAGON_ROWS_PROFILE)
+        g_rows_profile[3][0] += HAP_perf_get_qtimer_count() - _wait_t;
+        g_rows_profile[3][1] += 1;
+#endif
+        const uint32_t weights = pipe.slot_offset[worker] + uint32_t((index % pipe.slots) * panel_bytes);
+        for (int64_t rt = 0; rt < c.row_tiles; ++rt) {
+            hexkl_micro_hmx_acc_clear_f16();
+            for (int64_t kt = 0; kt < c.k_tiles; ++kt)
+                if (hexkl_micro_hmx_mm_f16(c.vtcm, c.activation_offset + uint32_t((rt * c.k_tiles + kt) * hmx_tile_bytes),
+                                           weights + uint32_t(kt * hmx_tile_bytes)))
+                    __builtin_trap();
+            if (hexkl_micro_hmx_acc_read_f16(c.vtcm, 0, acc)) __builtin_trap();
+            if (rt + 1 == c.row_tiles)  // every HMX read of this slot is done
+                __atomic_store_n(&pipe.consumed[worker], index + 1, __ATOMIC_RELEASE);
+            const auto *result = reinterpret_cast<const HVX_Vector *>(c.vtcm + acc);
+            const int64_t column = panel * 32;
+            for (int q = 0; q < 16; ++q) {
+                const HVX_VectorPair pair = Q6_Wsf_vcvt_Vhf(result[q]);  // even lanes row 2q, odd 2q + 1
+                for (int r = 0; r < 2; ++r) {
+                    const int64_t row = rt * 32 + 2 * q + r;
+                    if (row < c.rows)
+                        *reinterpret_cast<HVX_UVector *>(c.out + row * c.out_stride + column) =
+                            r ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair);
+                }
+            }
+        }
+    }
+    hmx_unlock();
+    if (hvx_locked) qurt_hvx_unlock();
+}
+
+template <int64_t K, int64_t M, class SourceAt, class RowAt, class Active>
+inline bool q8_0_hmx_rows(SourceAt source_at, RowAt row_at, Active active, int64_t capacity, float *out) {
+    static_assert(K % 64 == 0, "panel tile pairs");
+#if defined(FTT_HEXAGON_ROWS_PROFILE)
+    unsigned long long _rows_t = HAP_perf_get_qtimer_count();
+#endif
+    int64_t rows;
+    const unsigned char *base = q8_0_plan<K>(row_at, active, capacity, rows);
+    if (!base) return false;
+    constexpr int64_t k_tiles = K / 32, row_tiles = (M + 31) / 32;
+    const uint32_t config = (hexkl_micro_hmx_config_size() + 2047u) & ~2047u;
+    const uint64_t activation_bytes = uint64_t(row_tiles) * k_tiles * hmx_tile_bytes;
+    const uint64_t panel_bytes = uint64_t(k_tiles) * hmx_tile_bytes;
+    // [config][activation tiles][accumulator][producer rings]
+    const uint64_t fixed = config + activation_bytes + hmx_tile_bytes;
+    if (fixed + pool_workers * panel_bytes > hmx_vtcm_bytes) return false;
+    int64_t slots = int64_t((hmx_vtcm_bytes - fixed) / (pool_workers * panel_bytes));
+    slots = slots > 4 ? 4 : slots;
+    unsigned char *vtcm = hmx_acquire();
+    if (!vtcm) return false;
+    if (!prepare_q8_0(base, rows, K)) { hmx_release(); return false; }
+    FTT_ROWS_MARK(0);
+    const float *sources[M];
+    for (int64_t m = 0; m < M; ++m) sources[m] = source_at(m);
+    hmx_call c{base, rows / q8_0_panel_rows, K, k_tiles, M, row_tiles, capacity, sources, out, vtcm,
+               config, uint32_t(config + activation_bytes), 0, 0};
+    parallel_for(row_tiles * k_tiles, [&c](int64_t begin, int64_t end) {
+        for (int64_t t = begin; t < end; ++t)
+            hmx_pack_tile(c, t / c.k_tiles, t % c.k_tiles, c.vtcm + c.activation_offset + t * hmx_tile_bytes);
+    });
+    FTT_ROWS_MARK(1);
+    hmx_pipeline pipe{&c, slots, {}, {}, {}};
+    for (unsigned w = 0; w < pool_workers; ++w)
+        pipe.slot_offset[w] = uint32_t(fixed + w * slots * panel_bytes);
+    parallel_parts([](void *opaque, unsigned part, unsigned) {
+        auto &pipe = *static_cast<hmx_pipeline *>(opaque);
+        if (part == 0) hmx_consume(pipe);
+        else hmx_produce(pipe, part - 1);
+    }, &pipe);
+    FTT_ROWS_MARK(2);
+    hmx_release();
+    return true;
+}
+
+// A GLU's gate and up rows on HMX: both or neither.
+template <int64_t K, int64_t M, class SourceAt, class RowAtA, class RowAtB, class Active>
+inline bool q8_0_hmx_rows_pair(SourceAt source_at, RowAtA a_at, RowAtB b_at, Active active, int64_t capacity,
+                               float *out_a, float *out_b) {
+    int64_t rows_a, rows_b;
+    const unsigned char *a = q8_0_plan<K>(a_at, active, capacity, rows_a);
+    const unsigned char *b = q8_0_plan<K>(b_at, active, capacity, rows_b);
+    if (!a || !b || a == b || rows_a != rows_b) return false;
+    if (!q8_0_hmx_rows<K, M>(source_at, a_at, active, capacity, out_a)) return false;
+    if (!q8_0_hmx_rows<K, M>(source_at, b_at, active, capacity, out_b)) __builtin_trap();  // planned as a
+    return true;
+}
+
+#else  // no HexKL at build time: the callers take their scalar fp16_hmx path
+
+template <int64_t K, int64_t M, class SourceAt, class RowAt, class Active>
+inline bool q8_0_hmx_rows(SourceAt, RowAt, Active, int64_t, float *) { return false; }
+template <int64_t K, int64_t M, class SourceAt, class RowAtA, class RowAtB, class Active>
+inline bool q8_0_hmx_rows_pair(SourceAt, RowAtA, RowAtB, Active, int64_t, float *, float *) { return false; }
+
+#endif
+
+} // namespace hexagon
+} // namespace ftt

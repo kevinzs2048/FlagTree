@@ -30,6 +30,8 @@ struct pool_state {
     unsigned remaining;
     unsigned sleeping;               // workers in (or entering) futex_wait
     int started;                     // 0 not tried, 1 running, -1 failed (serial)
+    unsigned created;                // workers created (joined at unload)
+    int stop;                        // set at library unload: workers exit
     qurt_thread_t threads[pool_workers];
 };
 inline pool_state g_pool;
@@ -55,6 +57,7 @@ inline void pool_worker(void *argument) {
             continue;
         }
         seen = now;
+        if (__atomic_load_n(&g_pool.stop, __ATOMIC_ACQUIRE)) qurt_thread_exit(0);
         g_pool.job(g_pool.context, part, pool_parts);
         __atomic_fetch_sub(&g_pool.remaining, 1u, __ATOMIC_RELEASE);
     }
@@ -76,9 +79,25 @@ inline bool pool_start() {
             g_pool.started = -1;  // workers already started stay idle; jobs run serially
             return false;
         }
+        ++g_pool.created;
     }
     g_pool.started = 1;
     return true;
+}
+
+// The workers run this library's code: they must be gone before it is
+// unloaded (a worker still spinning or woken after the unmap faults the DSP).
+__attribute__((destructor, used)) static void pool_unload() {
+    if (!g_pool.created) return;
+    __atomic_store_n(&g_pool.stop, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_pool.generation, 1u, __ATOMIC_SEQ_CST);
+    qurt_futex_wake(&g_pool.generation, static_cast<int>(pool_workers));
+    for (unsigned i = 0; i < g_pool.created; ++i) {
+        int status;
+        qurt_thread_join(g_pool.threads[i], &status);
+    }
+    g_pool.created = 0;
+    g_pool.started = 0;
 }
 
 // Run job(context, part, parts) for every part; returns when all are done.

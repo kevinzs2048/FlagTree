@@ -203,5 +203,5 @@ const auto *const {{ name }} = {{ source }};
 {%- endif %}
 {%- endmacro %}
 {% macro native_dot(encoding, quantization, source, row, k) -%}
-ftt::quantized::{{ "dot_int16_block32" if quantization == "int16_block32" else "dot" }}<{{ native_encoding(encoding) }}>({{ source }}, {{ row }}, {{ k }})
+ftt::quantized::{{ "dot_int16_block32" if quantization == "int16_block32" else ("dot_fp16_hmx" if quantization == "fp16_hmx" else "dot") }}<{{ native_encoding(encoding) }}>({{ source }}, {{ row }}, {{ k }})
 {%- endmacro %}

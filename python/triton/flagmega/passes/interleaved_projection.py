@@ -24,7 +24,7 @@ def form_interleaved_projection(module):
     replacements, removed = {}, set()
     for projection in module.nodes:
         if (projection.op != "math.block_scaled_matmul" or projection.attrs.get("weight_encoding") is None
-                or projection.attrs.get("activation_quantization") not in (None, "int16_block32")
+                or projection.attrs.get("activation_quantization") not in (None, "int16_block32", "fp16_hmx")
                 or not isinstance(projection.type, TensorType)
                 or projection.type.dtype not in (DType.BFLOAT16, DType.FLOAT16, DType.FLOAT32)
                 or projection.id in exported or len(users[projection.id]) != 1):

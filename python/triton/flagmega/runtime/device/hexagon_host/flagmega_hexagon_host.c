@@ -36,7 +36,7 @@
 #include "remote.h"
 
 #define FMH_CDSP 3
-#define FMH_MAX_SESSIONS 4
+#define FMH_MAX_SESSIONS 8
 #define FMH_MAX_BUFFERS 256
 #define FMH_MAX_ARGUMENTS 64
 
@@ -44,7 +44,8 @@ typedef struct {
     void *address;
     int fd;
     size_t bytes;
-    int host; /* CPU-open between launches */
+    int host;     /* CPU-open between launches */
+    int imported; /* another session's buffer, mapped here too: unmap only */
 } fmh_buffer;
 
 typedef struct {
@@ -148,7 +149,7 @@ int fmh_alloc(int index, size_t bytes, int *fd_out, void **address_out) {
         close(fd);
         return rc;
     }
-    s->buffers[s->buffer_count++] = (fmh_buffer){address, fd, bytes, 1};
+    s->buffers[s->buffer_count++] = (fmh_buffer){address, fd, bytes, 1, 0};
     *fd_out = fd;
     *address_out = address;
     return 0;
@@ -161,13 +162,28 @@ int fmh_free(int index, void *address) {
         if (s->buffers[i].address != address) continue;
         fmh_buffer buffer = s->buffers[i];
         s->buffers[i] = s->buffers[--s->buffer_count];
-        if (buffer.host) sync_buffer(buffer.fd, 1);
+        if (buffer.host && !buffer.imported) sync_buffer(buffer.fd, 1);
         int rc = fastrpc_munmap(s->domain, buffer.fd, buffer.address, buffer.bytes);
-        munmap(buffer.address, buffer.bytes);
-        close(buffer.fd);
+        if (!buffer.imported) {
+            munmap(buffer.address, buffer.bytes);
+            close(buffer.fd);
+        }
         return rc;
     }
     return -1;
+}
+
+/* Map a buffer of another session (same process) into session `index` too:
+ * both sessions' launches then see one memory (state shared by a decode and
+ * a prefill library). It stays device-only here; its owner keeps the CPU
+ * view and frees it. */
+int fmh_import(int index, int fd, void *address, size_t bytes) {
+    fmh_session *s = session_at(index);
+    if (!s || s->buffer_count >= FMH_MAX_BUFFERS) return -1;
+    int rc = fastrpc_mmap(s->domain, fd, address, 0, bytes, FASTRPC_MAP_FD);
+    if (rc) return rc;
+    s->buffers[s->buffer_count++] = (fmh_buffer){address, fd, bytes, 0, 1};
+    return 0;
 }
 
 /* host = 1: CPU-open between launches (synced around each launch);
@@ -178,7 +194,7 @@ int fmh_set_host_access(int index, void *address, int host) {
     for (int i = 0; i < s->buffer_count; ++i) {
         fmh_buffer *buffer = &s->buffers[i];
         if (buffer->address != address) continue;
-        if (buffer->host == !!host) return 0;
+        if (buffer->imported || buffer->host == !!host) return 0;
         int rc = sync_buffer(buffer->fd, host ? 0 : 1);
         if (!rc) buffer->host = !!host;
         return rc;
@@ -195,8 +211,18 @@ static double now_us(void) {
 /* Launch the library entry of session `index`. Arguments are (fd, offset);
  * fd < 0 passes a null pointer. Request: u32 count, then count x {i32 fd,
  * u32 0, u64 offset}. Reply: i32 entry status, u32 0, u64 entry microseconds. */
+int fmh_launch_program(int index, unsigned program, int count, const int *fds, const unsigned long long *offsets,
+                       int *entry_status, unsigned long long *dsp_us, double *host_us);
+
 int fmh_launch(int index, int count, const int *fds, const unsigned long long *offsets, int *entry_status,
                unsigned long long *dsp_us, double *host_us) {
+    return fmh_launch_program(index, 0, count, fds, offsets, entry_status, dsp_us, host_us);
+}
+
+/* `program` selects the program of a multi-program library (the reserved
+ * u32 of the first argument descriptor). */
+int fmh_launch_program(int index, unsigned program, int count, const int *fds, const unsigned long long *offsets,
+                       int *entry_status, unsigned long long *dsp_us, double *host_us) {
     fmh_session *s = session_at(index);
     if (!s || count < 0 || count > FMH_MAX_ARGUMENTS) return -1;
     unsigned char request[4 + FMH_MAX_ARGUMENTS * 16], reply[16];
@@ -204,10 +230,10 @@ int fmh_launch(int index, int count, const int *fds, const unsigned long long *o
     memcpy(request, &n, 4);
     for (int i = 0; i < count; ++i) {
         int32_t fd = fds[i];
-        uint32_t zero = 0;
+        uint32_t reserved = i == 0 ? program : 0;
         uint64_t offset = offsets[i];
         memcpy(request + 4 + 16 * i, &fd, 4);
-        memcpy(request + 8 + 16 * i, &zero, 4);
+        memcpy(request + 8 + 16 * i, &reserved, 4);
         memcpy(request + 12 + 16 * i, &offset, 8);
     }
     for (int i = 0; i < s->buffer_count; ++i)

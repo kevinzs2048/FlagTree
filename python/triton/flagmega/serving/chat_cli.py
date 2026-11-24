@@ -23,6 +23,8 @@ def create_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifact", type=Path, required=True,
                         help="Artifact directory; hexagon-v73 pipelined parts as a comma-separated list in order")
+    parser.add_argument("--prefill-artifact",
+                        help="hexagon-v73: prefill chunk artifacts, one per --artifact part, comma-separated")
     parser.add_argument("--checkpoint", type=Path, required=True, help="Local tokenizer/config checkpoint; weights come from artifact")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("-c", "--ctx-size", type=int)
@@ -80,7 +82,8 @@ def main(argv=None):
     parts = [Path(part) for part in str(args.artifact).split(",")]
     if _artifact_target(parts[0]) == "hexagon-v73":
         from .hexagon_backend import HexagonPipelineBackend
-        backend = HexagonPipelineBackend.load(parts, sampling=sampling)
+        prefill = [Path(part) for part in args.prefill_artifact.split(",")] if args.prefill_artifact else []
+        backend = HexagonPipelineBackend.load(parts, prefill=prefill, sampling=sampling)
     else:
         if len(parts) != 1:
             parser.error("Several artifacts form a pipeline only for the hexagon-v73 target")
@@ -103,7 +106,7 @@ def main(argv=None):
             output = args.metrics_file.open("x")
             output.write(json.dumps({"event": "load", **info}) + "\n")
             output.flush()
-        print(f"FlagMega | {info['gpu']} | context {engine.capacity} | prefill: compiled token scan\n"
+        print(f"FlagMega | {info['gpu']} | context {engine.capacity} | prefill: {info.get('prefill', 'compiled token scan')}\n"
               f"load {backend.load_ms:.2f} ms; prepare/JIT/graph {backend.prepare_ms:.2f} ms",
               file=sys.stderr, flush=True)
         last = None

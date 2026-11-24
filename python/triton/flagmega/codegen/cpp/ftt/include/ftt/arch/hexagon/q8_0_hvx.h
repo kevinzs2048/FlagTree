@@ -215,11 +215,23 @@ inline void udma_wait(const udma_descriptor *descriptor) {
 
 // This session's VTCM for the matrix-vector slots (acquired once, kept), or
 // null when it cannot be had: the products then read DDR directly.
+struct q8_0_vtcm_lease {
+    unsigned context;
+    int state;  // 0 not tried, 1 acquired, -1 unavailable
+};
+inline q8_0_vtcm_lease g_q8_0_vtcm;
+
+// Release the lease when the library is unloaded (see hmx_q8_0.h).
+__attribute__((destructor, used)) static void q8_0_vtcm_unload() {
+    if (g_q8_0_vtcm.state > 0) HAP_compute_res_release(g_q8_0_vtcm.context);
+    g_q8_0_vtcm.state = 0;
+}
+
 inline unsigned char *q8_0_vtcm() {
     static compute_res_attr_t attributes;
-    static unsigned context;
+    unsigned &context = g_q8_0_vtcm.context;
     static unsigned char *vtcm;
-    static int state;  // 0 not tried, 1 acquired, -1 unavailable
+    int &state = g_q8_0_vtcm.state;
     if (state == 0) {
         state = -1;
         HAP_compute_res_attr_init(&attributes);
