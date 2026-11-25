@@ -83,6 +83,84 @@ inline void stage_tiles(KeyRow key_row, int64_t value_offset, int64_t first, uns
     }
 }
 
+// UDMA for the staged key tiles: per pool part a ring (two transfers per tile, up to NKT tiles in flight).
+struct attn_stage_ring {
+    udma_descriptor d[2 * NKT + 2];
+    udma_descriptor *tail;
+    unsigned next;
+};
+alignas(128) inline attn_stage_ring g_attn_rings[pool_parts];
+inline udma_descriptor *attn_stage_rows(attn_stage_ring &r, const void *src, void *dst, unsigned row_bytes,
+                                        unsigned src_stride) {
+    constexpr unsigned n = 2 * NKT + 2;
+    if (!r.tail) r.tail = &r.d[n - 1];
+    udma_descriptor *x = &r.d[r.next++ % n];
+    memset(x, 0, sizeof(*x));
+    x->desc_size = 1;  // 2D through L2
+    x->src = src;
+    x->dst = dst;
+    x->row_size = row_bytes;
+    x->nrows = 32;
+    x->src_stride = src_stride;
+    x->dst_stride = row_bytes;
+    __asm__ __volatile__(" release(%0):at" : : "r"(x));
+    __asm__ __volatile__(" dmlink(%0, %1)" : : "r"(r.tail), "r"(x));
+    r.tail = x;
+    return x;
+}
+
+// stage_tiles with the evenly strided tiles' K and V rows brought into `stage` (2 x 32 rows of HeadDim
+// halves per tile) by UDMA first; the same tiles written.
+template <int HeadDim, class KeyRow>
+inline void stage_tiles_dma(KeyRow key_row, int64_t value_offset, int64_t first, unsigned j_begin, unsigned j_end,
+                            uint8_t *kdst, uint8_t *vdst, uint8_t *stage, attn_stage_ring &ring) {
+    constexpr unsigned DT = HeadDim / 32;
+    constexpr unsigned row_bytes = HeadDim * 2;
+    bool staged[NKT];
+    udma_descriptor *dk[NKT], *dv[NKT];
+    for (unsigned j = j_begin; j < j_end; ++j) {
+        const auto *r0 = reinterpret_cast<const char *>(key_row(first + 32 * j));
+        const int64_t stride = reinterpret_cast<const char *>(key_row(first + 32 * j + 1)) - r0;
+        bool even = stride >= int64_t(row_bytes) && stride <= 0xffff
+                    && value_offset * 2 + int64_t(row_bytes) <= stride + int64_t(value_offset * 2) ;
+        for (unsigned c = 2; even && c < 32; ++c)
+            even = reinterpret_cast<const char *>(key_row(first + 32 * j + c)) - r0 == int64_t(c) * stride;
+        staged[j - j_begin] = even;
+        if (!even) continue;
+        uint8_t *buf = stage + (j - j_begin) * 2 * 32 * row_bytes;
+        dk[j - j_begin] = attn_stage_rows(ring, r0, buf, row_bytes, unsigned(stride));
+        dv[j - j_begin] = attn_stage_rows(ring, r0 + value_offset * 2, buf + 32 * row_bytes, row_bytes, unsigned(stride));
+    }
+    for (unsigned j = j_begin; j < j_end; ++j) {
+        const _Float16 *rows[32], *vrows[32];
+        if (staged[j - j_begin]) {
+            udma_wait(dk[j - j_begin]);
+            udma_wait(dv[j - j_begin]);
+            const auto *buf = reinterpret_cast<const _Float16 *>(stage + (j - j_begin) * 2 * 32 * row_bytes);
+            for (unsigned c = 0; c < 32; ++c) { rows[c] = buf + c * HeadDim; vrows[c] = buf + (32 + c) * HeadDim; }
+        } else {
+            for (unsigned c = 0; c < 32; ++c) { rows[c] = key_row(first + 32 * j + c); vrows[c] = rows[c] + value_offset; }
+        }
+        for (unsigned m = 0; m < DT / 2; ++m) {  // 64 dimensions: tiles 2m and 2m + 1
+            HVX_Vector r[32];
+            for (unsigned c = 0; c < 32; ++c) r[c] = *reinterpret_cast<const HVX_UVector *>(rows[c] + 64 * m);
+            transpose32(r);  // r[i] = dimension pair i (dimensions 64m + 2i, + 1) over the 32 keys
+            HVX_Vector *k0 = reinterpret_cast<HVX_Vector *>(kdst + (j * DT + 2 * m) * TILE);
+            HVX_Vector *k1 = reinterpret_cast<HVX_Vector *>(kdst + (j * DT + 2 * m + 1) * TILE);
+            for (unsigned q = 0; q < 16; ++q) { k0[q] = r[q]; k1[q] = r[16 + q]; }
+            HVX_Vector *v0 = reinterpret_cast<HVX_Vector *>(vdst + ((2 * m) * NKT + j) * TILE);
+            HVX_Vector *v1 = reinterpret_cast<HVX_Vector *>(vdst + ((2 * m + 1) * NKT + j) * TILE);
+            for (unsigned q = 0; q < 16; ++q) {
+                const HVX_Vector a = *reinterpret_cast<const HVX_UVector *>(vrows[2 * q] + 64 * m);
+                const HVX_Vector b = *reinterpret_cast<const HVX_UVector *>(vrows[2 * q + 1] + 64 * m);
+                const HVX_VectorPair w = Q6_W_vshuff_VVR(b, a, -2);  // halves a0 b0 a1 b1 ...
+                v0[q] = Q6_V_lo_W(w);
+                v1[q] = Q6_V_hi_W(w);
+            }
+        }
+    }
+}
+
 template <int HeadDim, class KeyRow>
 inline void stage_block(KeyRow key_row, int64_t value_offset, int64_t first, unsigned tiles, uint8_t *kdst,
                         uint8_t *vdst) {
@@ -116,6 +194,12 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
     const int64_t groups = (tokens + GROUP - 1) / GROUP;
     if (g_off + group_bytes > hmx_vtcm_bytes) return false;
     const int64_t set = (hmx_vtcm_bytes - g_off) / group_bytes < groups ? (hmx_vtcm_bytes - g_off) / group_bytes : groups;
+    // Per pool part a stage of NKT key tiles' K and V rows at the top of VTCM (when it fits after the groups).
+    const uint64_t stage_part = uint64_t(NKT) * 2 * 32 * HeadDim * 2;
+    bool use_stage = false;
+#if !defined(FTT_ATTN_NO_STAGE)
+    use_stage = g_off + set * group_bytes + pool_parts * stage_part <= hmx_vtcm_bytes;
+#endif
     act_handoff_drop();  // this call uses the whole VTCM
     uint8_t *base = hmx_acquire();
     if (!base) __builtin_trap();  // a configuration error, not a slow path
@@ -175,7 +259,13 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
                     return unsigned((hi - kb + 31) / 32 < NKT ? (hi - kb + 31) / 32 : NKT);
                 };
                 parallel_for(nk_set, [&](int64_t begin, int64_t end) {
-                    stage_tiles<HeadDim>(row_of, value_offset, kb, unsigned(begin), unsigned(end), kbuf, vbuf);
+                    if (use_stage) {
+                        const int64_t part = (begin * pool_parts + nk_set - 1) / nk_set;
+                        stage_tiles_dma<HeadDim>(row_of, value_offset, kb, unsigned(begin), unsigned(end), kbuf, vbuf,
+                                                 base + hmx_vtcm_bytes - (part + 1) * stage_part, g_attn_rings[part]);
+                    } else {
+                        stage_tiles<HeadDim>(row_of, value_offset, kb, unsigned(begin), unsigned(end), kbuf, vbuf);
+                    }
                 });
                 // S = Q K^T of every group
                 with_hmx([&] {
