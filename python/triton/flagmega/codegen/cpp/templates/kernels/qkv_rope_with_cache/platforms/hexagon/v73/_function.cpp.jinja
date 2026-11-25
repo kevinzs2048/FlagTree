@@ -128,8 +128,17 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             }
             if (ftt_dense > 0) {
                 ftt::hexagon::parallel_for({{ head.outer_capacity }}LL, [&](ftt::dim_t ftt_outer_begin, ftt::dim_t ftt_outer_end) {
+                    // Each head row's input into L2 two rows ahead.
+                    auto ftt_fetch = [&](ftt::dim_t row) {
+                        if (row < ftt_outer_end)
+                            Q6_l2fetch_AP(const_cast<float *>(reinterpret_cast<const float *>(ftt_{{ prefix }}_input) + ftt_in[row]),
+                                          (uint64_t(ftt_dim * 4) << 32) | (uint64_t(ftt_dim * 4) << 16) | 1u);
+                    };
+                    ftt_fetch(ftt_outer_begin);
+                    ftt_fetch(ftt_outer_begin + 1);
                     for (ftt::dim_t {{ prefix }}_outer_index = ftt_outer_begin; {{ prefix }}_outer_index < ftt_outer_end; ++{{ prefix }}_outer_index) {
                         const ftt::dim_t row = {{ prefix }}_outer_index;
+                        ftt_fetch(row + 2);
 {% if head.use_mean %}
                         const float mean = ftt::to_float(ftt_{{ prefix }}_stats[ftt_sm[row]]) / {{ head.normalization_size }}.0f;
                         const float variance = ftt::to_float(ftt_{{ prefix }}_stats[ftt_sq[row]]) / {{ head.normalization_size }}.0f - mean * mean;

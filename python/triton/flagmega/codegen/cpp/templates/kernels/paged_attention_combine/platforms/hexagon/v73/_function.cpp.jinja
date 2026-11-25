@@ -54,7 +54,17 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         }
         if (ftt_dense > 0) {
             ftt::hexagon::parallel_for({{ call.local_capacity }}LL / ftt_dim, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+                // The accumulator rows (contiguous) into L2 eight rows ahead.
+                auto ftt_fetch = [&](ftt::dim_t first) {
+                    if (first >= ftt_end) return;
+                    const uint64_t bytes = uint64_t((ftt_end - first < 8 ? ftt_end - first : 8) * ftt_dim) * sizeof(*ftt_partial_accumulator);
+                    if (bytes <= 0xffff)
+                        Q6_l2fetch_AP(const_cast<void *>(static_cast<const void *>(ftt_partial_accumulator + ftt_acc_base + first * ftt_dim)),
+                                      (bytes << 32) | (bytes << 16) | 1u);
+                };
+                ftt_fetch(ftt_begin);
                 for (ftt::dim_t row = ftt_begin; row < ftt_end; ++row) {
+                    if (((row - ftt_begin) & 7) == 0) ftt_fetch(row + 8);
                     const float sum = ftt::to_float(ftt_partial_sum[ftt_sum_base + row]);
                     if constexpr ({{ "true" if call.head_dim % 32 == 0 else "false" }}
                                   && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>

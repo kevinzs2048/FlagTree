@@ -77,7 +77,17 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 }
 {% endif %}
                 ftt::hexagon::parallel_for({{ call.outer_capacity }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+                    // Rows into L2 ahead, eight at a time (each row a DDR stream).
+                    constexpr uint64_t ftt_row_bytes = uint64_t({{ call.reduction_capacity }}) * 4;
+                    auto ftt_fetch = [&](ftt::dim_t first) {
+                        if (first >= ftt_end || ftt_row_bytes > 0xffff || ftt_row_stride * 4 > 0xffff) return;
+                        const uint64_t rows = uint64_t(ftt_end - first < 8 ? ftt_end - first : 8);
+                        Q6_l2fetch_AP(const_cast<float *>(ftt_source + ftt_row_base + first * ftt_row_stride),
+                                      (uint64_t(ftt_row_stride * 4) << 32) | (ftt_row_bytes << 16) | rows);
+                    };
+                    ftt_fetch(ftt_begin);
                     for (ftt::dim_t row = ftt_begin; row < ftt_end; ++row) {
+                        if (((row - ftt_begin) & 7) == 0) ftt_fetch(row + 8);
                         const float *const x = ftt_source + ftt_row_base + row * ftt_row_stride;
                         HVX_Vector squares = Q6_V_vzero();
 {% if call.use_mean %}
