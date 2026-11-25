@@ -1,6 +1,7 @@
 #include <cmath>
 #include <ftt/arch/hexagon/math_hvx.h>
 #include <ftt/arch/hexagon/gdn_hvx.h>
+#include <ftt/arch/hexagon/hmx_q8_0.h>
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {# ftt_value from lhs_value (and rhs_value): the generic template's arithmetic. #}
 {% macro ftt_value_code(call) -%}
@@ -101,6 +102,51 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 ftt::hexagon::g_row_stats_board = {ftt_result, {{ call.row_stats_rows }}LL, {{ call.row_stats_columns }}LL};
                 return;
 {% else %}
+{% if ftt_hvx_gate and call.handoff_width is defined and call.local_capacity % (2 * call.handoff_width) == 0 and call.handoff_width % 64 == 0 %}
+                {   // The projection after this call may take these rows as packed tiles in VTCM: row pairs, two
+                    // vectors of each row at a time (per lane hvx_sigmoid_gate_n's arithmetic).
+                    constexpr ftt::dim_t ftt_w = {{ call.handoff_width }}LL, ftt_rows = {{ call.local_capacity // call.handoff_width }}LL;
+                    uint32_t ftt_ho_offset = 0;
+                    unsigned char *const ftt_ho = ftt::hexagon::act_handoff_region(ftt_rows, ftt_w, ftt_ho_offset);
+                    if (ftt_ho) {
+                        ftt::hexagon::parallel_for(ftt_rows / 2, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+                            // Both rows of the pair, both operands, into L2 as the flat loop does: 4 KB per
+                            // fetch, 64 vectors ahead of the column being computed.
+                            auto ftt_fetch = [&](ftt::dim_t r0, ftt::dim_t vector) {
+                                if (vector >= ftt_w / 32) return;
+                                const uint64_t bytes = uint64_t((ftt_w / 32 - vector < 32 ? ftt_w / 32 - vector : 32) * 128);
+                                for (int r = 0; r < 2; ++r) {
+                                    Q6_l2fetch_AP(const_cast<float *>(ftt_lhs + (r0 + r) * ftt_w + 32 * vector), (bytes << 32) | (bytes << 16) | 1u);
+                                    Q6_l2fetch_AP(const_cast<float *>(ftt_rhs + (r0 + r) * ftt_w + 32 * vector), (bytes << 32) | (bytes << 16) | 1u);
+                                }
+                            };
+                            for (ftt::dim_t ftt_pair = ftt_begin; ftt_pair < ftt_end; ++ftt_pair) {
+                                const ftt::dim_t r0 = 2 * ftt_pair, rt = r0 / 32, p = (r0 % 32) / 2;
+                                ftt_fetch(r0, 0);
+                                ftt_fetch(r0, 32);
+                                for (ftt::dim_t j = 0; j < ftt_w / 32; j += 2) {
+                                    if ((j & 31) == 0) ftt_fetch(r0, j + 64);
+                                    const ftt::dim_t at[4] = {r0 * ftt_w + 32 * j, r0 * ftt_w + 32 * j + 32,
+                                                              (r0 + 1) * ftt_w + 32 * j, (r0 + 1) * ftt_w + 32 * j + 32};
+                                    HVX_Vector lhs[4], rhs[4], value[4];
+                                    for (int i = 0; i < 4; ++i) {
+                                        lhs[i] = *reinterpret_cast<const HVX_UVector *>(ftt_lhs + at[i]);
+                                        rhs[i] = *reinterpret_cast<const HVX_UVector *>(ftt_rhs + at[i]);
+                                    }
+                                    ftt::hexagon::hvx_sigmoid_gate_n(value, lhs, rhs);
+                                    for (int i = 0; i < 4; ++i) *reinterpret_cast<HVX_UVector *>(ftt_result + at[i]) = value[i];
+                                    for (int i = 0; i < 2; ++i)
+                                        reinterpret_cast<HVX_Vector *>(ftt_ho + ftt_ho_offset
+                                            + (rt * (ftt_w / 32) + j + i) * 2048)[p] =  // hmx_tile_bytes
+                                            Q6_Vhf_vcvt_VsfVsf(value[i], value[2 + i]);
+                                }
+                            }
+                        });
+                        ftt::hexagon::act_handoff_publish(reinterpret_cast<const float *>(ftt_result), ftt_rows, ftt_w, ftt_ho_offset);
+                        return;
+                    }
+                }
+{% endif %}
                 // HVX, 32 lanes at a time ({{ "lhs + rhs, exact" if ftt_hvx_add else "lhs * 1 / (1 + exp(-rhs))" }}).
                 ftt::hexagon::parallel_for({{ call.local_capacity // 32 }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
                     // Both operands into L2 ahead: 32 vectors (4 KB) per fetch, 64 vectors ahead.
