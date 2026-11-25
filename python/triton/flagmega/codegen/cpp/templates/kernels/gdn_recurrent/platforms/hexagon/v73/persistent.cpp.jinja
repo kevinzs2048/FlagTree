@@ -451,7 +451,7 @@ static FTT_DEVICE void {{ call.symbol }}__norm({{ entry.device_signature(call) }
             ftt::hexagon::gdn_norm_gate_rows<{{ call.value_dim }}>(reinterpret_cast<float *>(ftt_gdn_result),
                 reinterpret_cast<const float *>(ftt_gdn_z) + ftt_z_at(0, 0), reinterpret_cast<const float *>(ftt_gdn_norm_weight),
                 ftt_norm_stride, {{ call.tokens }}LL, {{ call.value_heads }}LL, {{ call.epsilon | cppfloat }},
-                {{ "true" if call.accurate_norm_silu else "false" }});
+                {{ "true" if call.accurate_norm_silu else "false" }}{{ ", true" if call.act_handoff_out | default(false) else "" }});
             return;
         }
     }

@@ -996,11 +996,11 @@ inline void act_handoff_pair(unsigned char *vtcm, uint32_t offset, const float *
                                      *reinterpret_cast<const HVX_UVector *>(row + n + kt * 32));
     }
 }
-inline void act_handoff_publish(const float *out, int64_t rows, int64_t n, uint32_t offset) {
+inline void act_handoff_publish(const float *out, int64_t rows, int64_t n, uint32_t offset, int64_t stride = -1) {
     act_handoff_t &ho = g_act_handoff;
     ho.valid = true;
     ho.out = out;
-    ho.out_stride = n;
+    ho.out_stride = stride < 0 ? n : stride;
     ho.rows = rows;
     ho.width = n;
     ho.offset = offset;
@@ -1012,7 +1012,7 @@ inline void act_handoff_abort() { g_act_handoff.valid = false; hmx_release(); }
 #else  // no HexKL at build time: the callers take their scalar fp16_hmx path
 inline unsigned char *act_handoff_region(int64_t, int64_t, uint32_t &) { return nullptr; }
 inline void act_handoff_pair(unsigned char *, uint32_t, const float *, int64_t, int64_t) {}
-inline void act_handoff_publish(const float *, int64_t, int64_t, uint32_t) {}
+inline void act_handoff_publish(const float *, int64_t, int64_t, uint32_t, int64_t = -1) {}
 inline void act_handoff_drop() {}
 inline void act_handoff_abort() {}
 

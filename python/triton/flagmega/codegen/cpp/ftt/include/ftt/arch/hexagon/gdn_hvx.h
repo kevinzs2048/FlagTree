@@ -18,6 +18,7 @@
 #include <hvx_hexagon_protos.h>
 #include <ftt/arch/hexagon/pool.h>
 #include <ftt/arch/hexagon/math_hvx.h>
+#include <ftt/arch/hexagon/hmx_q8_0.h>
 #include <math.h>
 #include <type_traits>
 #include <stdint.h>
@@ -141,6 +142,74 @@ inline bool gdn_delta_rule(const Q *qkv_any, S *state_any, C *core_any, const fl
     }
 }
 
+#if defined(FTT_HEXAGON_HMX)
+// gdn_norm_gate_rows with its rows handed to the next projection: groups of 4 rows as 2 tokens x 2 heads
+// (each row's operations those of gdn_norm_gate_rows), the head's two token rows written into the packed
+// activation tile (hmx_pack_tile's vector) at vtcm + offset right away (see act_handoff_region).
+template <int ValueDim>
+inline void gdn_norm_gate_pairs(float *rows, const float *z, const float *weight, int64_t stride, int64_t tokens,
+                                int64_t heads, float epsilon, unsigned char *vtcm, uint32_t offset) {
+    constexpr int vectors = ValueDim / 32;
+    constexpr int R = 4;
+    const int64_t head_pairs = (heads + 1) / 2, k_tiles = heads * vectors;
+    parallel_for((tokens / 2) * head_pairs, [&](int64_t begin, int64_t end) {
+        const uint64_t piece = uint64_t(heads * ValueDim * 4);
+        auto fetch = [&](int64_t pair) {  // the x and z rows of a token pair into L2
+            if (2 * pair >= tokens || piece > 0xffff || stride * 4 > 0xffff) return;
+            Q6_l2fetch_AP(rows + 2 * pair * stride, (uint64_t(stride * 4) << 32) | (piece << 16) | 2u);
+            Q6_l2fetch_AP(const_cast<float *>(z + 2 * pair * stride), (uint64_t(stride * 4) << 32) | (piece << 16) | 2u);
+        };
+        int64_t fetched = begin / head_pairs;
+        fetch(fetched);
+        fetch(++fetched);
+        for (int64_t u = begin; u < end; ++u) {
+            const int64_t tp = u / head_pairs, h0 = 2 * (u % head_pairs), t0 = 2 * tp;
+            while (fetched < tp + 2) fetch(++fetched);
+            const int count = h0 + 1 < heads ? 4 : 2;
+            float *x[R];
+            const float *g[R];
+            for (int r = 0; r < R; ++r) {  // r: token t0 + (r & 1), head h0 + (r >> 1)
+                const int rr = r < count ? r : 0;
+                const int64_t t = t0 + (rr & 1), h = h0 + (rr >> 1);
+                x[r] = rows + t * stride + h * ValueDim;
+                g[r] = z + t * stride + h * ValueDim;
+            }
+            HVX_Vector value[R][vectors], squares[R];
+            for (int r = 0; r < R; ++r) {
+                squares[r] = Q6_V_vzero();
+                for (int k = 0; k < vectors; ++k) {
+                    value[r][k] = *reinterpret_cast<const HVX_UVector *>(x[r] + 32 * k);
+                    squares[r] = Q6_Vsf_vadd_VsfVsf(squares[r], Q6_Vsf_vmpy_VsfVsf(value[r][k], value[r][k]));
+                }
+            }
+            float sums[R];
+            for (int r = 0; r < R; ++r) sums[r] = hvx_sum_sf(squares[r]);
+            HVX_Vector inverse_rms[R];
+            for (int r = 0; r < R; ++r) inverse_rms[r] = hvx_splat_sf(ftt::rsqrt(sums[r] / float(ValueDim) + epsilon));
+            HVX_Vector gate[R * vectors];
+            for (int r = 0; r < R; ++r)
+                for (int k = 0; k < vectors; ++k) gate[r * vectors + k] = *reinterpret_cast<const HVX_UVector *>(g[r] + 32 * k);
+            hvx_silu_n(gate);
+            HVX_Vector result[R][vectors];
+            for (int r = 0; r < count; ++r)
+                for (int k = 0; k < vectors; ++k) {
+                    const HVX_Vector w = *reinterpret_cast<const HVX_UVector *>(weight + 32 * k);
+                    result[r][k] = Q6_Vsf_vmpy_VsfVsf(
+                        Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(value[r][k], inverse_rms[r]), w), gate[r * vectors + k]);
+                    *reinterpret_cast<HVX_UVector *>(x[r] + 32 * k) = result[r][k];
+                }
+            const int64_t rt = t0 / 32, p = (t0 % 32) / 2;
+            for (int hh = 0; hh < count / 2; ++hh)
+                for (int k = 0; k < vectors; ++k) {
+                    const int64_t kt = (h0 + hh) * vectors + k;
+                    reinterpret_cast<HVX_Vector *>(vtcm + offset + (rt * k_tiles + kt) * hmx_tile_bytes)[p] =
+                        Q6_Vhf_vcvt_VsfVsf(result[2 * hh][k], result[2 * hh + 1][k]);
+                }
+        }
+    });
+}
+#endif
+
 // The GDN output norm of prefill rows on HVX, in place: per token t and value
 // head h over x = rows + t * stride + h * ValueDim,
 //   x = ((x * rsqrt(mean(x^2) + epsilon)) * weight) * silu(z)
@@ -148,7 +217,7 @@ inline bool gdn_delta_rule(const Q *qkv_any, S *state_any, C *core_any, const fl
 // order and the exponential differ by FP32 rounding).
 template <int ValueDim>
 inline void gdn_norm_gate_rows(float *rows, const float *z, const float *weight, int64_t stride, int64_t tokens,
-                               int64_t heads, float epsilon, bool accurate_silu) {
+                               int64_t heads, float epsilon, bool accurate_silu, bool handoff = false) {
     static_assert(ValueDim % 32 == 0, "value_dim must fill HVX vectors");
     (void)accurate_silu;  // both forms are x / (1 + exp(-x)) here
     constexpr int vectors = ValueDim / 32;
@@ -163,6 +232,19 @@ inline void gdn_norm_gate_rows(float *rows, const float *z, const float *weight,
             for (int v = 0; v < ValueDim; ++v) x[v] = ((x[v] * inverse_rms) * weight[v]) * ftt::silu(g[v]);
         }
     return;
+#endif
+#if defined(FTT_HEXAGON_HMX)
+    if (handoff && tokens % 2 == 0 && (heads * ValueDim) % 32 == 0) {  // the out projection may take the rows packed
+        uint32_t offset = 0;
+        unsigned char *vtcm = act_handoff_region(tokens, heads * ValueDim, offset);
+        if (vtcm) {
+            gdn_norm_gate_pairs<ValueDim>(rows, z, weight, stride, tokens, heads, epsilon, vtcm, offset);
+            act_handoff_publish(rows, tokens, heads * ValueDim, offset, stride);
+            return;
+        }
+    }
+#else
+    (void)handoff;
 #endif
     // Rows in groups of R: per row the operations of the single-row form, the
     // R chains independent (interleaved by the compiler).

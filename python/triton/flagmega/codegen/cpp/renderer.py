@@ -346,6 +346,31 @@ def _pair_hexagon_norm_handoff(descriptor) -> None:
     descriptor["render_calls"] = calls
 
 
+def _pair_hexagon_gdn_handoff(descriptor) -> None:
+    """Hexagon: a gdn_recurrent call followed (next ordinal, same device
+    function) by a block_fp8 projection may hand its normalized rows over as
+    packed FP16 activation tiles in VTCM. Flags only (checked at run time).
+    """
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+
+    def owner(call):
+        ordinal = call.get("ordinal")
+        symbol = str(call.get("symbol", ""))
+        marker = f"_call_{ordinal}_"
+        return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
+
+    by_position = {(owner(call), call.get("ordinal")): index for index, call in enumerate(calls)}
+    for index, rec in enumerate(calls):
+        if rec.get("family") != "gdn_recurrent" or owner(rec) is None:
+            continue
+        after = by_position.get((owner(rec), int(rec["ordinal"]) + 1))
+        if after is None or calls[after].get("family") != "block_fp8":
+            continue
+        calls[index]["act_handoff_out"] = True
+        calls[after]["act_handoff_in"] = True
+    descriptor["render_calls"] = calls
+
+
 def _describe_cpp_entry(module, descriptor):
     descriptor = dict(descriptor)
     platform = str(descriptor.get("platform", ""))
@@ -379,6 +404,7 @@ def _describe_cpp_entry(module, descriptor):
         _pair_hexagon_add_row_stats(descriptor)
         _pair_hexagon_glu_handoff(descriptor)
         _pair_hexagon_norm_handoff(descriptor)
+        _pair_hexagon_gdn_handoff(descriptor)
     # Derive the per-call GEMV knobs first: the arena size below reads the
     # weight group stride this fills in.
     _gemv_k_streams(descriptor)
