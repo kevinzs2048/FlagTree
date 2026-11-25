@@ -75,6 +75,19 @@ struct block {
 };
 inline block g_block;
 
+// Where each head's prepared k, q and v rows ([token][128]) are: g_block, or
+// (phased form) the VTCM scratch of the pool part preparing it.
+struct head_rows {
+    float *k[MAX_HEADS], *q[MAX_HEADS], *v[MAX_HEADS];
+};
+inline head_rows g_rows;
+inline void rows_in_block(int64_t h) {
+    g_rows.k[h] = g_block.k + h * C * HD;
+    g_rows.q[h] = g_block.q + h * C * HD;
+    g_rows.v[h] = g_block.v + h * C * HD;
+}
+constexpr uint32_t SCRATCH_PART = 3 * C * HD * 4;  // one part's k, q, v rows
+
 // The VTCM working area: [accumulator][config][states][work tiles].
 constexpr uint32_t STATES = MAX_HEADS * HD * HD * 4;
 constexpr uint32_t WORK_TILES = 58;
@@ -100,6 +113,107 @@ inline void store_state(const HVX_Vector *S, float *flagmega) {
         }
 }
 
+// The inputs of one block for one value head: k, q (normalized, q scaled), v
+// [token][128] at g_rows (g_block or the VTCM rows of the part), its gates into g_block.
+struct prep_args {
+    const float *qkv;
+    int64_t qkv_stride;
+    const float *gates;
+    int64_t start, tokens, value_heads, key_heads, repeats;
+    bool tiled, norm_add;
+    float epsilon, query_scale;
+};
+inline prep_args g_prep;
+
+// The rows of value head h's q, k and v pieces for the block into L2.
+inline void prep_prefetch(const prep_args &p, int64_t h) {
+    if (h >= p.value_heads) return;
+    const int64_t kh = p.tiled ? h % p.key_heads : h / p.repeats;
+    const int64_t rows = p.tokens - p.start < int64_t(C) ? p.tokens - p.start : int64_t(C);
+    if (rows <= 0) return;
+    const uint64_t control = (uint64_t(p.qkv_stride * 4) << 32) | (uint64_t(HD * 4) << 16) | uint64_t(rows);
+    const float *row = p.qkv + p.start * p.qkv_stride;
+    Q6_l2fetch_AP(const_cast<float *>(row + kh * HD), control);
+    Q6_l2fetch_AP(const_cast<float *>(row + p.key_heads * HD + kh * HD), control);
+    Q6_l2fetch_AP(const_cast<float *>(row + 2 * p.key_heads * HD + h * HD), control);
+}
+
+// hvx_sum_sf of 32 vectors at once: r[t] -> lane t of the result, with
+// hvx_sum_sf's additions in its order (lane i + lane i + 16, then + 8, ... + 1).
+inline HVX_Vector lane_sums32(HVX_Vector *r) {
+    transpose32(r);  // r[j] = lane j over the 32 vectors
+    for (unsigned half = 16; half >= 1; half >>= 1)
+        for (unsigned j = 0; j < half; ++j) r[j] = vadd(r[j], r[j + half]);
+    return r[0];
+}
+
+inline void prep_head(const prep_args &p, int64_t h) {
+    block &b = g_block;
+    const int64_t start = p.start, key_heads = p.key_heads, value_heads = p.value_heads;
+    const int64_t kh = p.tiled ? h % key_heads : h / p.repeats;
+    const int64_t rows = p.tokens - start < int64_t(C) ? p.tokens - start : int64_t(C);
+    const float *qkv = p.qkv;
+    const int64_t qkv_stride = p.qkv_stride;
+    alignas(128) HVX_Vector qsq[C], ksq[C];
+    for (unsigned t = 0; t < C; ++t) {
+        if (int64_t(t) >= rows) { qsq[t] = Q6_V_vzero(); ksq[t] = Q6_V_vzero(); continue; }
+        const float *row = qkv + (start + t) * qkv_stride;
+        const float *query = row + kh * HD, *key = row + key_heads * HD + kh * HD;
+        HVX_Vector qs = Q6_V_vzero(), ks = Q6_V_vzero();
+        float *kdst = g_rows.k[h] + t * HD, *qdst = g_rows.q[h] + t * HD, *vdst = g_rows.v[h] + t * HD;
+        const float *value = row + 2 * key_heads * HD + h * HD;
+        for (unsigned i = 0; i < NV; ++i) {
+            const HVX_Vector qv = ld(query + 32 * i), kv = ld(key + 32 * i);
+            qs = vadd(qs, vmul(qv, qv));
+            ks = vadd(ks, vmul(kv, kv));
+            st(qdst + 32 * i, qv);  // raw rows: scaled in place below
+            st(kdst + 32 * i, kv);
+            st(vdst + 32 * i, ld(value + 32 * i));
+        }
+        qsq[t] = qs;
+        ksq[t] = ks;
+    }
+    alignas(128) float qsum[C], ksum[C], qscale[C], kscale[C];
+    *reinterpret_cast<HVX_Vector *>(qsum) = lane_sums32(qsq);
+    *reinterpret_cast<HVX_Vector *>(ksum) = lane_sums32(ksq);
+    const float epsilon = p.epsilon, query_scale = p.query_scale;
+    for (int64_t t = 0; t < rows; ++t) {
+        float query_norm, key_norm;
+        if (p.norm_add) {
+            query_norm = sqrtf(qsum[t] + epsilon);
+            key_norm = sqrtf(ksum[t] + epsilon);
+        } else {
+            query_norm = sqrtf(qsum[t]);
+            key_norm = sqrtf(ksum[t]);
+            query_norm = query_norm > epsilon ? query_norm : epsilon;
+            key_norm = key_norm > epsilon ? key_norm : epsilon;
+        }
+        qscale[t] = query_scale / query_norm;
+        kscale[t] = 1.0f / key_norm;
+    }
+    for (unsigned t = 0; t < C; ++t) {
+        float *kdst = g_rows.k[h] + t * HD, *qdst = g_rows.q[h] + t * HD, *vdst = g_rows.v[h] + t * HD;
+        if (int64_t(t) >= rows) {  // padding: zero rows, beta 0, log decay 0
+            for (unsigned i = 0; i < NV; ++i) {
+                st(kdst + 32 * i, Q6_V_vzero());
+                st(qdst + 32 * i, Q6_V_vzero());
+                st(vdst + 32 * i, Q6_V_vzero());
+            }
+            b.beta[h * C + t] = 0.0f;
+            b.log_decay[h * C + t] = 0.0f;
+            continue;
+        }
+        const HVX_Vector qs = hvx_f32(qscale[t]), ks = hvx_f32(kscale[t]);
+        for (unsigned i = 0; i < NV; ++i) {
+            st(kdst + 32 * i, vmul(ld(kdst + 32 * i), ks));
+            st(qdst + 32 * i, vmul(ld(qdst + 32 * i), qs));
+        }
+        const float *gate = p.gates + (start + t) * 2 * value_heads + 2 * h;
+        b.beta[h * C + t] = gate[0];
+        b.log_decay[h * C + t] = gate[1];
+    }
+}
+
 struct run_args {
     uint8_t *area;
     uint32_t config;
@@ -109,6 +223,7 @@ struct run_args {
     int64_t out_stride;
     bool first, last;           // first block of the call: load the states; last: store them
     unsigned rows = C;          // the block's real tokens (the rest padded: no effect on the state)
+    uint8_t *scratch = nullptr; // phased form: pool_parts x SCRATCH_PART bytes of VTCM for the prepared rows
 };
 
 // One block of every head (the calling thread holds HVX and HMX).
@@ -316,10 +431,13 @@ inline const uint16_t *identity_tile() {
 
 // Phase A, head h: gates, the state load (first block), packs and transposes.
 inline void phase_gates_packs(const run_args &a, uint8_t *sarea, uint8_t *work, unsigned h) {
+    // The head's block inputs (into the part's VTCM rows); the next head's rows into L2.
+    prep_prefetch(g_prep, int64_t(h) + 1);
+    prep_head(g_prep, h);
     const block &b = g_block;
     const head_tiles T = tiles_of(work, h);
     head_gates &hg = g_head_gates[h];
-    const float *K = b.k + size_t(h) * C * HD, *Q = b.q + size_t(h) * C * HD, *V = b.v + size_t(h) * C * HD;
+    const float *K = g_rows.k[h], *Q = g_rows.q[h], *V = g_rows.v[h];
     const float *lg = b.log_decay + h * C, *bet = b.beta + h * C;
     const HVX_Vector floor_arg = hvx_f32(-87.0f);
     HVX_Vector *S = reinterpret_cast<HVX_Vector *>(sarea + size_t(h) * HD * HD * 4);
@@ -446,7 +564,17 @@ inline void run_phased(const run_args &a) {
     const uint32_t cfg_offset = uint32_t(cfg - base);
     const unsigned heads = a.heads;
     parallel_for(heads, [&](int64_t begin, int64_t end) {
-        for (int64_t h = begin; h < end; ++h) phase_gates_packs(a, sarea, work, unsigned(h));
+        for (int64_t h = begin; h < end; ++h) {
+            if (h == begin) prep_prefetch(g_prep, h);
+            if (a.scratch) {  // this part's VTCM rows (part = the range starting at begin)
+                const int64_t part = (begin * pool_parts + heads - 1) / heads;
+                float *rows = reinterpret_cast<float *>(a.scratch + part * SCRATCH_PART);
+                g_rows.k[h] = rows;
+                g_rows.q[h] = rows + C * HD;
+                g_rows.v[h] = rows + 2 * C * HD;
+            }
+            phase_gates_packs(a, sarea, work, unsigned(h));
+        }
     });
     with_hmx(base, cfg_offset, [&] {
         for (unsigned h = 0; h < heads; ++h) {
@@ -513,64 +641,27 @@ inline bool gdn_chunk_rule(const float *qkv, int64_t qkv_stride, float *state, f
     // One lease for the call: the states stay in VTCM from the first block to the last.
     uint8_t *area = hmx_acquire();
     if (!area) __builtin_trap();  // a configuration error, not a slow path: fail loudly
+    uint8_t *scratch = nullptr;
+    {  // phased form: the prepared rows in VTCM after the work tiles when they fit (else g_block)
+        const uint32_t used = (phased_area_bytes(config, unsigned(value_heads)) + 2047u) & ~2047u;
+        if (phased && used + pool_parts * SCRATCH_PART <= hmx_vtcm_bytes) scratch = area + used;
+    }
     for (int64_t start = 0; start < tokens; start += C) {
         FTT_ROWS_TICK(_prep_t);
         // Inputs of the block, head-major, on the pool (HMX unlocked: no worker
         // may run HVX under the HMX lock).
-        block &b = g_block;
+        g_prep = prep_args{qkv, qkv_stride, gates, start, tokens, value_heads, key_heads, repeats,
+                           tiled, norm_add, epsilon, query_scale};
+        for (int64_t h = 0; h < value_heads; ++h) rows_in_block(h);
+        if (!phased)  // phased: each head's inputs are prepared in phase A
         parallel_for(value_heads, [&](int64_t begin, int64_t end) {
-            for (int64_t h = begin; h < end; ++h) {
-                const int64_t kh = tiled ? h % key_heads : h / repeats;
-                for (unsigned t = 0; t < C; ++t) {
-                    if (start + t >= tokens) {  // padding: zero rows, beta 0, log decay 0
-                        float *kdst = b.k + (h * C + t) * HD, *qdst = b.q + (h * C + t) * HD, *vdst = b.v + (h * C + t) * HD;
-                        for (unsigned i = 0; i < NV; ++i) {
-                            st(kdst + 32 * i, Q6_V_vzero());
-                            st(qdst + 32 * i, Q6_V_vzero());
-                            st(vdst + 32 * i, Q6_V_vzero());
-                        }
-                        b.beta[h * C + t] = 0.0f;
-                        b.log_decay[h * C + t] = 0.0f;
-                        continue;
-                    }
-                    const float *row = qkv + (start + t) * qkv_stride;
-                    const float *query = row + kh * HD, *key = row + key_heads * HD + kh * HD;
-                    HVX_Vector qs = Q6_V_vzero(), ks = Q6_V_vzero();
-                    for (unsigned i = 0; i < NV; ++i) {
-                        const HVX_Vector qv = ld(query + 32 * i), kv = ld(key + 32 * i);
-                        qs = vadd(qs, vmul(qv, qv));
-                        ks = vadd(ks, vmul(kv, kv));
-                    }
-                    const float query_square_sum = hvx_sum_sf(qs), key_square_sum = hvx_sum_sf(ks);
-                    float query_norm, key_norm;
-                    if (norm_add) {
-                        query_norm = sqrtf(query_square_sum + epsilon);
-                        key_norm = sqrtf(key_square_sum + epsilon);
-                    } else {
-                        query_norm = sqrtf(query_square_sum);
-                        key_norm = sqrtf(key_square_sum);
-                        query_norm = query_norm > epsilon ? query_norm : epsilon;
-                        key_norm = key_norm > epsilon ? key_norm : epsilon;
-                    }
-                    const HVX_Vector qscale = hvx_f32(query_scale / query_norm), kscale = hvx_f32(1.0f / key_norm);
-                    float *kdst = b.k + (h * C + t) * HD, *qdst = b.q + (h * C + t) * HD, *vdst = b.v + (h * C + t) * HD;
-                    const float *value = row + 2 * key_heads * HD + h * HD;
-                    for (unsigned i = 0; i < NV; ++i) {
-                        st(kdst + 32 * i, vmul(ld(key + 32 * i), kscale));
-                        st(qdst + 32 * i, vmul(ld(query + 32 * i), qscale));
-                        st(vdst + 32 * i, ld(value + 32 * i));
-                    }
-                    const float *gate = gates + (start + t) * 2 * value_heads + 2 * h;
-                    b.beta[h * C + t] = gate[0];
-                    b.log_decay[h * C + t] = gate[1];
-                }
-            }
+            for (int64_t h = begin; h < end; ++h) prep_head(g_prep, h);
         });
         FTT_ROWS_ADD(8, _prep_t);
         FTT_ROWS_TICK(_wy_t);
         const run_args args{area, config, unsigned(value_heads), state, core + start * core_stride, core_stride,
                             start == 0, start + C >= tokens,
-                            unsigned(tokens - start < int64_t(C) ? tokens - start : int64_t(C))};
+                            unsigned(tokens - start < int64_t(C) ? tokens - start : int64_t(C)), scratch};
         if (phased) {
             // The heads' HVX work over the pool, their HMX products here.
             run_phased(args);
