@@ -35,6 +35,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             ftt_direct = ok ? 1 : -1;
             ftt_direct_stride = stride;
         }
+{% if call.act_handoff_in | default(false) %}
+        ftt::hexagon::g_act_handoff.consume = ftt_direct > 0;  // the GLU before may have left the rows packed
+{% endif %}
         if (ftt_direct > 0 && ftt::hexagon::q8_0_hmx_rows<{{ call.k }}, {{ rows }}>(ftt_source_at,
                 [&](ftt::dim_t local_n_offsets) { const ftt::dim_t native_m = 0; (void)native_m;
                     return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); },

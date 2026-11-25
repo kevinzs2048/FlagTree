@@ -285,6 +285,32 @@ def _pair_hexagon_add_row_stats(descriptor) -> None:
     descriptor["render_calls"] = calls
 
 
+def _pair_hexagon_glu_handoff(descriptor) -> None:
+    """Hexagon: a matmul_glu call followed (next ordinal, same device function)
+    by a block_fp8 projection may hand its output over as packed FP16
+    activation tiles in VTCM. Flags only; the kernels check the pointers and
+    shapes at run time and otherwise pack as before.
+    """
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+
+    def owner(call):
+        ordinal = call.get("ordinal")
+        symbol = str(call.get("symbol", ""))
+        marker = f"_call_{ordinal}_"
+        return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
+
+    by_position = {(owner(call), call.get("ordinal")): index for index, call in enumerate(calls)}
+    for index, glu in enumerate(calls):
+        if glu.get("family") != "matmul_glu" or owner(glu) is None:
+            continue
+        after = by_position.get((owner(glu), int(glu["ordinal"]) + 1))
+        if after is None or calls[after].get("family") != "block_fp8":
+            continue
+        calls[index]["act_handoff_out"] = True
+        calls[after]["act_handoff_in"] = True
+    descriptor["render_calls"] = calls
+
+
 def _describe_cpp_entry(module, descriptor):
     descriptor = dict(descriptor)
     platform = str(descriptor.get("platform", ""))
@@ -316,6 +342,7 @@ def _describe_cpp_entry(module, descriptor):
         raise CodegenError("C++ distributed mesh addressing requires a one-dimensional physical launch grid.")
     if platform == "hexagon":
         _pair_hexagon_add_row_stats(descriptor)
+        _pair_hexagon_glu_handoff(descriptor)
     # Derive the per-call GEMV knobs first: the arena size below reads the
     # weight group stride this fills in.
     _gemv_k_streams(descriptor)

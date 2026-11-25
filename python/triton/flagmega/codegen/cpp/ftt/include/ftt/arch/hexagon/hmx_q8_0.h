@@ -28,6 +28,16 @@
 namespace ftt {
 namespace hexagon {
 
+// A GLU projection's output handed to the next projection as packed FP16 activation tiles in VTCM (see
+// hmx2_rows_run): produce/consume are armed by the two call sites, the rest is registered by the GLU run.
+struct act_handoff_t {
+    bool produce = false, consume = false, valid = false;
+    const float *out = nullptr;
+    int64_t out_stride = 0, rows = 0, width = 0;
+    uint32_t offset = 0;
+};
+inline act_handoff_t g_act_handoff;
+
 #if defined(FTT_HEXAGON_HMX)
 
 #ifndef FTT_HEXAGON_HMX_VTCM_BYTES
@@ -558,6 +568,9 @@ struct hmx2_call {
     uint32_t ring_offset, slot_offset[hmx2_producers];
     uint32_t udma_offset[hmx2_producers];  // per producer: its UDMA stage (udma: small chunks)
     bool udma;
+    bool external_act;        // the activation tiles were handed over (no packing)
+    uint32_t handoff_offset;  // GLU: where the output tiles go (0: not handed off)
+    int64_t handoff_k_tiles;  // GLU: the output width in tiles
     float *stage;  // GLU: [2][row tiles][32 x 32] SiLU(gate)
     alignas(64) unsigned packed;
     hmx2_producer producers[hmx2_producers];
@@ -611,14 +624,20 @@ __attribute__((noinline)) inline void hmx2_store(hmx2_call &h, unsigned t) {
         }
         while (__atomic_load_n(&h.gate_gen[b][rt], __ATOMIC_ACQUIRE) < q + 1) hmx2_spin();
         float *const row0 = c.out + int64_t(q) * 32;
+        HVX_Vector *const handoff = h.handoff_offset
+            ? reinterpret_cast<HVX_Vector *>(c.vtcm + h.handoff_offset + (rt * h.handoff_k_tiles + q) * hmx_tile_bytes)
+            : nullptr;
         for (int v = 0; v < 16; ++v) {
             const HVX_VectorPair pair = Q6_Wsf_vcvt_Vhf(tile[v]);  // even lanes row 2v, odd 2v + 1
+            HVX_Vector product[2] = {Q6_V_vzero(), Q6_V_vzero()};
             for (int r = 0; r < 2; ++r) {
                 const int64_t row = rt * 32 + 2 * v + r;
                 if (row >= c.rows) break;
                 const HVX_Vector g = reinterpret_cast<const HVX_Vector *>(stage)[2 * v + r];
-                hmx2_store_row(row0 + row * c.out_stride, Q6_Vsf_vmpy_VsfVsf(g, r ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair)));
+                product[r] = Q6_Vsf_vmpy_VsfVsf(g, r ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair));
+                hmx2_store_row(row0 + row * c.out_stride, product[r]);
             }
+            if (handoff) handoff[v] = Q6_Vhf_vcvt_VsfVsf(product[0], product[1]);  // hmx_pack_tile's vector v
         }
         __atomic_store_n(&h.up_gen[b][rt], q + 1, __ATOMIC_RELEASE);
         return;
@@ -677,7 +696,7 @@ inline void hmx2_pack(hmx2_call &h, unsigned part) {
 }
 
 inline void hmx2_produce(hmx2_call &h, unsigned w) {
-    hmx2_pack(h, w + 1);
+    if (!h.external_act) hmx2_pack(h, w + 1);
     hmx2_producer &self = h.producers[w];
     const uint64_t chunk_bytes = uint64_t(h.chunk) * hmx_tile_bytes;
     const uint32_t pair_rows = uint32_t(h.chunk / 2);
@@ -733,10 +752,10 @@ inline void hmx2_produce(hmx2_call &h, unsigned w) {
 
 inline void hmx2_consume(hmx2_call &h) {
     hmx_call &c = *h.c;
-    hmx2_pack(h, 0);
+    if (!h.external_act) hmx2_pack(h, 0);
     bool hvx_locked = false;
     if (qurt_hvx_get_lock_val() != QURT_HVX_LOCKED) hvx_locked = !qurt_hvx_lock(QURT_HVX_MODE_128B);
-    while (__atomic_load_n(&h.packed, __ATOMIC_ACQUIRE) < pool_parts) hmx2_spin();
+    while (!h.external_act && __atomic_load_n(&h.packed, __ATOMIC_ACQUIRE) < pool_parts) hmx2_spin();
     if (!hmx_lock()) __builtin_trap();
     if (hexkl_micro_hmx_setup_acc_read_f16(c.vtcm, 0)) __builtin_trap();
     const uint64_t chunk_bytes = uint64_t(h.chunk) * hmx_tile_bytes;
@@ -804,7 +823,20 @@ inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const u
     }();
     constexpr int64_t chunk = k_tiles / chunks;
     const uint32_t config = (hexkl_micro_hmx_config_size() + 2047u) & ~2047u;
-    const uint64_t activation_bytes = uint64_t(row_tiles) * k_tiles * hmx_tile_bytes;
+    // A GLU output handed over (this run consumes it) or to hand over (this GLU run produces it).
+    act_handoff_t &ho = g_act_handoff;
+    const bool consume_armed = ho.consume, produce_armed = ho.produce;
+    ho.consume = ho.produce = false;
+    bool external = false;
+#if !defined(FTT_NO_ACT_HANDOFF)
+    if (consume_armed && ho.valid && !base_b && !panel_out && ho.rows == M && ho.width == K && M > 64) {
+        external = true;
+        for (int64_t m = 0; external && m < M; ++m) external = source_at(m) == ho.out + m * ho.out_stride;
+    }
+#endif
+    const uint32_t external_offset = external ? ho.offset : 0;
+    ho.valid = false;  // this run uses VTCM: whatever was registered is gone after it
+    const uint64_t activation_bytes = external ? 0 : uint64_t(row_tiles) * k_tiles * hmx_tile_bytes;
     const unsigned ring_tiles = unsigned(hmx2_ring_panels * row_tiles);
     const uint64_t ring_offset = config + activation_bytes;
     const uint64_t fixed = (ring_offset + uint64_t(ring_tiles) * hmx_tile_bytes + 2047) & ~uint64_t(2047);
@@ -821,7 +853,24 @@ inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const u
     udma = M <= FTT_HMX2_UDMA_ROWS && udma_unit <= 0xffff
         && fixed + udma_bytes + hmx2_producers * chunk_bytes * ((chunks + hmx2_producers - 1) / hmx2_producers) <= hmx_vtcm_bytes;
 #endif
-    int64_t buffers = int64_t((hmx_vtcm_bytes - fixed - (udma ? udma_bytes : 0)) / (hmx2_producers * chunk_bytes));
+    // The top of VTCM: the handed-over tiles (consumer) or the tiles to hand over (GLU producer).
+    uint64_t top = hmx_vtcm_bytes - (udma ? udma_bytes : 0);
+    uint32_t handoff_offset = 0;
+    int64_t handoff_k_tiles = 0;
+    if (external) top = external_offset;
+#if !defined(FTT_NO_ACT_HANDOFF)
+    if (produce_armed && base_b && !panel_out && !udma && rows % 32 == 0) {
+        handoff_k_tiles = rows / 32;
+        const uint64_t bytes = uint64_t(row_tiles) * handoff_k_tiles * hmx_tile_bytes;
+        const uint64_t at = (top - bytes) & ~uint64_t(2047);
+        if (bytes < top && at > fixed + hmx2_producers * chunk_bytes * ((chunks + hmx2_producers - 1) / hmx2_producers)) {
+            handoff_offset = uint32_t(at);
+            top = at;
+        }
+    }
+#endif
+    if (fixed + hmx2_producers * chunk_bytes * ((chunks + hmx2_producers - 1) / hmx2_producers) > top) return false;
+    int64_t buffers = int64_t((top - fixed) / (hmx2_producers * chunk_bytes));
 #ifndef FTT_HMX2_BUFFERS
 #define FTT_HMX2_BUFFERS 8
 #endif
@@ -834,9 +883,12 @@ inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const u
     const float *sources[M];
     for (int64_t m = 0; m < M; ++m) sources[m] = source_at(m);
     hmx_call c{base, (base_b ? 2 : 1) * rows / q8_0_panel_rows, K, k_tiles, M, row_tiles, out_stride, sources, out, vtcm,
-               config, uint32_t(ring_offset), 0, 0, base_b, nullptr, panel_out};
+               external ? external_offset : config, uint32_t(ring_offset), 0, 0, base_b, nullptr, panel_out};
     hmx2_call &h = g_hmx2;  // one call at a time (the pool serializes)
     memset(&h, 0, sizeof(h));
+    h.external_act = external;
+    h.handoff_offset = handoff_offset;
+    h.handoff_k_tiles = handoff_k_tiles;
     h.c = &c;
     h.chunks = chunks;
     h.chunk = chunk;
@@ -857,6 +909,14 @@ inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const u
         else hmx2_produce(h, part - 1);
     }, &h);
     FTT_ROWS_MARK(2);
+    if (handoff_offset) {  // the output tiles are in VTCM for the next projection
+        ho.valid = true;
+        ho.out = out;
+        ho.out_stride = out_stride;
+        ho.rows = M;
+        ho.width = rows;
+        ho.offset = handoff_offset;
+    }
     hmx_release();
     return true;
 }

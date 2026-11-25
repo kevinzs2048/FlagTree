@@ -39,6 +39,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             ftt_direct = ok ? 1 : -1;
             ftt_direct_stride = stride;
         }
+{% if call.act_handoff_out | default(false) %}
+        ftt::hexagon::g_act_handoff.produce = ftt_direct > 0;  // the next projection may take the output tiles
+{% endif %}
         if (ftt_direct > 0 && ftt::hexagon::q8_0_hmx_rows_glu<{{ call.k }}, {{ rows }}>(ftt_source_at,
                 [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_gate) + ({{ call.weight_row_offset | cppexpr }}); },
                 [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_up) + ({{ call.up_weight_row_offset | cppexpr }}); },
