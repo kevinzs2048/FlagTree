@@ -36,6 +36,15 @@ namespace hexagon {
 #define FTT_HEXAGON_HMX_VTCM_BYTES (8 * 1024 * 1024)
 #endif
 constexpr unsigned hmx_vtcm_bytes = FTT_HEXAGON_HMX_VTCM_BYTES;
+// The HMX kernels keep their VTCM lease from the first one in a call to the
+// end of the call (FTT_HMX_PER_KERNEL_LEASE: each kernel acquires and releases).
+#if !defined(FTT_HMX_PER_KERNEL_LEASE) && !defined(FTT_HMX_CALL_LEASE)
+#define FTT_HMX_CALL_LEASE 1
+#endif
+// Projection outputs: plain vector stores (FTT_HMX2_NT_STORE: non-temporal).
+#if !defined(FTT_HMX2_NT_STORE) && !defined(FTT_HMX2_PLAIN_STORE)
+#define FTT_HMX2_PLAIN_STORE 1
+#endif
 constexpr unsigned hmx_tile_bytes = 2048;  // 32 x 32 FP16
 constexpr unsigned hmx_deep_tiles = 32;    // tile pairs of one deep instruction pair at most
 
@@ -83,11 +92,22 @@ inline void hmx_unlock() { hexkl_micro_hmx_unlock(); }
 // this lease between calls. The HMX unit is locked separately (hmx_lock),
 // only while no pool worker runs: HVX work of the workers under an HMX lock
 // hung the DSP.
+inline void hmx_drop() {
+    if (g_hmx.resource) HAP_compute_res_release(g_hmx.resource);
+    g_hmx.resource = 0;
+}
+
 inline unsigned char *hmx_acquire() {
     if (g_hmx.state < 0) return nullptr;
+#if defined(FTT_HMX_CALL_LEASE)
+    // Kept from the first HMX kernel of a call to its end (q8_0_vtcm_release
+    // in the entry point): one acquire and release per call, not per kernel.
+    if (g_hmx.resource) return g_hmx.vtcm;
+    g_vtcm_call_lease_drop = &hmx_drop;
+#endif
     // The whole VTCM in one page: give back this session's matrix-vector
     // lease first (q8_0_vtcm acquires it again when next used).
-    q8_0_vtcm_release();
+    q8_0_matvec_vtcm_release();
     if (!g_hmx.powered) {
         // The HMX unit must be powered up before any HMX instruction (as the
         // Hexagon runtime does): unpowered, the matrix instructions hung the DSP.
@@ -123,14 +143,16 @@ inline unsigned char *hmx_acquire() {
 }
 
 inline void hmx_release() {
-    HAP_compute_res_release(g_hmx.resource);
-    g_hmx.resource = 0;
+#if !defined(FTT_HMX_CALL_LEASE)
+    hmx_drop();
+#endif
 }
 inline bool hmx_lock() { return !HAP_compute_res_hmx_lock(g_hmx.resource); }
 inline void hmx_unlock() { HAP_compute_res_hmx_unlock(g_hmx.resource); }
 
 // Power the HMX unit down when the library is unloaded.
 __attribute__((destructor, used)) static void hmx_unload() {
+    hmx_drop();
     if (g_hmx.powered) {
         HAP_power_request_t request;
         memset(&request, 0, sizeof(request));
@@ -516,7 +538,14 @@ inline bool hmx_rows_run(SourceAt source_at, const unsigned char *base, const un
 // a SiLU stage buffer. The consumer does no HVX store work.
 constexpr unsigned hmx2_producers = pool_workers;
 constexpr unsigned hmx2_max_row_tiles = 16;
-constexpr unsigned hmx2_ring_max = 2 * hmx2_max_row_tiles;
+#ifndef FTT_HMX2_RING_PANELS
+#define FTT_HMX2_RING_PANELS 2
+#endif
+// Output ring: FTT_HMX2_RING_PANELS panels of accumulator tiles; a GLU stages
+// SiLU(gate) for as many pairs (hmx2_stage_pairs).
+constexpr unsigned hmx2_ring_panels = FTT_HMX2_RING_PANELS;
+constexpr unsigned hmx2_stage_pairs = hmx2_ring_panels < 2 ? 2 : hmx2_ring_panels;
+constexpr unsigned hmx2_ring_max = hmx2_ring_panels * hmx2_max_row_tiles;
 
 struct alignas(64) hmx2_producer {
     unsigned produced, consumed;
@@ -534,12 +563,20 @@ struct hmx2_call {
     alignas(64) unsigned claim;
     alignas(64) unsigned stored;
     alignas(64) unsigned char busy[hmx2_ring_max];
-    alignas(64) unsigned gate_gen[2][hmx2_max_row_tiles];
-    alignas(64) unsigned up_gen[2][hmx2_max_row_tiles];
+    alignas(64) unsigned gate_gen[hmx2_stage_pairs][hmx2_max_row_tiles];
+    alignas(64) unsigned up_gen[hmx2_stage_pairs][hmx2_max_row_tiles];
 };
 
 inline hmx2_call g_hmx2;
-alignas(128) inline float g_hmx2_stage[2 * hmx2_max_row_tiles * 1024];
+alignas(128) inline float g_hmx2_stage[hmx2_stage_pairs * hmx2_max_row_tiles * 1024];
+
+inline void hmx2_store_row(float *dst, HVX_Vector v) {
+#if defined(FTT_HMX2_PLAIN_STORE)
+    *reinterpret_cast<HVX_UVector *>(dst) = v;
+#else
+    hvx_store_nt(dst, v);
+#endif
+}
 
 inline void hmx2_spin() { __asm__ __volatile__("pause(#32)" ::: "memory"); }
 
@@ -553,10 +590,10 @@ __attribute__((noinline)) inline void hmx2_store(hmx2_call &h, unsigned t) {
     const int64_t panel = t / c.row_tiles, rt = t % c.row_tiles;
     const auto *tile = reinterpret_cast<const HVX_Vector *>(c.vtcm + h.ring_offset + (t % h.ring_tiles) * hmx_tile_bytes);
     if (c.base_b) {
-        const unsigned q = unsigned(panel >> 1), b = q & 1;
+        const unsigned q = unsigned(panel >> 1), b = q % hmx2_stage_pairs;
         float *stage = h.stage + (size_t(b) * hmx2_max_row_tiles + rt) * 1024;
-        if (!(panel & 1)) {  // gate: SiLU into the stage once pair q - 2's up tile has read it
-            while (__atomic_load_n(&h.up_gen[b][rt], __ATOMIC_ACQUIRE) + 2 < q + 1) hmx2_spin();
+        if (!(panel & 1)) {  // gate: SiLU into the stage once the up tile of the pair before it in this slot has read it
+            while (__atomic_load_n(&h.up_gen[b][rt], __ATOMIC_ACQUIRE) + hmx2_stage_pairs < q + 1) hmx2_spin();
             for (int v = 0; v < 16; v += 2) {
                 HVX_Vector gate[4];
                 for (int j = 0; j < 2; ++j) {
@@ -578,7 +615,7 @@ __attribute__((noinline)) inline void hmx2_store(hmx2_call &h, unsigned t) {
                 const int64_t row = rt * 32 + 2 * v + r;
                 if (row >= c.rows) break;
                 const HVX_Vector g = reinterpret_cast<const HVX_Vector *>(stage)[2 * v + r];
-                hvx_store_nt(row0 + row * c.out_stride, Q6_Vsf_vmpy_VsfVsf(g, r ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair)));
+                hmx2_store_row(row0 + row * c.out_stride, Q6_Vsf_vmpy_VsfVsf(g, r ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair)));
             }
         }
         __atomic_store_n(&h.up_gen[b][rt], q + 1, __ATOMIC_RELEASE);
@@ -590,7 +627,7 @@ __attribute__((noinline)) inline void hmx2_store(hmx2_call &h, unsigned t) {
         for (int r = 0; r < 2; ++r) {
             const int64_t row = rt * 32 + 2 * v + r;
             if (row >= c.rows) break;
-            hvx_store_nt(row0 + row * c.out_stride, r ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair));
+            hmx2_store_row(row0 + row * c.out_stride, r ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair));
         }
     }
 }
@@ -739,7 +776,7 @@ inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const u
     constexpr int64_t chunk = k_tiles / chunks;
     const uint32_t config = (hexkl_micro_hmx_config_size() + 2047u) & ~2047u;
     const uint64_t activation_bytes = uint64_t(row_tiles) * k_tiles * hmx_tile_bytes;
-    const unsigned ring_tiles = unsigned(2 * row_tiles);
+    const unsigned ring_tiles = unsigned(hmx2_ring_panels * row_tiles);
     const uint64_t ring_offset = config + activation_bytes;
     const uint64_t fixed = (ring_offset + uint64_t(ring_tiles) * hmx_tile_bytes + 2047) & ~uint64_t(2047);
     const uint64_t chunk_bytes = uint64_t(chunk) * hmx_tile_bytes;

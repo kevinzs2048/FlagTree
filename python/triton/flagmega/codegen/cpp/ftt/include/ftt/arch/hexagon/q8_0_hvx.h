@@ -249,9 +249,20 @@ inline float *row_scratch(unsigned slot, size_t floats) {
     return buffers[slot];
 }
 
-inline void q8_0_vtcm_release() {
+// The matrix-vector lease only.
+inline void q8_0_matvec_vtcm_release() {
     if (g_q8_0_vtcm.state > 0) HAP_compute_res_release(g_q8_0_vtcm.context);
     g_q8_0_vtcm.state = 0;
+}
+
+// A lease another kernel family keeps for the rest of the call (the HMX
+// kernels' whole VTCM, hmx_q8_0.h), dropped with this one at the end of the
+// call and before the matrix-vector lease is taken.
+inline void (*g_vtcm_call_lease_drop)() = nullptr;
+
+inline void q8_0_vtcm_release() {
+    q8_0_matvec_vtcm_release();
+    if (g_vtcm_call_lease_drop) g_vtcm_call_lease_drop();
 }
 
 inline unsigned char *q8_0_vtcm() {
@@ -260,6 +271,7 @@ inline unsigned char *q8_0_vtcm() {
     static unsigned char *vtcm;
     int &state = g_q8_0_vtcm.state;
     if (state == 0) {
+        if (g_vtcm_call_lease_drop) g_vtcm_call_lease_drop();
         state = -1;
         HAP_compute_res_attr_init(&attributes);
         HAP_compute_res_attr_set_vtcm_param(&attributes, q8_0_vtcm_bytes, 1);
