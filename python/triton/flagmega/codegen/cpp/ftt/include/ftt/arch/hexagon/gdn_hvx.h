@@ -168,7 +168,22 @@ inline void gdn_norm_gate_rows(float *rows, const float *z, const float *weight,
     // R chains independent (interleaved by the compiler).
     constexpr int R = 4;
     parallel_for(tokens * heads, [&](int64_t begin, int64_t end) {
+#if !defined(FTT_NORM_NO_PREFETCH)
+        // The x and z pieces of a token (heads x ValueDim floats) into L2 two tokens ahead.
+        const uint64_t piece = uint64_t(heads * ValueDim * 4);
+        auto fetch = [&](int64_t t) {
+            if (t >= tokens || piece > 0xffff) return;
+            Q6_l2fetch_AP(rows + t * stride, (piece << 32) | (piece << 16) | 1u);
+            Q6_l2fetch_AP(const_cast<float *>(z + t * stride), (piece << 32) | (piece << 16) | 1u);
+        };
+        int64_t fetched = begin / heads;
+        fetch(fetched);
+        fetch(++fetched);
+#endif
         for (int64_t i0 = begin; i0 < end; i0 += R) {
+#if !defined(FTT_NORM_NO_PREFETCH)
+            while (fetched < i0 / heads + 2) fetch(++fetched);
+#endif
             const int count = end - i0 < R ? int(end - i0) : R;
             float *x[R];
             const float *g[R];
