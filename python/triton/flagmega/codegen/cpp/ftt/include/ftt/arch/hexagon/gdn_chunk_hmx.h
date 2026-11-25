@@ -147,7 +147,8 @@ inline HVX_Vector lane_sums32(HVX_Vector *r) {
     return r[0];
 }
 
-inline void prep_head(const prep_args &p, int64_t h, bool kq_ready = false) {
+inline void prep_head(const prep_args &p, int64_t h, bool kq_ready = false, const float *sq = nullptr,
+                      const float *sk = nullptr, const float *sv = nullptr) {
     block &b = g_block;
     if (kq_ready) {  // k and q rows already prepared by the previous head of this key head (same rows)
         const int64_t start = p.start, value_heads = p.value_heads, key_heads = p.key_heads;
@@ -160,7 +161,7 @@ inline void prep_head(const prep_args &p, int64_t h, bool kq_ready = false) {
                 b.log_decay[h * C + t] = 0.0f;
                 continue;
             }
-            const float *value = p.qkv + (start + t) * p.qkv_stride + 2 * key_heads * HD + h * HD;
+            const float *value = sv ? sv + t * HD : p.qkv + (start + t) * p.qkv_stride + 2 * key_heads * HD + h * HD;
             for (unsigned i = 0; i < NV; ++i) st(vdst + 32 * i, ld(value + 32 * i));
             const float *gate = p.gates + (start + t) * 2 * value_heads + 2 * h;
             b.beta[h * C + t] = gate[0];
@@ -177,10 +178,10 @@ inline void prep_head(const prep_args &p, int64_t h, bool kq_ready = false) {
     for (unsigned t = 0; t < C; ++t) {
         if (int64_t(t) >= rows) { qsq[t] = Q6_V_vzero(); ksq[t] = Q6_V_vzero(); continue; }
         const float *row = qkv + (start + t) * qkv_stride;
-        const float *query = row + kh * HD, *key = row + key_heads * HD + kh * HD;
+        const float *query = sq ? sq + t * HD : row + kh * HD, *key = sk ? sk + t * HD : row + key_heads * HD + kh * HD;
         HVX_Vector qs = Q6_V_vzero(), ks = Q6_V_vzero();
         float *kdst = g_rows.k[h] + t * HD, *qdst = g_rows.q[h] + t * HD, *vdst = g_rows.v[h] + t * HD;
-        const float *value = row + 2 * key_heads * HD + h * HD;
+        const float *value = sv ? sv + t * HD : row + 2 * key_heads * HD + h * HD;
         for (unsigned i = 0; i < NV; ++i) {
             const HVX_Vector qv = ld(query + 32 * i), kv = ld(key + 32 * i);
             qs = vadd(qs, vmul(qv, qv));
@@ -243,6 +244,7 @@ struct run_args {
     bool first, last;           // first block of the call: load the states; last: store them
     unsigned rows = C;          // the block's real tokens (the rest padded: no effect on the state)
     uint8_t *scratch = nullptr; // phased form: pool_parts x SCRATCH_PART bytes of VTCM for the prepared rows
+    uint8_t *stage = nullptr;   // phased form: pool_parts x 2 x SCRATCH_PART bytes of VTCM for the raw rows (UDMA)
 };
 
 // One block of every head (the calling thread holds HVX and HMX).
@@ -450,10 +452,11 @@ inline const uint16_t *identity_tile() {
 
 // Phase A, head h: gates, the state load (first block), packs and transposes.
 inline void phase_gates_packs(const run_args &a, uint8_t *sarea, uint8_t *work, unsigned h, bool share = false,
-                              unsigned prev = 0, int64_t next = -1) {
-    // The head's block inputs (into the part's VTCM rows); the next head's rows into L2.
-    prep_prefetch(g_prep, next < 0 ? int64_t(h) + 1 : next);
-    prep_head(g_prep, h, share);
+                              unsigned prev = 0, int64_t next = -1, const float *const *staged = nullptr) {
+    // The head's block inputs (into the part's VTCM rows); the next head's rows into L2 (unless staged).
+    if (!staged) prep_prefetch(g_prep, next < 0 ? int64_t(h) + 1 : next);
+    if (staged) prep_head(g_prep, h, share, staged[0], staged[1], staged[2]);
+    else prep_head(g_prep, h, share);
     const block &b = g_block;
     const head_tiles T = tiles_of(work, h);
     head_gates &hg = g_head_gates[h];
@@ -588,6 +591,31 @@ inline void acc_to(uint8_t *base, uint32_t cfg_offset, uint8_t *dst) {
 }
 
 // One block of every head: HVX phases over the pool, HMX phases here.
+// Per pool part: a ring of UDMA descriptors for the staged rows (a head stages up to three transfers and the
+// next head's are issued before the current ones are waited for).
+struct stage_ring {
+    udma_descriptor d[8];
+    udma_descriptor *tail;
+    unsigned next;
+};
+alignas(128) inline stage_ring g_stage_rings[pool_parts];
+inline udma_descriptor *stage_rows(stage_ring &r, const float *src, float *dst, unsigned rows, int64_t src_stride) {
+    if (!r.tail) r.tail = &r.d[7];
+    udma_descriptor *x = &r.d[r.next++ % 8];
+    memset(x, 0, sizeof(*x));
+    x->desc_size = 1;  // 2D through L2 (coherent with the HVX stores that wrote the rows)
+    x->src = src;
+    x->dst = dst;
+    x->row_size = HD * 4;
+    x->nrows = rows;
+    x->src_stride = unsigned(src_stride * 4);
+    x->dst_stride = HD * 4;
+    __asm__ __volatile__(" release(%0):at" : : "r"(x));
+    __asm__ __volatile__(" dmlink(%0, %1)" : : "r"(r.tail), "r"(x));
+    r.tail = x;
+    return x;
+}
+
 inline void run_phased(const run_args &a) {
     uint8_t *base = a.area, *cfg = base + TILE;
     uint8_t *sarea = cfg + a.config, *work = sarea + STATES;
@@ -609,6 +637,43 @@ inline void run_phased(const run_args &a) {
                 g_rows.q[h] = rows + C * HD;
                 g_rows.v[h] = rows + 2 * C * HD;
             }
+#if !defined(FTT_GDN_NO_STAGE)
+            // The raw rows of head h are in this part's stage buffer (i - begin) % 2 (issued one head ahead).
+            const float *staged[3] = {nullptr, nullptr, nullptr};
+            const int64_t part_s = (begin * pool_parts + heads - 1) / heads;
+            const prep_args &pa = g_prep;
+            const int64_t rows_s = pa.tokens - pa.start < int64_t(C) ? pa.tokens - pa.start : int64_t(C);
+            const bool staging = a.stage && rows_s > 0 && pa.qkv_stride * 4 <= 0xffff;
+            auto shared_of = [&](int64_t idx) {  // whether visit idx reuses the previous head's k/q
+#if defined(FTT_GDN_NO_SHARE)
+                return false;
+#endif
+                if (idx <= begin || !a.scratch) return false;
+                const int64_t hh = order(idx), hq = order(idx - 1);
+                return (pa.tiled ? hh % pa.key_heads : hh / pa.repeats) == (pa.tiled ? hq % pa.key_heads : hq / pa.repeats);
+            };
+            udma_descriptor *const *pending = nullptr;
+            static udma_descriptor *g_pending[pool_parts][2][3];
+            auto issue = [&](int64_t idx) {
+                const int64_t hh = order(idx), kk = pa.tiled ? hh % pa.key_heads : hh / pa.repeats;
+                float *buf = reinterpret_cast<float *>(a.stage + (part_s * 2 + (idx - begin) % 2) * SCRATCH_PART);
+                const float *row = pa.qkv + pa.start * pa.qkv_stride;
+                udma_descriptor **slot = g_pending[part_s][(idx - begin) % 2];
+                const bool sh = shared_of(idx);
+                slot[0] = sh ? nullptr : stage_rows(g_stage_rings[part_s], row + kk * HD, buf, unsigned(rows_s), pa.qkv_stride);
+                slot[1] = sh ? nullptr : stage_rows(g_stage_rings[part_s], row + pa.key_heads * HD + kk * HD, buf + C * HD, unsigned(rows_s), pa.qkv_stride);
+                slot[2] = stage_rows(g_stage_rings[part_s], row + 2 * pa.key_heads * HD + hh * HD, buf + 2 * C * HD, unsigned(rows_s), pa.qkv_stride);
+            };
+            if (staging) {
+                if (i == begin) issue(i);
+                if (i + 1 < end) issue(i + 1);
+                udma_descriptor **slot = g_pending[part_s][(i - begin) % 2];
+                for (int k = 0; k < 3; ++k) if (slot[k]) udma_wait(slot[k]);
+                const float *buf = reinterpret_cast<const float *>(a.stage + (part_s * 2 + (i - begin) % 2) * SCRATCH_PART);
+                staged[0] = buf; staged[1] = buf + C * HD; staged[2] = buf + 2 * C * HD;
+            }
+            (void)pending;
+#endif
             bool share = false;
             const int64_t hp = i > begin ? order(i - 1) : -1;
 #if !defined(FTT_GDN_NO_SHARE)
@@ -619,8 +684,13 @@ inline void run_phased(const run_args &a) {
                 share = kh == kp && g_rows.k[h] == g_rows.k[hp] && g_rows.q[h] == g_rows.q[hp];
             }
 #endif
+#if !defined(FTT_GDN_NO_STAGE)
+            phase_gates_packs(a, sarea, work, unsigned(h), share, unsigned(hp < 0 ? 0 : hp),
+                              i + 1 < end ? order(i + 1) : int64_t(heads), staged[2] ? staged : nullptr);
+#else
             phase_gates_packs(a, sarea, work, unsigned(h), share, unsigned(hp < 0 ? 0 : hp),
                               i + 1 < end ? order(i + 1) : int64_t(heads));
+#endif
         }
     });
     with_hmx(base, cfg_offset, [&] {
@@ -689,10 +759,13 @@ inline bool gdn_chunk_rule(const float *qkv, int64_t qkv_stride, float *state, f
     // One lease for the call: the states stay in VTCM from the first block to the last.
     uint8_t *area = hmx_acquire();
     if (!area) __builtin_trap();  // a configuration error, not a slow path: fail loudly
-    uint8_t *scratch = nullptr;
+    uint8_t *scratch = nullptr, *stage = nullptr;
     {  // phased form: the prepared rows in VTCM after the work tiles when they fit (else g_block)
         const uint32_t used = (phased_area_bytes(config, unsigned(value_heads)) + 2047u) & ~2047u;
         if (phased && used + pool_parts * SCRATCH_PART <= hmx_vtcm_bytes) scratch = area + used;
+#if !defined(FTT_GDN_NO_STAGE)
+        if (scratch && used + pool_parts * 3 * SCRATCH_PART <= hmx_vtcm_bytes) stage = area + used + pool_parts * SCRATCH_PART;
+#endif
     }
     for (int64_t start = 0; start < tokens; start += C) {
         FTT_ROWS_TICK(_prep_t);
@@ -709,7 +782,7 @@ inline bool gdn_chunk_rule(const float *qkv, int64_t qkv_stride, float *state, f
         FTT_ROWS_TICK(_wy_t);
         const run_args args{area, config, unsigned(value_heads), state, core + start * core_stride, core_stride,
                             start == 0, start + C >= tokens,
-                            unsigned(tokens - start < int64_t(C) ? tokens - start : int64_t(C)), scratch};
+                            unsigned(tokens - start < int64_t(C) ? tokens - start : int64_t(C)), scratch, stage};
         if (phased) {
             // The heads' HVX work over the pool, their HMX products here.
             run_phased(args);
