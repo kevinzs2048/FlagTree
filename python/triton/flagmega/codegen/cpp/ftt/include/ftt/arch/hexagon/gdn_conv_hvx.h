@@ -11,12 +11,139 @@
 // silu uses the HVX exp (a few ulp from libm).
 #include <ftt/arch/hexagon/math_hvx.h>
 #include <ftt/arch/hexagon/pool.h>
+#include <ftt/arch/hexagon/hmx_q8_0.h>
 #include <stdint.h>
 #include <string.h>
 #include <type_traits>
 
 namespace ftt {
 namespace hexagon {
+
+#if defined(FTT_HEXAGON_HMX) && !defined(FTT_CONV_NO_DMA)
+// A 2D UDMA through L2 (coherent with HVX loads and stores): rows of row_bytes, the given strides.
+inline udma_descriptor *udma_push_2d_l2(udma_ring &ring, const void *source, void *target, unsigned row_bytes,
+                                       unsigned rows, unsigned src_stride, unsigned dst_stride) {
+    if (!ring.tail) ring.tail = &ring.descriptors[udma_ring_size - 1];
+    udma_descriptor *descriptor = &ring.descriptors[ring.next++ % udma_ring_size];
+    memset(descriptor, 0, sizeof(*descriptor));
+    descriptor->desc_size = 1;
+    descriptor->src = source;
+    descriptor->dst = target;
+    descriptor->row_size = row_bytes;
+    descriptor->nrows = rows;
+    descriptor->src_stride = src_stride;
+    descriptor->dst_stride = dst_stride;
+    __asm__ __volatile__(" release(%0):at" : : "r"(descriptor));
+    __asm__ __volatile__(" dmlink(%0, %1)" : : "r"(ring.tail), "r"(descriptor));
+    ring.tail = descriptor;
+    return descriptor;
+}
+
+// The multi-token column path with its blocks of 128 channels staged in VTCM (see gdn_conv_decode).
+template <int History, bool CurrentFirst, bool RoundProducts, bool RoundBeforeActivation>
+inline bool gdn_conv_dma(const float *x, float *state, const float *weight, float *result, int64_t channels,
+                         int64_t channel_stride, int64_t tap_stride, int64_t tokens, int64_t x_stride, int64_t r_stride) {
+    constexpr int V = 4;
+#ifndef FTT_CONV_DMA_CB
+#define FTT_CONV_DMA_CB 256
+#endif
+    constexpr int64_t CB = FTT_CONV_DMA_CB;  // channels per staged block (a multiple of 128)
+    const uint64_t block_bytes = uint64_t(tokens) * CB * 4;
+    if (channels % CB || CB * 4 > 0xffff || tokens > 0xffff || x_stride * 4 > 0xffff || r_stride * 4 > 0xffff
+        || 4 * block_bytes * pool_parts > hmx_vtcm_bytes)
+        return false;
+    unsigned char *vtcm = hmx_acquire();
+    if (!vtcm) return false;
+    struct job_t {
+        const float *x;
+        float *state;
+        const float *weight;
+        float *result;
+        int64_t channel_stride, tap_stride, tokens, x_stride, r_stride, blocks;
+        unsigned char *vtcm;
+        uint64_t block_bytes;
+    } job{x, state, weight, result, channel_stride, tap_stride, tokens, x_stride, r_stride, channels / CB, vtcm,
+          block_bytes};
+    parallel_parts([](void *opaque, unsigned part, unsigned parts) {
+        const job_t &job = *static_cast<const job_t *>(opaque);
+        udma_ring &ring = g_udma_rings[part];
+        unsigned char *const area = job.vtcm + part * 4 * job.block_bytes;
+        float *const in[2] = {reinterpret_cast<float *>(area), reinterpret_cast<float *>(area + job.block_bytes)};
+        float *const out[2] = {reinterpret_cast<float *>(area + 2 * job.block_bytes),
+                               reinterpret_cast<float *>(area + 3 * job.block_bytes)};
+        udma_descriptor *in_dma[2] = {nullptr, nullptr}, *out_dma[2] = {nullptr, nullptr};
+        auto fetch = [&](int64_t block, int b) {
+            in_dma[b] = udma_push_2d_l2(ring, job.x + block * CB, in[b], unsigned(CB * 4), unsigned(job.tokens),
+                                        unsigned(job.x_stride * 4), unsigned(CB * 4));
+        };
+        int64_t first = part;
+        if (first < job.blocks) fetch(first, 0);
+        int b = 0;
+        for (int64_t block = first; block < job.blocks; block += parts, b ^= 1) {
+            const int64_t next = block + parts;
+            if (next < job.blocks) {
+                if (out_dma[b ^ 1]) { udma_wait(out_dma[b ^ 1]); out_dma[b ^ 1] = nullptr; }
+                fetch(next, b ^ 1);
+            }
+            udma_wait(in_dma[b]);
+            if (out_dma[b]) { udma_wait(out_dma[b]); out_dma[b] = nullptr; }
+            for (int64_t sub = 0; sub < CB / 128; ++sub) {
+            const int64_t base = block * CB + sub * 128;
+            alignas(128) float history[History][32 * V];
+            alignas(128) float taps[History + 1][32 * V];
+            for (int g = 0; g < 4 * V; ++g)
+                for (int h = 0; h < History; ++h)
+                    memcpy(&history[h][8 * g], job.state + ((base / 8 + g) * History + h) * 8, 32);
+            for (int c = 0; c < 32 * V; ++c)
+                for (int t = 0; t <= History; ++t)
+                    taps[t][c] = job.weight[(base + c) * job.channel_stride + t * job.tap_stride];
+            HVX_Vector tap[History + 1][V], past[History][V];
+            for (int v = 0; v < V; ++v) {
+                for (int t = 0; t <= History; ++t) tap[t][v] = *reinterpret_cast<const HVX_Vector *>(&taps[t][32 * v]);
+                for (int h = 0; h < History; ++h) past[h][v] = *reinterpret_cast<const HVX_Vector *>(&history[h][32 * v]);
+            }
+            const float *xin = in[b] + sub * 128;
+            float *xout = out[b] + sub * 128;
+            for (int64_t token = 0; token < job.tokens; ++token) {
+                HVX_Vector current[V], acc[V];
+                for (int v = 0; v < V; ++v) current[v] = *reinterpret_cast<const HVX_Vector *>(xin + token * CB + 32 * v);
+                auto term = [&](HVX_Vector value, const HVX_Vector &w) {
+                    const HVX_Vector product = Q6_Vsf_vmpy_VsfVsf(value, w);
+                    return RoundProducts ? hvx_round_bf16(product) : product;
+                };
+                for (int v = 0; v < V; ++v) acc[v] = CurrentFirst ? term(current[v], tap[History][v]) : Q6_V_vzero();
+                for (int h = 0; h < History; ++h)
+                    for (int v = 0; v < V; ++v) acc[v] = Q6_Vsf_vadd_VsfVsf(acc[v], term(past[h][v], tap[h][v]));
+                for (int v = 0; v < V; ++v) {
+                    if constexpr (!CurrentFirst) acc[v] = Q6_Vsf_vadd_VsfVsf(acc[v], term(current[v], tap[History][v]));
+                    if constexpr (RoundBeforeActivation) acc[v] = hvx_round_bf16(acc[v]);
+                }
+                hvx_silu_n(acc);
+                for (int v = 0; v < V; ++v) *reinterpret_cast<HVX_Vector *>(xout + token * CB + 32 * v) = acc[v];
+                for (int v = 0; v < V; ++v) {
+                    for (int h = 0; h + 1 < History; ++h) past[h][v] = past[h + 1][v];
+                    past[History - 1][v] = current[v];
+                }
+            }
+            for (int v = 0; v < V; ++v)
+                for (int h = 0; h < History; ++h) *reinterpret_cast<HVX_Vector *>(&history[h][32 * v]) = past[h][v];
+            for (int g = 0; g < 4 * V; ++g) {
+                float *group = job.state + (base / 8 + g) * History * 8;
+                for (int h = 0; h < History; ++h) memcpy(group + h * 8, &history[h][8 * g], 32);
+            }
+            }
+            out_dma[b] = udma_push_2d_l2(ring, out[b], job.result + block * CB, unsigned(CB * 4), unsigned(job.tokens),
+                                         unsigned(CB * 4), unsigned(job.r_stride * 4));
+        }
+        for (int i = 0; i < 2; ++i)
+            if (out_dma[i]) udma_wait(out_dma[i]);
+        for (int i = 0; i < 2; ++i)
+            if (in_dma[i] && !in_dma[i]->done) udma_wait(in_dma[i]);
+    }, &job);
+    hmx_release();
+    return true;
+}
+#endif
 
 template <int History, bool CurrentFirst, bool RoundProducts, bool RoundBeforeActivation, class X, class S, class W,
           class R>
@@ -32,6 +159,13 @@ inline bool gdn_conv_decode(const X *x_any, S *state_any, const W *weight_any, R
         return false;
     } else {
         if (channels % 32) return false;
+#if defined(FTT_HEXAGON_HMX) && !defined(FTT_CONV_NO_DMA)
+        if (tokens > 1 && channels % 128 == 0
+            && gdn_conv_dma<History, CurrentFirst, RoundProducts, RoundBeforeActivation>(
+                x_any, state_any, weight_any, result_any, channels, channel_stride, tap_stride, tokens, x_token_stride,
+                result_token_stride))
+            return true;
+#endif
         struct job_t {
             const float *x;
             float *state;
