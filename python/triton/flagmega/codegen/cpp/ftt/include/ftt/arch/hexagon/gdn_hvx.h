@@ -146,13 +146,62 @@ inline bool gdn_delta_rule(const Q *qkv_any, S *state_any, C *core_any, const fl
 // gdn_norm_gate_rows with its rows handed to the next projection: groups of 4 rows as 2 tokens x 2 heads
 // (each row's operations those of gdn_norm_gate_rows), the head's two token rows written into the packed
 // activation tile (hmx_pack_tile's vector) at vtcm + offset right away (see act_handoff_region).
+// Per pool part: UDMA descriptors for the staged token-pair rows (x and z of a pair, two pairs in flight).
+struct norm_stage_ring {
+    udma_descriptor d[8];
+    udma_descriptor *tail;
+    unsigned next;
+};
+alignas(128) inline norm_stage_ring g_norm_rings[pool_parts];
+inline udma_descriptor *norm_stage_rows(norm_stage_ring &r, const float *src, float *dst, unsigned row_bytes,
+                                        unsigned src_stride) {
+    if (!r.tail) r.tail = &r.d[7];
+    udma_descriptor *x = &r.d[r.next++ % 8];
+    memset(x, 0, sizeof(*x));
+    x->desc_size = 1;  // 2D through L2 (the rows were just written by HVX stores)
+    x->src = src;
+    x->dst = dst;
+    x->row_size = row_bytes;
+    x->nrows = 2;
+    x->src_stride = src_stride;
+    x->dst_stride = row_bytes;
+    __asm__ __volatile__(" release(%0):at" : : "r"(x));
+    __asm__ __volatile__(" dmlink(%0, %1)" : : "r"(r.tail), "r"(x));
+    r.tail = x;
+    return x;
+}
+
 template <int ValueDim>
 inline void gdn_norm_gate_pairs(float *rows, const float *z, const float *weight, int64_t stride, int64_t tokens,
                                 int64_t heads, float epsilon, unsigned char *vtcm, uint32_t offset) {
     constexpr int vectors = ValueDim / 32;
     constexpr int R = 4;
     const int64_t head_pairs = (heads + 1) / 2, k_tiles = heads * vectors;
+    // The stage: per part two buffers of a token pair's x and z rows (2 x 2 x width floats), under the tiles.
+    const uint64_t width_bytes = uint64_t(heads * ValueDim * 4), pair_bytes = 4 * width_bytes;
+    unsigned char *stage = nullptr;
+#if !defined(FTT_NORM_NO_STAGE)
+    if (width_bytes <= 0xffff && stride * 4 <= 0xffff && uint64_t(pool_parts) * 2 * pair_bytes + 2048 <= offset)
+        stage = vtcm + ((offset - uint64_t(pool_parts) * 2 * pair_bytes) & ~uint64_t(2047));
+#endif
     parallel_for((tokens / 2) * head_pairs, [&](int64_t begin, int64_t end) {
+        const int64_t part = (begin * pool_parts + (tokens / 2) * head_pairs - 1) / ((tokens / 2) * head_pairs);
+        float *const buf[2] = {stage ? reinterpret_cast<float *>(stage + (part * 2) * pair_bytes) : nullptr,
+                               stage ? reinterpret_cast<float *>(stage + (part * 2 + 1) * pair_bytes) : nullptr};
+        udma_descriptor *pend[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+        const int64_t tp_first = begin / head_pairs, tp_last = (end - 1) / head_pairs;
+        auto issue = [&](int64_t tp) {
+            const int b = int((tp - tp_first) & 1);
+            pend[b][0] = norm_stage_rows(g_norm_rings[part], rows + 2 * tp * stride, buf[b], unsigned(width_bytes),
+                                         unsigned(stride * 4));
+            pend[b][1] = norm_stage_rows(g_norm_rings[part], z + 2 * tp * stride, buf[b] + 2 * heads * ValueDim,
+                                         unsigned(width_bytes), unsigned(stride * 4));
+        };
+        if (stage) {
+            issue(tp_first);
+            if (tp_first + 1 <= tp_last) issue(tp_first + 1);
+        }
+        int64_t staged_tp = -1;
         const uint64_t piece = uint64_t(heads * ValueDim * 4);
         auto fetch = [&](int64_t pair) {  // the x and z rows of a token pair into L2
             if (2 * pair >= tokens || piece > 0xffff || stride * 4 > 0xffff) return;
@@ -164,21 +213,31 @@ inline void gdn_norm_gate_pairs(float *rows, const float *z, const float *weight
         fetch(++fetched);
         for (int64_t u = begin; u < end; ++u) {
             const int64_t tp = u / head_pairs, h0 = 2 * (u % head_pairs), t0 = 2 * tp;
-            while (fetched < tp + 2) fetch(++fetched);
+            const int bsel = int((tp - tp_first) & 1);
+            if (stage && tp != staged_tp) {  // this pair's rows: wait for them, then ask for the pair after next
+                udma_wait(pend[bsel][0]);
+                udma_wait(pend[bsel][1]);
+                staged_tp = tp;
+                if (tp > tp_first && tp + 1 <= tp_last) issue(tp + 1);
+            }
+            if (!stage) while (fetched < tp + 2) fetch(++fetched);
             const int count = h0 + 1 < heads ? 4 : 2;
             float *x[R];
             const float *g[R];
+            const float *xs[R];
             for (int r = 0; r < R; ++r) {  // r: token t0 + (r & 1), head h0 + (r >> 1)
                 const int rr = r < count ? r : 0;
                 const int64_t t = t0 + (rr & 1), h = h0 + (rr >> 1);
                 x[r] = rows + t * stride + h * ValueDim;
-                g[r] = z + t * stride + h * ValueDim;
+                g[r] = stage ? buf[bsel] + 2 * heads * ValueDim + (rr & 1) * heads * ValueDim + h * ValueDim
+                             : z + t * stride + h * ValueDim;
+                xs[r] = stage ? buf[bsel] + (rr & 1) * heads * ValueDim + h * ValueDim : x[r];
             }
             HVX_Vector value[R][vectors], squares[R];
             for (int r = 0; r < R; ++r) {
                 squares[r] = Q6_V_vzero();
                 for (int k = 0; k < vectors; ++k) {
-                    value[r][k] = *reinterpret_cast<const HVX_UVector *>(x[r] + 32 * k);
+                    value[r][k] = *reinterpret_cast<const HVX_UVector *>(xs[r] + 32 * k);
                     squares[r] = Q6_Vsf_vadd_VsfVsf(squares[r], Q6_Vsf_vmpy_VsfVsf(value[r][k], value[r][k]));
                 }
             }
@@ -206,6 +265,9 @@ inline void gdn_norm_gate_pairs(float *rows, const float *z, const float *weight
                         Q6_Vhf_vcvt_VsfVsf(result[2 * hh][k], result[2 * hh + 1][k]);
                 }
         }
+        for (int b = 0; b < 2; ++b)
+            for (int k = 0; k < 2; ++k)
+                if (pend[b][k] && !pend[b][k]->done) udma_wait(pend[b][k]);
     });
 }
 #endif
