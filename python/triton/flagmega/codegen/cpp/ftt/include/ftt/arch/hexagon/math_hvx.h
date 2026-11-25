@@ -20,6 +20,16 @@
 namespace ftt {
 namespace hexagon {
 
+// Row square sums an add kernel published for the norm_stats call right
+// after it (the C++ renderer pairs the two calls): source is the add's
+// result, rows x columns its dense shape.
+struct row_stats_board {
+    const float *source;
+    long long rows, columns;
+};
+inline row_stats_board g_row_stats_board;
+alignas(128) inline float g_row_stats[4096];
+
 inline HVX_Vector hvx_f32(float value) {
     int32_t bits;
     memcpy(&bits, &value, 4);

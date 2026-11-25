@@ -67,7 +67,19 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             ftt_row_apply(0);
 {% else %}
             ftt::hexagon::parallel_for({{ ftt_rows }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
-                for (ftt::dim_t ftt_row = ftt_begin; ftt_row < ftt_end; ++ftt_row) ftt_row_apply(ftt_row);
+                // Each source row into L2 two rows ahead (rows are DDR streams).
+                const uint64_t ftt_row_bytes = uint64_t(ftt_n) * sizeof(*ftt_source);
+                auto ftt_fetch = [&](ftt::dim_t ftt_row) {
+                    if (ftt_row < ftt_end && ftt_row_bytes <= 0xffff)
+                        Q6_l2fetch_AP(const_cast<void *>(static_cast<const void *>(ftt_source + ftt_row * ftt_n)),
+                                      (ftt_row_bytes << 32) | (ftt_row_bytes << 16) | 1u);
+                };
+                ftt_fetch(ftt_begin);
+                ftt_fetch(ftt_begin + 1);
+                for (ftt::dim_t ftt_row = ftt_begin; ftt_row < ftt_end; ++ftt_row) {
+                    ftt_fetch(ftt_row + 2);
+                    ftt_row_apply(ftt_row);
+                }
             });
 {% endif %}
             if (ftt_ok) return;  // non-FP32 operands fail on the first row: the generic loop runs instead

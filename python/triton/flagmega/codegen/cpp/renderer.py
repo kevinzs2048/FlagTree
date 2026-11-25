@@ -245,6 +245,46 @@ def describe_cpp_package(module: IRModule) -> dict[str, object]:
     return _describe_cpp_entry(module, descriptor)
 
 
+def _pair_hexagon_add_row_stats(descriptor) -> None:
+    """Hexagon: an FP32 add whose result the next call of the same function
+    reduces to per-row square sums (norm_stats/local, RMS) computes those sums
+    itself while it writes the rows; the norm_stats call then copies them.
+
+    The pair is recognized from the call list alone: consecutive ordinals of
+    one device function, the add's result expression is the statistics'
+    source, and the shapes agree (rows x columns, columns a multiple of 32).
+    Both kernels still check density at run time; the statistics kernel
+    computes its own sums whenever the published ones do not match.
+    """
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+
+    def owner(call):
+        ordinal = call.get("ordinal")
+        symbol = str(call.get("symbol", ""))
+        marker = f"_call_{ordinal}_"
+        return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
+
+    by_position = {(owner(call), call.get("ordinal")): index for index, call in enumerate(calls)}
+    for index, add in enumerate(calls):
+        if (add.get("family") != "elementwise" or add.get("variant") != "add" or add.get("fusion_lines")
+                or owner(add) is None):
+            continue
+        following = by_position.get((owner(add), int(add["ordinal"]) + 1))
+        if following is None:
+            continue
+        stats = calls[following]
+        rows, columns = stats.get("outer_capacity"), stats.get("reduction_capacity")
+        if (stats.get("family") != "norm_stats" or stats.get("variant") != "local" or stats.get("use_mean")
+                or stats.get("source") != add.get("result") or not isinstance(rows, int)
+                or not isinstance(columns, int) or columns % 32 or rows > 4096
+                or rows * columns != add.get("local_capacity")):
+            continue
+        add["row_stats_rows"], add["row_stats_columns"] = rows, columns
+        stats["row_stats_from_add"] = True
+        calls[index], calls[following] = add, stats
+    descriptor["render_calls"] = calls
+
+
 def _describe_cpp_entry(module, descriptor):
     descriptor = dict(descriptor)
     platform = str(descriptor.get("platform", ""))
@@ -274,6 +314,8 @@ def _describe_cpp_entry(module, descriptor):
     _reject_unsupported_constructs(descriptor, module)
     if descriptor.get("distributed_entry") and tuple(descriptor["grid"][1:]) != (1, 1):
         raise CodegenError("C++ distributed mesh addressing requires a one-dimensional physical launch grid.")
+    if platform == "hexagon":
+        _pair_hexagon_add_row_stats(descriptor)
     # Derive the per-call GEMV knobs first: the arena size below reads the
     # weight group stride this fills in.
     _gemv_k_streams(descriptor)

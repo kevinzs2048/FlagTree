@@ -65,6 +65,17 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             auto *const ftt_source = {{ call.source | cppexpr }};
             auto *const ftt_result = {{ call.result | cppexpr }};
             if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_source)>>, float>) {
+{% if call.row_stats_from_add | default(false) and not call.use_mean %}
+                // The add before this call published these rows' square sums.
+                const ftt::hexagon::row_stats_board ftt_board = ftt::hexagon::g_row_stats_board;
+                ftt::hexagon::g_row_stats_board = {};
+                if (ftt_board.source == ftt_source + ftt_row_base && ftt_board.rows == {{ call.outer_capacity }}LL
+                    && ftt_board.columns == {{ call.reduction_capacity }}LL && ftt_row_stride == {{ call.reduction_capacity }}LL) {
+                    for (ftt::dim_t row = 0; row < {{ call.outer_capacity }}LL; ++row)
+                        ftt_result[ftt_result_offset[row]] = ftt::store_as(ftt_result, ftt::hexagon::g_row_stats[row]);
+                    return;
+                }
+{% endif %}
                 ftt::hexagon::parallel_for({{ call.outer_capacity }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
                     for (ftt::dim_t row = ftt_begin; row < ftt_end; ++row) {
                         const float *const x = ftt_source + ftt_row_base + row * ftt_row_stride;
