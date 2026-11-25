@@ -52,6 +52,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             for (ftt::dim_t block = 0; block < {{ call.local_n_capacity // 32 }}LL; ++block)
                 ftt_blocks[block] = (ftt_block_field[block] ? reinterpret_cast<float *>(ftt_result_1)
                                                             : reinterpret_cast<float *>(ftt_result_0)) + ftt_block_offset[block];
+{% if call.act_handoff_in | default(false) %}
+        ftt::hexagon::g_act_handoff.consume = ftt_direct > 0;  // the norm before may have left the rows packed
+{% endif %}
         if (ftt_direct > 0 && ftt::hexagon::q8_0_hmx_rows<{{ call.k }}, {{ call.local_m }}>(
                 [&](ftt::dim_t interleaved_m) { return ftt_source + ({{ call.source_row_offset | cppexpr }}); },
                 [&](ftt::dim_t interleaved_offsets) { const ftt::dim_t interleaved_m = 0; (void)interleaved_m;

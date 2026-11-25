@@ -116,6 +116,7 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
     const int64_t groups = (tokens + GROUP - 1) / GROUP;
     if (g_off + group_bytes > hmx_vtcm_bytes) return false;
     const int64_t set = (hmx_vtcm_bytes - g_off) / group_bytes < groups ? (hmx_vtcm_bytes - g_off) / group_bytes : groups;
+    act_handoff_drop();  // this call uses the whole VTCM
     uint8_t *base = hmx_acquire();
     if (!base) __builtin_trap();  // a configuration error, not a slow path
     bool hvx_locked = false;

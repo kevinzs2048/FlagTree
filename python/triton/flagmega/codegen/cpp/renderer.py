@@ -311,6 +311,41 @@ def _pair_hexagon_glu_handoff(descriptor) -> None:
     descriptor["render_calls"] = calls
 
 
+def _pair_hexagon_norm_handoff(descriptor) -> None:
+    """Hexagon: a norm_apply call may hand its rows to the block_fp8 /
+    matmul_glu calls after it in the same device function (until a
+    gdn_recurrent, a paged_attention_partial or the next norm_apply) as
+    packed FP16 activation tiles in VTCM. Flags only; the kernels check every
+    row pointer at run time and otherwise pack as before.
+    """
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+
+    def owner(call):
+        ordinal = call.get("ordinal")
+        symbol = str(call.get("symbol", ""))
+        marker = f"_call_{ordinal}_"
+        return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
+
+    by_position = {(owner(call), call.get("ordinal")): index for index, call in enumerate(calls)}
+    stops = {"gdn_recurrent", "paged_attention_partial", "norm_apply"}
+    for index, norm in enumerate(calls):
+        if norm.get("family") != "norm_apply" or owner(norm) is None:
+            continue
+        ordinal, takers = int(norm["ordinal"]) + 1, []
+        while (owner(norm), ordinal) in by_position:
+            after = calls[by_position[(owner(norm), ordinal)]]
+            if after.get("family") in stops:
+                break
+            if after.get("family") in ("block_fp8", "matmul_glu", "interleaved_projection"):
+                takers.append(by_position[(owner(norm), ordinal)])
+            ordinal += 1
+        if takers:
+            calls[index]["act_handoff_out"] = True
+            for taker in takers:
+                calls[taker]["act_handoff_in"] = True
+    descriptor["render_calls"] = calls
+
+
 def _describe_cpp_entry(module, descriptor):
     descriptor = dict(descriptor)
     platform = str(descriptor.get("platform", ""))
@@ -343,6 +378,7 @@ def _describe_cpp_entry(module, descriptor):
     if platform == "hexagon":
         _pair_hexagon_add_row_stats(descriptor)
         _pair_hexagon_glu_handoff(descriptor)
+        _pair_hexagon_norm_handoff(descriptor)
     # Derive the per-call GEMV knobs first: the arena size below reads the
     # weight group stride this fills in.
     _gemv_k_streams(descriptor)

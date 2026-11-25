@@ -1,4 +1,5 @@
 #include <ftt/arch/hexagon/norm_hvx.h>
+#include <ftt/arch/hexagon/hmx_q8_0.h>
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% for call in render_calls %}
 {% if call.family == "norm_apply" and call.variant == "local" %}
@@ -66,6 +67,41 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% if ftt_rows == 1 %}
             ftt_row_apply(0);
 {% else %}
+{% if call.act_handoff_out | default(false) %}
+            // The projections after this call may take these rows as packed tiles in VTCM: row pairs, each
+            // pair written into the tiles once both rows are done.
+            uint32_t ftt_ho_offset = 0;
+            unsigned char *const ftt_ho_vtcm =
+                std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>
+                    ? ftt::hexagon::act_handoff_region({{ ftt_rows }}LL, ftt_n, ftt_ho_offset) : nullptr;
+            if (ftt_ho_vtcm) {
+                ftt::hexagon::parallel_for({{ ftt_rows // 2 }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+                    // The source rows of a pair into L2 two pairs ahead (rows are DDR streams).
+                    const uint64_t ftt_pair_bytes = uint64_t(ftt_n) * sizeof(*ftt_source);
+                    auto ftt_fetch = [&](ftt::dim_t ftt_pair) {
+                        if (ftt_pair < ftt_end && ftt_pair_bytes <= 0xffff)
+                            Q6_l2fetch_AP(const_cast<void *>(static_cast<const void *>(ftt_source + 2 * ftt_pair * ftt_n)),
+                                          (ftt_pair_bytes << 32) | (ftt_pair_bytes << 16) | 2u);
+                    };
+                    ftt_fetch(ftt_begin);
+                    ftt_fetch(ftt_begin + 1);
+                    for (ftt::dim_t ftt_pair = ftt_begin; ftt_pair < ftt_end; ++ftt_pair) {
+                        ftt_fetch(ftt_pair + 2);
+                        ftt_row_apply(2 * ftt_pair);
+                        ftt_row_apply(2 * ftt_pair + 1);
+                        ftt::hexagon::act_handoff_pair(ftt_ho_vtcm, ftt_ho_offset,
+                                                       reinterpret_cast<const float *>(ftt_result + 2 * ftt_pair * ftt_n),
+                                                       ftt_n, 2 * ftt_pair);
+                    }
+                });
+                if (ftt_ok) {
+                    ftt::hexagon::act_handoff_publish(reinterpret_cast<const float *>(ftt_result), {{ ftt_rows }}LL, ftt_n,
+                                                      ftt_ho_offset);
+                    return;
+                }
+                ftt::hexagon::act_handoff_abort();
+            } else
+{% endif %}
             ftt::hexagon::parallel_for({{ ftt_rows }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
                 // Each source row into L2 two rows ahead (rows are DDR streams).
                 const uint64_t ftt_row_bytes = uint64_t(ftt_n) * sizeof(*ftt_source);

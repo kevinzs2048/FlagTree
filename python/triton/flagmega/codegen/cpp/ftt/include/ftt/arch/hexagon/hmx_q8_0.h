@@ -829,13 +829,13 @@ inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const u
     ho.consume = ho.produce = false;
     bool external = false;
 #if !defined(FTT_NO_ACT_HANDOFF)
-    if (consume_armed && ho.valid && !base_b && !panel_out && ho.rows == M && ho.width == K && M > 64) {
+    if (consume_armed && ho.valid && ho.rows == M && ho.width == K && M > 64) {
         external = true;
         for (int64_t m = 0; external && m < M; ++m) external = source_at(m) == ho.out + m * ho.out_stride;
     }
 #endif
     const uint32_t external_offset = external ? ho.offset : 0;
-    ho.valid = false;  // this run uses VTCM: whatever was registered is gone after it
+    if (!external) ho.valid = false;  // this run's VTCM layout covers it (a consumer stays below it)
     const uint64_t activation_bytes = external ? 0 : uint64_t(row_tiles) * k_tiles * hmx_tile_bytes;
     const unsigned ring_tiles = unsigned(hmx2_ring_panels * row_tiles);
     const uint64_t ring_offset = config + activation_bytes;
@@ -972,7 +972,49 @@ inline bool q8_0_hmx_rows_pair(SourceAt source_at, RowAtA a_at, RowAtB b_at, Act
     return true;
 }
 
+// An HVX producer's rows (rows x n FP32, row r at out + r * n) as packed activation tiles at the top of
+// VTCM for the projections after it (see hmx2_rows_run): the region (null when it does not fit), one
+// row pair (r even) at a time, then the registration.
+inline unsigned char *act_handoff_region(int64_t rows, int64_t n, uint32_t &offset) {
+#if defined(FTT_NO_ACT_HANDOFF)
+    return nullptr;
+#endif
+    g_act_handoff.valid = false;
+    if (rows <= 64 || rows % 32 || n % 32) return nullptr;
+    const uint64_t bytes = uint64_t(rows / 32) * (n / 32) * hmx_tile_bytes;
+    if (bytes * 2 > hmx_vtcm_bytes) return nullptr;
+    unsigned char *vtcm = hmx_acquire();
+    if (!vtcm) return nullptr;
+    offset = uint32_t((hmx_vtcm_bytes - bytes) & ~uint64_t(2047));
+    return vtcm;
+}
+inline void act_handoff_pair(unsigned char *vtcm, uint32_t offset, const float *row, int64_t n, int64_t r) {
+    const int64_t rt = r / 32, p = (r % 32) / 2, k_tiles = n / 32;
+    for (int64_t kt = 0; kt < k_tiles; ++kt) {
+        HVX_Vector *tile = reinterpret_cast<HVX_Vector *>(vtcm + offset + (rt * k_tiles + kt) * hmx_tile_bytes);
+        tile[p] = Q6_Vhf_vcvt_VsfVsf(*reinterpret_cast<const HVX_UVector *>(row + kt * 32),
+                                     *reinterpret_cast<const HVX_UVector *>(row + n + kt * 32));
+    }
+}
+inline void act_handoff_publish(const float *out, int64_t rows, int64_t n, uint32_t offset) {
+    act_handoff_t &ho = g_act_handoff;
+    ho.valid = true;
+    ho.out = out;
+    ho.out_stride = n;
+    ho.rows = rows;
+    ho.width = n;
+    ho.offset = offset;
+    hmx_release();
+}
+inline void act_handoff_drop() { g_act_handoff.valid = false; }
+inline void act_handoff_abort() { g_act_handoff.valid = false; hmx_release(); }
+
 #else  // no HexKL at build time: the callers take their scalar fp16_hmx path
+inline unsigned char *act_handoff_region(int64_t, int64_t, uint32_t &) { return nullptr; }
+inline void act_handoff_pair(unsigned char *, uint32_t, const float *, int64_t, int64_t) {}
+inline void act_handoff_publish(const float *, int64_t, int64_t, uint32_t) {}
+inline void act_handoff_drop() {}
+inline void act_handoff_abort() {}
 
 template <int64_t K, int64_t M, class SourceAt, class RowAt, class Active>
 inline bool q8_0_hmx_rows(SourceAt, RowAt, Active, int64_t, float *, int64_t = -1, float *const * = nullptr) { return false; }

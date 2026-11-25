@@ -685,6 +685,7 @@ inline bool gdn_chunk_rule(const float *qkv, int64_t qkv_stride, float *state, f
     const uint32_t config = (hexkl_micro_hmx_config_size() + 2047u) & ~2047u;
     const bool phased = phased_area_bytes(config, unsigned(value_heads)) <= hmx_vtcm_bytes;
     if (!phased && (tokens % C || area_bytes(config) > hmx_vtcm_bytes)) return false;  // padding: phased only
+    act_handoff_drop();  // this call uses the whole VTCM
     // One lease for the call: the states stay in VTCM from the first block to the last.
     uint8_t *area = hmx_acquire();
     if (!area) __builtin_trap();  // a configuration error, not a slow path: fail loudly
