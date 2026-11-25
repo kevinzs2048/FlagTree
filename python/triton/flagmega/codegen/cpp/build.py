@@ -246,11 +246,15 @@ _HEXAGON_DISPATCH = """// Generated: the FastRPC entry of a multi-program FlagMe
 #include <string.h>
 extern "C" {{
 {declarations}
+// Launch flags (high 16 bits of the program word; bit 0: skip the next-token head).
+int ftt_hexagon_launch_flags = 0;
 int main(int argc, char **argv) {{ (void)argc; (void)argv; return 0; }}
 int hexagon_forward_buffers(const unsigned char *in, int in_len, unsigned char *out, int out_len,
                             unsigned long long *us) {{
     unsigned program = 0;
     if (in_len >= 12) memcpy(&program, in + 8, 4);
+    ftt_hexagon_launch_flags = int(program >> 16);
+    program &= 0xffffu;
     switch (program) {{
 {cases}
     default: return 96;

@@ -186,10 +186,10 @@ class HexagonPart:
     def buffer(self, name):
         return self.arguments[self._signature.index(name)][0]
 
-    def run(self, first):
+    def run(self, first, flags=0):
         """One launch; returns the result views (aliasing the dmabuf memory)."""
         self.views[self.first_name].copy_(first.reshape(self.views[self.first_name].shape))
-        status, dsp_us, host_us = self.session.launch(self.arguments, self.program)
+        status, dsp_us, host_us = self.session.launch(self.arguments, self.program | (int(flags) << 16))
         if status:
             raise RuntimeError(f"Hexagon entry returned {status}.")
         self.dsp_us, self.host_us = dsp_us, host_us
@@ -328,11 +328,12 @@ class HexagonPipelineBackend:
             self.append(token)
         self.recomputed_tokens += len(prefix)
 
-    def _prefill_chunk(self, tokens):
+    def _prefill_chunk(self, tokens, head=True):
         import torch
         value = torch.tensor(tokens, dtype=torch.int32)
         for part in self.prefill_sets[len(tokens)]:
-            value, *rest = part.run(value)
+            # Without head: the chunk's next-token logits are not read (a later chunk or token follows).
+            value, *rest = part.run(value, 0 if head else 1)
         if self.prefill_logits:
             self.logits, self.token = value, rest[0]
 
@@ -352,7 +353,7 @@ class HexagonPipelineBackend:
         keep = 0 if self.prefill_logits else 1
         for chunk in self.prefill_sets:
             while len(tokens) - keep - done >= chunk:
-                self._prefill_chunk(tokens[done:done + chunk])
+                self._prefill_chunk(tokens[done:done + chunk], head=done + chunk >= len(tokens))
                 done += chunk
                 self.prefill_chunks += 1
         self.length, self.history = done, tokens[:done]

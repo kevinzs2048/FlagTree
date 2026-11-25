@@ -7,6 +7,10 @@
    runtime launches directly, while a C++ package is a shared library, so the
    host side of the launch is generated here too. #}
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% if platform | default("") == "hexagon" %}
+// Launch flags of a multi-program library's dispatcher (0 otherwise; bit 0: skip the next-token head).
+extern "C" __attribute__((weak)) int ftt_hexagon_launch_flags = 0;
+{% endif %}
 
 
 {% macro entry_events_body(events) -%}
@@ -39,10 +43,10 @@
     // tir.call {{ event.call }} -> @{{ event.callee }}
 {% if event.participation_active | default("True") != "True" %}
     if ({{ event.participation_active | cppexpr }}) {
-        {{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
+        {% if platform | default("") == "hexagon" and ("_logits" in callee_symbol or "_next_token" in callee_symbol) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
     }
 {% else %}
-    {{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
+    {% if platform | default("") == "hexagon" and ("_logits" in callee_symbol or "_next_token" in callee_symbol) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
 {% endif %}
 {% else %}
 {% if event.barrier_before %}
@@ -55,10 +59,10 @@
     // tir.call {{ event.call }} -> {{ event.family }}/{{ event.variant }} ({{ event.execution_kind }})
 {% if event.participation_active | default("True") != "True" %}
     if ({{ event.participation_active | cppexpr }}) {
-        {{ event.symbol }}({{ event.arguments }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
+        {% if platform | default("") == "hexagon" and ("_logits" in event.symbol or "_next_token" in event.symbol) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ event.symbol }}({{ event.arguments }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
     }
 {% else %}
-    {{ event.symbol }}({{ event.arguments }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
+    {% if platform | default("") == "hexagon" and ("_logits" in event.symbol or "_next_token" in event.symbol) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ event.symbol }}({{ event.arguments }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
 {% endif %}
 {% endif %}
 {% if program_trace | default(false) %}

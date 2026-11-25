@@ -147,8 +147,27 @@ inline HVX_Vector lane_sums32(HVX_Vector *r) {
     return r[0];
 }
 
-inline void prep_head(const prep_args &p, int64_t h) {
+inline void prep_head(const prep_args &p, int64_t h, bool kq_ready = false) {
     block &b = g_block;
+    if (kq_ready) {  // k and q rows already prepared by the previous head of this key head (same rows)
+        const int64_t start = p.start, value_heads = p.value_heads, key_heads = p.key_heads;
+        const int64_t rows = p.tokens - start < int64_t(C) ? p.tokens - start : int64_t(C);
+        for (unsigned t = 0; t < C; ++t) {
+            float *vdst = g_rows.v[h] + t * HD;
+            if (int64_t(t) >= rows) {
+                for (unsigned i = 0; i < NV; ++i) st(vdst + 32 * i, Q6_V_vzero());
+                b.beta[h * C + t] = 0.0f;
+                b.log_decay[h * C + t] = 0.0f;
+                continue;
+            }
+            const float *value = p.qkv + (start + t) * p.qkv_stride + 2 * key_heads * HD + h * HD;
+            for (unsigned i = 0; i < NV; ++i) st(vdst + 32 * i, ld(value + 32 * i));
+            const float *gate = p.gates + (start + t) * 2 * value_heads + 2 * h;
+            b.beta[h * C + t] = gate[0];
+            b.log_decay[h * C + t] = gate[1];
+        }
+        return;
+    }
     const int64_t start = p.start, key_heads = p.key_heads, value_heads = p.value_heads;
     const int64_t kh = p.tiled ? h % key_heads : h / p.repeats;
     const int64_t rows = p.tokens - start < int64_t(C) ? p.tokens - start : int64_t(C);
@@ -430,10 +449,11 @@ inline const uint16_t *identity_tile() {
 }
 
 // Phase A, head h: gates, the state load (first block), packs and transposes.
-inline void phase_gates_packs(const run_args &a, uint8_t *sarea, uint8_t *work, unsigned h) {
+inline void phase_gates_packs(const run_args &a, uint8_t *sarea, uint8_t *work, unsigned h, bool share = false,
+                              unsigned prev = 0, int64_t next = -1) {
     // The head's block inputs (into the part's VTCM rows); the next head's rows into L2.
-    prep_prefetch(g_prep, int64_t(h) + 1);
-    prep_head(g_prep, h);
+    prep_prefetch(g_prep, next < 0 ? int64_t(h) + 1 : next);
+    prep_head(g_prep, h, share);
     const block &b = g_block;
     const head_tiles T = tiles_of(work, h);
     head_gates &hg = g_head_gates[h];
@@ -452,13 +472,23 @@ inline void phase_gates_packs(const run_args &a, uint8_t *sarea, uint8_t *work, 
     *reinterpret_cast<HVX_Vector *>(gam) = hvx_exp(Q6_Vsf_vmax_VsfVsf(G, floor_arg));
     const HVX_Vector Rv = hvx_exp(Q6_Vsf_vmax_VsfVsf(vsub(hvx_f32(hg.g[C - 1]), G), floor_arg));
     hg.glast = gam[C - 1];
+    if (share) {  // pk, pq and pkt of the previous head (same key head): the same tiles
+        const head_tiles P = tiles_of(work, prev);
+        for (unsigned i = 0; i < 4 * TILE / 128; ++i) {
+            reinterpret_cast<HVX_Vector *>(T.pk)[i] = reinterpret_cast<const HVX_Vector *>(P.pk)[i];
+            reinterpret_cast<HVX_Vector *>(T.pq)[i] = reinterpret_cast<const HVX_Vector *>(P.pq)[i];
+            reinterpret_cast<HVX_Vector *>(T.pkt)[i] = reinterpret_cast<const HVX_Vector *>(P.pkt)[i];
+        }
+    }
     for (unsigned d = 0; d < 4; ++d)
         for (unsigned p = 0; p < 16; ++p) {
             const unsigned t0 = 2 * p, t1 = t0 + 1;
             const HVX_Vector k0 = ld(K + t0 * HD + 32 * d), k1 = ld(K + t1 * HD + 32 * d);
             const HVX_Vector q0 = ld(Q + t0 * HD + 32 * d), q1 = ld(Q + t1 * HD + 32 * d);
-            reinterpret_cast<HVX_Vector *>(T.pk + d * TILE)[p] = pack(k0, k1);
-            reinterpret_cast<HVX_Vector *>(T.pq + d * TILE)[p] = pack(q0, q1);
+            if (!share) {
+                reinterpret_cast<HVX_Vector *>(T.pk + d * TILE)[p] = pack(k0, k1);
+                reinterpret_cast<HVX_Vector *>(T.pq + d * TILE)[p] = pack(q0, q1);
+            }
             reinterpret_cast<HVX_Vector *>(T.ae + (1 + d) * TILE)[p] =
                 pack(vmul(k0, hvx_f32(-gam[t0])), vmul(k1, hvx_f32(-gam[t1])));
             reinterpret_cast<HVX_Vector *>(T.ao + d * TILE)[p] =
@@ -478,7 +508,7 @@ inline void phase_gates_packs(const run_args &a, uint8_t *sarea, uint8_t *work, 
         for (unsigned c = 0; c < C; ++c) r[c] = ld(K + c * HD + 32 * d);
         transpose32(r);
         for (unsigned p = 0; p < 16; ++p) {
-            reinterpret_cast<HVX_Vector *>(T.pkt + d * TILE)[p] = pack(r[2 * p], r[2 * p + 1]);
+            if (!share) reinterpret_cast<HVX_Vector *>(T.pkt + d * TILE)[p] = pack(r[2 * p], r[2 * p + 1]);
             reinterpret_cast<HVX_Vector *>(T.pktr + d * TILE)[p] = pack(vmul(r[2 * p], Rv), vmul(r[2 * p + 1], Rv));
         }
     }
@@ -563,9 +593,15 @@ inline void run_phased(const run_args &a) {
     uint8_t *sarea = cfg + a.config, *work = sarea + STATES;
     const uint32_t cfg_offset = uint32_t(cfg - base);
     const unsigned heads = a.heads;
+    // Visiting order of phase A: tiled key heads in value-head pairs (h, h + key_heads), so both value
+    // heads of a key head fall on one part one after the other.
+    const prep_args &gp = g_prep;
+    const bool pairs = gp.tiled && gp.key_heads * 2 == int64_t(heads);
+    auto order = [&](int64_t i) -> int64_t { return pairs ? (i >> 1) + (i & 1) * gp.key_heads : i; };
     parallel_for(heads, [&](int64_t begin, int64_t end) {
-        for (int64_t h = begin; h < end; ++h) {
-            if (h == begin) prep_prefetch(g_prep, h);
+        for (int64_t i = begin; i < end; ++i) {
+            const int64_t h = order(i);
+            if (i == begin) prep_prefetch(g_prep, h);
             if (a.scratch) {  // this part's VTCM rows (part = the range starting at begin)
                 const int64_t part = (begin * pool_parts + heads - 1) / heads;
                 float *rows = reinterpret_cast<float *>(a.scratch + part * SCRATCH_PART);
@@ -573,7 +609,18 @@ inline void run_phased(const run_args &a) {
                 g_rows.q[h] = rows + C * HD;
                 g_rows.v[h] = rows + 2 * C * HD;
             }
-            phase_gates_packs(a, sarea, work, unsigned(h));
+            bool share = false;
+            const int64_t hp = i > begin ? order(i - 1) : -1;
+#if !defined(FTT_GDN_NO_SHARE)
+            if (a.scratch && hp >= 0) {
+                const prep_args &p = g_prep;
+                const int64_t kh = p.tiled ? h % p.key_heads : h / p.repeats;
+                const int64_t kp = p.tiled ? hp % p.key_heads : hp / p.repeats;
+                share = kh == kp && g_rows.k[h] == g_rows.k[hp] && g_rows.q[h] == g_rows.q[hp];
+            }
+#endif
+            phase_gates_packs(a, sarea, work, unsigned(h), share, unsigned(hp < 0 ? 0 : hp),
+                              i + 1 < end ? order(i + 1) : int64_t(heads));
         }
     });
     with_hmx(base, cfg_offset, [&] {

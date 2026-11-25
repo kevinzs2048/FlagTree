@@ -556,6 +556,8 @@ struct hmx2_call {
     int64_t chunks, chunk, buffers, total;  // chunks per panel, tiles per chunk, buffers per producer
     unsigned ring_tiles, tasks;
     uint32_t ring_offset, slot_offset[hmx2_producers];
+    uint32_t udma_offset[hmx2_producers];  // per producer: its UDMA stage (udma: small chunks)
+    bool udma;
     float *stage;  // GLU: [2][row tiles][32 x 32] SiLU(gate)
     alignas(64) unsigned packed;
     hmx2_producer producers[hmx2_producers];
@@ -679,6 +681,33 @@ inline void hmx2_produce(hmx2_call &h, unsigned w) {
     hmx2_producer &self = h.producers[w];
     const uint64_t chunk_bytes = uint64_t(h.chunk) * hmx_tile_bytes;
     const uint32_t pair_rows = uint32_t(h.chunk / 2);
+#if !defined(FTT_HMX2_NO_UDMA)
+    if (h.udma) {  // chunks w, w + producers, ... by UDMA into the stage, dequantized from VTCM
+        udma_ring &ring = g_udma_rings[w + 1];
+        unsigned char *const stage = h.c->vtcm + h.udma_offset[w];
+        const uint32_t unit_bytes = pair_rows * q8_0_pair_bytes;
+        const int64_t n = w < h.total ? (h.total - w + hmx2_producers - 1) / hmx2_producers : 0;
+        udma_descriptor *pending[udma_in_flight];
+        for (int64_t i = 0; i < n && i < int64_t(udma_in_flight); ++i)
+            pending[i] = udma_push(ring, hmx2_chunk_source(h, w + i * hmx2_producers), stage + i * unit_bytes, unit_bytes);
+        for (int64_t i = 0; i < n; ++i) {
+            const unsigned index = unsigned(i);
+            while (index >= __atomic_load_n(&self.consumed, __ATOMIC_ACQUIRE) + h.buffers)
+                if (!hmx2_help(h)) hmx2_spin();
+            unsigned char *const buffer = stage + (i % udma_in_flight) * unit_bytes;
+            udma_wait(pending[i % udma_in_flight]);
+            FTT_ROWS_TICK(_dq_t);
+            hmx_dequantize_pairs(buffer, 0, pair_rows, h.c->vtcm + h.slot_offset[w] + (index % h.buffers) * chunk_bytes);
+            FTT_ROWS_ADD(7, _dq_t);
+            if (i + udma_in_flight < n)
+                pending[i % udma_in_flight] =
+                    udma_push(ring, hmx2_chunk_source(h, w + (i + udma_in_flight) * hmx2_producers), buffer, unit_bytes);
+            __atomic_store_n(&self.produced, index + 1, __ATOMIC_RELEASE);
+        }
+        hmx2_drain(h);
+        return;
+    }
+#endif
     unsigned index = 0;
     if (w < h.total) {
         const unsigned char *first = hmx2_chunk_source(h, w);
@@ -781,7 +810,18 @@ inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const u
     const uint64_t fixed = (ring_offset + uint64_t(ring_tiles) * hmx_tile_bytes + 2047) & ~uint64_t(2047);
     const uint64_t chunk_bytes = uint64_t(chunk) * hmx_tile_bytes;
     if (fixed + hmx2_producers * chunk_bytes * ((chunks + hmx2_producers - 1) / hmx2_producers) > hmx_vtcm_bytes) return false;
-    int64_t buffers = int64_t((hmx_vtcm_bytes - fixed) / (hmx2_producers * chunk_bytes));
+#ifndef FTT_HMX2_UDMA_ROWS
+#define FTT_HMX2_UDMA_ROWS 64
+#endif
+    // Small chunks: a UDMA stage per producer at the end of VTCM (when the buffers still fit).
+    const uint64_t udma_unit = uint64_t(chunk / 2) * q8_0_pair_bytes;
+    const uint64_t udma_bytes = (uint64_t(hmx2_producers) * udma_in_flight * udma_unit + 2047) & ~uint64_t(2047);
+    bool udma = false;
+#if !defined(FTT_HMX2_NO_UDMA)
+    udma = M <= FTT_HMX2_UDMA_ROWS && udma_unit <= 0xffff
+        && fixed + udma_bytes + hmx2_producers * chunk_bytes * ((chunks + hmx2_producers - 1) / hmx2_producers) <= hmx_vtcm_bytes;
+#endif
+    int64_t buffers = int64_t((hmx_vtcm_bytes - fixed - (udma ? udma_bytes : 0)) / (hmx2_producers * chunk_bytes));
 #ifndef FTT_HMX2_BUFFERS
 #define FTT_HMX2_BUFFERS 8
 #endif
@@ -806,6 +846,9 @@ inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const u
     h.tasks = unsigned(c.panels * row_tiles);
     h.ring_offset = uint32_t(ring_offset);
     for (unsigned w = 0; w < hmx2_producers; ++w) h.slot_offset[w] = uint32_t(fixed + w * buffers * chunk_bytes);
+    h.udma = udma;
+    for (unsigned w = 0; w < hmx2_producers; ++w)
+        h.udma_offset[w] = uint32_t(hmx_vtcm_bytes - udma_bytes + w * udma_in_flight * udma_unit);
     h.stage = g_hmx2_stage;
     FTT_ROWS_MARK(1);
     parallel_parts([](void *opaque, unsigned part, unsigned) {
