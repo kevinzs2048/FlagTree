@@ -153,6 +153,27 @@ inline float q8_0_panel_value(const unsigned char *base, int64_t k, int64_t row,
     return static_cast<float>(d) * static_cast<float>(q);
 }
 
+// One row of a panel-layout matrix into out[0..k): per block the scale once and the
+// 32 weights at their fixed tile offsets, each value as q8_0_panel_value computes it.
+inline void q8_0_panel_row(const unsigned char *base, int64_t k, int64_t row, float *out) {
+    const int64_t panel_bytes = q8_0_row_bytes(k) * q8_0_panel_rows, column = row % q8_0_panel_rows;
+    const unsigned char *panel = base + (row / q8_0_panel_rows) * panel_bytes;
+    if (panel_bytes % 8 == 0 && panel_bytes / 8 <= 0xffff) {
+        const uint64_t w = uint64_t(panel_bytes / 8);
+        Q6_l2fetch_AP(const_cast<unsigned char *>(panel), (w << 32) | (w << 16) | 8u);
+    }
+    for (int64_t block = 0; block < k / 32; ++block) {
+        const unsigned char *tiles = panel + (block / 2) * q8_0_pair_bytes;
+        const unsigned char *q = tiles + (block % 2) * q8_0_tile_bytes + 2 * column;
+        _Float16 d;
+        memcpy(&d, tiles + 2 * q8_0_tile_bytes + (2 * column + block % 2) * 2, 2);
+        const float scale = static_cast<float>(d);
+        float *o = out + block * 32;
+        for (int lane = 0; lane < 32; ++lane)
+            o[lane] = scale * static_cast<float>(static_cast<signed char>(q[(lane / 2) * 64 + (lane % 2)]));
+    }
+}
+
 // ---- UDMA streaming into VTCM ----------------------------------------------
 struct alignas(64) udma_descriptor {  // v73 2D UDMA descriptor (16-bit fields)
     void *next;
