@@ -184,6 +184,30 @@ inline void gdn_norm_gate_pairs(float *rows, const float *z, const float *weight
     if (width_bytes <= 0xffff && stride * 4 <= 0xffff && uint64_t(pool_parts) * 2 * pair_bytes + 2048 <= offset)
         stage = vtcm + ((offset - uint64_t(pool_parts) * 2 * pair_bytes) & ~uint64_t(2047));
 #endif
+    // silu of an FP16 value by table at the bottom of VTCM: silu_table[h] = hvx_silu_n(float(h)) for every FP16
+    // bit pattern h (the same operations: the same results). z rows from an HMX projection hold FP16 values;
+    // each group of z vectors is checked (FP32 -> FP16 -> FP32 exact) and computed as before otherwise.
+    constexpr uint64_t silu_table_bytes = 65536 * 4, silu_gather_bytes = 16 * 128;
+    float *silu_table = nullptr;
+#if !defined(FTT_NORM_SILU_TABLE_OFF)
+    if (silu_table_bytes + pool_parts * silu_gather_bytes <= uint64_t(stage ? stage - vtcm : offset)) {
+        silu_table = reinterpret_cast<float *>(vtcm);
+        parallel_for(65536 / 64, [silu_table](int64_t begin, int64_t end) {
+            alignas(128) int16_t lanes_b[64];
+            for (int i = 0; i < 64; ++i) lanes_b[i] = int16_t(i);
+            const HVX_Vector lanes = *reinterpret_cast<const HVX_Vector *>(lanes_b);
+            for (int64_t g = begin; g < end; ++g) {  // FP16 patterns [64 g, 64 g + 64) as FP32, then silu
+                const HVX_Vector h = Q6_Vh_vadd_VhVh(lanes, Q6_Vh_vsplat_R(int32_t(64 * g)));
+                const HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(h);  // lo: even lanes (patterns 64 g + 2 i), hi: odd
+                HVX_Vector v[2] = {Q6_V_lo_W(w), Q6_V_hi_W(w)};
+                hvx_silu_n(v);
+                const HVX_VectorPair back = Q6_W_vshuff_VVR(v[1], v[0], -4);  // words in pattern order
+                reinterpret_cast<HVX_Vector *>(silu_table + 64 * g)[0] = Q6_V_lo_W(back);
+                reinterpret_cast<HVX_Vector *>(silu_table + 64 * g)[1] = Q6_V_hi_W(back);
+            }
+        });
+    }
+#endif
     parallel_for((tokens / 2) * head_pairs, [&](int64_t begin, int64_t end) {
         const int64_t part = (begin * pool_parts + (tokens / 2) * head_pairs - 1) / ((tokens / 2) * head_pairs);
         float *const buf[2] = {stage ? reinterpret_cast<float *>(stage + (part * 2) * pair_bytes) : nullptr,
@@ -248,7 +272,28 @@ inline void gdn_norm_gate_pairs(float *rows, const float *z, const float *weight
             HVX_Vector gate[R * vectors];
             for (int r = 0; r < R; ++r)
                 for (int k = 0; k < vectors; ++k) gate[r * vectors + k] = *reinterpret_cast<const HVX_UVector *>(g[r] + 32 * k);
-            hvx_silu_n(gate);
+            bool gate_done = false;
+            if (silu_table) {
+                HVX_Vector idx[R * vectors], miss = Q6_V_vzero();
+                for (int i = 0; i < R * vectors; ++i) {
+                    const HVX_Vector h2 = Q6_Vhf_vcvt_VsfVsf(gate[i], gate[i]);  // word j: two copies of h(gate[j])
+                    miss = Q6_V_vor_VV(miss, Q6_V_vxor_VV(Q6_V_lo_W(Q6_Wsf_vcvt_Vhf(h2)), gate[i]));
+                    idx[i] = Q6_Vw_vasl_VwR(Q6_V_vand_VV(h2, Q6_V_vsplat_R(0xffff)), 2);
+                }
+                alignas(128) int32_t miss_b[32];
+                *reinterpret_cast<HVX_Vector *>(miss_b) = miss;
+                int32_t any = 0;
+                for (int i = 0; i < 32; ++i) any |= miss_b[i];
+                if (!any) {
+                    HVX_Vector *gathered = reinterpret_cast<HVX_Vector *>(
+                        reinterpret_cast<unsigned char *>(silu_table) + 65536 * 4 + part * 16 * 128);
+                    const uint32_t base = uint32_t(reinterpret_cast<uintptr_t>(silu_table));
+                    for (int i = 0; i < R * vectors; ++i) Q6_vgather_ARMVw(gathered + i, base, 65536 * 4 - 1, idx[i]);
+                    for (int i = 0; i < R * vectors; ++i) gate[i] = gathered[i];
+                    gate_done = true;
+                }
+            }
+            if (!gate_done) hvx_silu_n(gate);
             HVX_Vector result[R][vectors];
             for (int r = 0; r < count; ++r)
                 for (int k = 0; k < vectors; ++k) {
