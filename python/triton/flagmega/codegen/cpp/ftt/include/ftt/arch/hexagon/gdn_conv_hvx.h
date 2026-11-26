@@ -16,6 +16,9 @@
 #include <string.h>
 #include <type_traits>
 
+#ifndef FTT_CONV_SILU_TABLE_OFF
+#define FTT_CONV_SILU_TABLE_OFF 0
+#endif
 namespace ftt {
 namespace hexagon {
 
@@ -54,6 +57,26 @@ inline bool gdn_conv_dma(const float *x, float *state, const float *weight, floa
         return false;
     unsigned char *vtcm = hmx_acquire();
     if (!vtcm) return false;
+    // SiLU of a bf16-rounded value (RoundBeforeActivation: 65536 possible inputs) by table, in VTCM after the
+    // stages: silu_table[x >> 16] = hvx_silu_n(x) (the same operations: the same results), read by vgather.
+    constexpr uint64_t silu_table_bytes = 65536 * 4, silu_gather_bytes = 4 * 128;
+    const uint64_t silu_at = 4 * block_bytes * pool_parts;
+    const bool silu_table = RoundBeforeActivation && !FTT_CONV_SILU_TABLE_OFF
+        && silu_at + silu_table_bytes + pool_parts * silu_gather_bytes <= hmx_vtcm_bytes;
+    if (silu_table) {
+        float *table = reinterpret_cast<float *>(vtcm + silu_at);
+        parallel_for(65536 / 128, [table](int64_t begin, int64_t end) {
+            alignas(128) int32_t lanes_b[32];
+            for (int i = 0; i < 32; ++i) lanes_b[i] = i << 16;
+            const HVX_Vector lanes = *reinterpret_cast<const HVX_Vector *>(lanes_b);
+            for (int64_t g = begin; g < end; ++g) {  // entries [128 g, 128 g + 128): four vectors
+                HVX_Vector v[4];
+                for (int k = 0; k < 4; ++k) v[k] = Q6_Vw_vadd_VwVw(lanes, Q6_V_vsplat_R(int32_t((128 * g + 32 * k) << 16)));
+                hvx_silu_n(v);
+                for (int k = 0; k < 4; ++k) reinterpret_cast<HVX_Vector *>(table + 128 * g)[k] = v[k];
+            }
+        });
+    }
     struct job_t {
         const float *x;
         float *state;
@@ -62,8 +85,9 @@ inline bool gdn_conv_dma(const float *x, float *state, const float *weight, floa
         int64_t channel_stride, tap_stride, tokens, x_stride, r_stride, blocks;
         unsigned char *vtcm;
         uint64_t block_bytes;
+        uint64_t silu_at;  // 0: no table
     } job{x, state, weight, result, channel_stride, tap_stride, tokens, x_stride, r_stride, channels / CB, vtcm,
-          block_bytes};
+          block_bytes, silu_table ? silu_at : 0};
     parallel_parts([](void *opaque, unsigned part, unsigned parts) {
         const job_t &job = *static_cast<const job_t *>(opaque);
         udma_ring &ring = g_udma_rings[part];
@@ -118,7 +142,17 @@ inline bool gdn_conv_dma(const float *x, float *state, const float *weight, floa
                     if constexpr (!CurrentFirst) acc[v] = Q6_Vsf_vadd_VsfVsf(acc[v], term(current[v], tap[History][v]));
                     if constexpr (RoundBeforeActivation) acc[v] = hvx_round_bf16(acc[v]);
                 }
-                hvx_silu_n(acc);
+                if (job.silu_at) {  // acc is bf16-rounded: its upper half indexes the table
+                    const uint32_t table = uint32_t(reinterpret_cast<uintptr_t>(job.vtcm + job.silu_at));
+                    HVX_Vector *gathered = reinterpret_cast<HVX_Vector *>(
+                        job.vtcm + job.silu_at + 65536 * 4 + part * 4 * 128);
+                    for (int v = 0; v < V; ++v)
+                        Q6_vgather_ARMVw(gathered + v, table, 65536 * 4 - 1,
+                                         Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(acc[v], 14), Q6_V_vsplat_R(0x3fffc)));
+                    for (int v = 0; v < V; ++v) acc[v] = gathered[v];
+                } else {
+                    hvx_silu_n(acc);
+                }
                 for (int v = 0; v < V; ++v) *reinterpret_cast<HVX_Vector *>(xout + token * CB + 32 * v) = acc[v];
                 for (int v = 0; v < V; ++v) {
                     for (int h = 0; h + 1 < History; ++h) past[h][v] = past[h + 1][v];
