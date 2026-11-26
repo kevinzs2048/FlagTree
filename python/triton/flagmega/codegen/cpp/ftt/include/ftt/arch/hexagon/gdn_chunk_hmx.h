@@ -931,6 +931,12 @@ inline void run_phased(const run_args &a) {
     // solve of a head whose QK^T / KK^T are read back and the outputs of a head whose products are.
     gdn_flow &f = g_flow;
     f.heads = heads;
+    if (!pool_start()) {  // no workers (jobs run serially): phase A of every head, then the rest here
+        phase_a(0, heads);
+        flow_hmx(a, base, cfg_offset, sarea, work);
+        flow_reset(heads);
+        return;
+    }
     struct job_t {
         decltype(phase_a) *pa;
         const run_args *a;
