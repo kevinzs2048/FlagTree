@@ -616,6 +616,123 @@ inline udma_descriptor *stage_rows(stage_ring &r, const float *src, float *dst, 
     return x;
 }
 
+// ---- the dataflow form of run_phased (default; FTT_GDN_SERIAL_PHASES: the serial phases) ----
+struct gdn_flow {
+    unsigned heads;
+    alignas(64) unsigned a_done[MAX_HEADS];   // phase A of head h written
+    alignas(64) unsigned c_done[MAX_HEADS];   // phase C (solve) of head h written
+    alignas(64) unsigned q1[MAX_HEADS];       // heads whose QK^T / KK^T are read back, in that order
+    alignas(64) unsigned q1_pub, q1_claim;
+    alignas(64) unsigned q2[MAX_HEADS];       // heads whose block products are read back
+    alignas(64) unsigned q2_pub, q2_claim;
+    alignas(64) unsigned e_done;              // heads whose outputs and state are written
+};
+inline gdn_flow g_flow;
+inline void flow_reset(unsigned heads) {
+    gdn_flow &f = g_flow;
+    for (unsigned h = 0; h < heads; ++h) f.a_done[h] = f.c_done[h] = 0;
+    f.q1_pub = f.q1_claim = f.q2_pub = f.q2_claim = f.e_done = 0;
+}
+inline void flow_spin() { __asm__ __volatile__("pause(#16)" ::: "memory"); }
+// Claim the next published entry of a queue (false: none waiting).
+inline bool flow_claim(unsigned *claim, const unsigned *pub, unsigned &index) {
+    unsigned c = __atomic_load_n(claim, __ATOMIC_RELAXED);
+    while (c < __atomic_load_n(pub, __ATOMIC_ACQUIRE))
+        if (__atomic_compare_exchange_n(claim, &c, c + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            index = c;
+            return true;
+        }
+    return false;
+}
+// One HVX phase if one is ready: a head's outputs first (they end the block), else a solve.
+inline bool flow_hvx_one(const run_args &a, uint8_t *sarea, uint8_t *work) {
+    gdn_flow &f = g_flow;
+    unsigned i;
+    if (flow_claim(&f.q2_claim, &f.q2_pub, i)) {
+        phase_outputs(a, sarea, work, f.q2[i]);
+        __atomic_fetch_add(&f.e_done, 1u, __ATOMIC_RELEASE);
+        return true;
+    }
+    if (flow_claim(&f.q1_claim, &f.q1_pub, i)) {
+        const unsigned h = f.q1[i];
+        phase_solve(work, h);
+        __atomic_store_n(&f.c_done[h], 1u, __ATOMIC_RELEASE);
+        return true;
+    }
+    return false;
+}
+inline void flow_hvx(const run_args &a, uint8_t *sarea, uint8_t *work) {
+    gdn_flow &f = g_flow;
+    while (__atomic_load_n(&f.e_done, __ATOMIC_ACQUIRE) < f.heads)
+        if (!flow_hvx_one(a, sarea, work)) flow_spin();
+}
+// A read of the tile HMX wrote last before its readers are told (as hmx2_consume's publish).
+inline void flow_probe(const uint8_t *tile) {
+    const HVX_Vector probe = *reinterpret_cast<const volatile HVX_Vector *>(tile);
+    (void)probe;
+}
+inline void flow_hmx(const run_args &a, uint8_t *base, uint32_t cfg_offset, uint8_t *sarea, uint8_t *work) {
+    gdn_flow &f = g_flow;
+    const unsigned heads = f.heads;
+    bool h1[MAX_HEADS] = {}, h2[MAX_HEADS] = {};
+    unsigned n1 = 0, n2 = 0;
+    bool hvx_locked = false;
+    if (qurt_hvx_get_lock_val() != QURT_HVX_LOCKED) hvx_locked = !qurt_hvx_lock(QURT_HVX_MODE_128B);
+    if (!hmx_lock()) __builtin_trap();
+    if (hexkl_micro_hmx_setup_acc_read_f16(base, cfg_offset)) __builtin_trap();
+    while (__atomic_load_n(&f.e_done, __ATOMIC_ACQUIRE) < heads) {
+        bool issued = false;
+        for (unsigned h = 0; n1 < heads && h < heads && !issued; ++h) {  // QK^T and KK^T of a prepared head
+            if (h1[h] || !__atomic_load_n(&f.a_done[h], __ATOMIC_ACQUIRE)) continue;
+            const head_tiles T = tiles_of(work, h);
+            hexkl_micro_hmx_acc_clear_f16();
+            mm(T.pq, T.pkt, 4);
+            acc_to(base, cfg_offset, T.qko);
+            hexkl_micro_hmx_acc_clear_f16();
+            mm(T.pk, T.pkt, 4);
+            acc_to(base, cfg_offset, T.kko);
+            flow_probe(T.kko);
+            h1[h] = true;
+            f.q1[n1] = h;
+            __atomic_store_n(&f.q1_pub, ++n1, __ATOMIC_RELEASE);
+            issued = true;
+        }
+        for (unsigned h = 0; n2 < heads && h < heads && !issued; ++h) {  // the block products of a solved head
+            if (h2[h] || !__atomic_load_n(&f.c_done[h], __ATOMIC_ACQUIRE)) continue;
+            const head_tiles T = tiles_of(work, h);
+            for (unsigned n = 0; n < 4; ++n) {  // E
+                hexkl_micro_hmx_acc_clear_f16();
+                mm(T.ae, T.wb + n * 6 * TILE, 5);
+                acc_to(base, cfg_offset, T.pe + n * TILE);
+            }
+            for (unsigned n = 0; n < 4; ++n) {  // Delta
+                hexkl_micro_hmx_acc_clear_f16();
+                mm(T.ptb, T.pe + n * TILE, 1);
+                acc_to(base, cfg_offset, T.wb + (n * 6 + 5) * TILE);
+            }
+            for (unsigned n = 0; n < 4; ++n) {  // O
+                hexkl_micro_hmx_acc_clear_f16();
+                mm(T.ao, T.wb + (n * 6 + 1) * TILE, 5);
+                acc_to(base, cfg_offset, T.o + n * TILE);
+            }
+            for (unsigned it = 0; it < 4; ++it)  // K^T diag(r) Delta
+                for (unsigned n = 0; n < 4; ++n) {
+                    hexkl_micro_hmx_acc_clear_f16();
+                    mm(T.pktr + it * TILE, T.wb + (n * 6 + 5) * TILE, 1);
+                    acc_to(base, cfg_offset, T.supd + (it * 4 + n) * TILE);
+                }
+            flow_probe(T.supd + 15 * TILE);
+            h2[h] = true;
+            f.q2[n2] = h;
+            __atomic_store_n(&f.q2_pub, ++n2, __ATOMIC_RELEASE);
+            issued = true;
+        }
+        if (!issued && !flow_hvx_one(a, sarea, work)) flow_spin();
+    }
+    hmx_unlock();
+    if (hvx_locked) qurt_hvx_unlock();
+}
+
 inline void run_phased(const run_args &a) {
     uint8_t *base = a.area, *cfg = base + TILE;
     uint8_t *sarea = cfg + a.config, *work = sarea + STATES;
@@ -626,6 +743,7 @@ inline void run_phased(const run_args &a) {
     const prep_args &gp = g_prep;
     const bool pairs = gp.tiled && gp.key_heads * 2 == int64_t(heads);
     auto order = [&](int64_t i) -> int64_t { return pairs ? (i >> 1) + (i & 1) * gp.key_heads : i; };
+#if defined(FTT_GDN_SERIAL_PHASES)
     parallel_for(heads, [&](int64_t begin, int64_t end) {
         for (int64_t i = begin; i < end; ++i) {
             const int64_t h = order(i);
@@ -736,8 +854,99 @@ inline void run_phased(const run_args &a) {
     parallel_for(heads, [&](int64_t begin, int64_t end) {
         for (int64_t h = begin; h < end; ++h) phase_outputs(a, sarea, work, unsigned(h));
     });
+#else
+    // Phase A of the visits [begin, end): one pool part's contiguous range, as in the serial form
+    // (its k/q sharing and staging run one head ahead within the range).
+    auto phase_a = [&](int64_t begin, int64_t end) {
+        for (int64_t i = begin; i < end; ++i) {
+            const int64_t h = order(i);
+            if (i == begin) prep_prefetch(g_prep, h);
+            if (a.scratch) {  // this part's VTCM rows (part = the range starting at begin)
+                const int64_t part = (begin * pool_parts + heads - 1) / heads;
+                float *rows = reinterpret_cast<float *>(a.scratch + part * SCRATCH_PART);
+                g_rows.k[h] = rows;
+                g_rows.q[h] = rows + C * HD;
+                g_rows.v[h] = rows + 2 * C * HD;
+            }
+#if !defined(FTT_GDN_NO_STAGE)
+            // The raw rows of head h are in this part's stage buffer (i - begin) % 2 (issued one head ahead).
+            const float *staged[3] = {nullptr, nullptr, nullptr};
+            const int64_t part_s = (begin * pool_parts + heads - 1) / heads;
+            const prep_args &pa = g_prep;
+            const int64_t rows_s = pa.tokens - pa.start < int64_t(C) ? pa.tokens - pa.start : int64_t(C);
+            const bool staging = a.stage && rows_s > 0 && pa.qkv_stride * 4 <= 0xffff;
+            auto shared_of = [&](int64_t idx) {  // whether visit idx reuses the previous head's k/q
+#if defined(FTT_GDN_NO_SHARE)
+                return false;
+#endif
+                if (idx <= begin || !a.scratch) return false;
+                const int64_t hh = order(idx), hq = order(idx - 1);
+                return (pa.tiled ? hh % pa.key_heads : hh / pa.repeats) == (pa.tiled ? hq % pa.key_heads : hq / pa.repeats);
+            };
+            udma_descriptor *const *pending = nullptr;
+            static udma_descriptor *g_pending[pool_parts][2][3];
+            auto issue = [&](int64_t idx) {
+                const int64_t hh = order(idx), kk = pa.tiled ? hh % pa.key_heads : hh / pa.repeats;
+                float *buf = reinterpret_cast<float *>(a.stage + (part_s * 2 + (idx - begin) % 2) * SCRATCH_PART);
+                const float *row = pa.qkv + pa.start * pa.qkv_stride;
+                udma_descriptor **slot = g_pending[part_s][(idx - begin) % 2];
+                const bool sh = shared_of(idx);
+                slot[0] = sh ? nullptr : stage_rows(g_stage_rings[part_s], row + kk * HD, buf, unsigned(rows_s), pa.qkv_stride);
+                slot[1] = sh ? nullptr : stage_rows(g_stage_rings[part_s], row + pa.key_heads * HD + kk * HD, buf + C * HD, unsigned(rows_s), pa.qkv_stride);
+                slot[2] = stage_rows(g_stage_rings[part_s], row + 2 * pa.key_heads * HD + hh * HD, buf + 2 * C * HD, unsigned(rows_s), pa.qkv_stride);
+            };
+            if (staging) {
+                if (i == begin) issue(i);
+                if (i + 1 < end) issue(i + 1);
+                udma_descriptor **slot = g_pending[part_s][(i - begin) % 2];
+                for (int k = 0; k < 3; ++k) if (slot[k]) udma_wait(slot[k]);
+                const float *buf = reinterpret_cast<const float *>(a.stage + (part_s * 2 + (i - begin) % 2) * SCRATCH_PART);
+                staged[0] = buf; staged[1] = buf + C * HD; staged[2] = buf + 2 * C * HD;
+            }
+            (void)pending;
+#endif
+            bool share = false;
+            const int64_t hp = i > begin ? order(i - 1) : -1;
+#if !defined(FTT_GDN_NO_SHARE)
+            if (a.scratch && hp >= 0) {
+                const prep_args &p = g_prep;
+                const int64_t kh = p.tiled ? h % p.key_heads : h / p.repeats;
+                const int64_t kp = p.tiled ? hp % p.key_heads : hp / p.repeats;
+                share = kh == kp && g_rows.k[h] == g_rows.k[hp] && g_rows.q[h] == g_rows.q[hp];
+            }
+#endif
+#if !defined(FTT_GDN_NO_STAGE)
+            phase_gates_packs(a, sarea, work, unsigned(h), share, unsigned(hp < 0 ? 0 : hp),
+                              i + 1 < end ? order(i + 1) : int64_t(heads), staged[2] ? staged : nullptr);
+#else
+            phase_gates_packs(a, sarea, work, unsigned(h), share, unsigned(hp < 0 ? 0 : hp),
+                              i + 1 < end ? order(i + 1) : int64_t(heads));
+#endif
+            __atomic_store_n(&g_flow.a_done[h], 1u, __ATOMIC_RELEASE);  // its tiles are written
+        }
+    };
+    // Then a dataflow over the heads instead of four pool-wide phases: per head the same operations
+    // in the same order (so the same results). Part 0 holds HMX and runs a head's products as soon
+    // as the HVX phase before them is done, and HVX phases in between; the other parts take the
+    // solve of a head whose QK^T / KK^T are read back and the outputs of a head whose products are.
+    gdn_flow &f = g_flow;
+    f.heads = heads;
+    struct job_t {
+        decltype(phase_a) *pa;
+        const run_args *a;
+        uint8_t *base, *sarea, *work;
+        uint32_t cfg_offset;
+    } job{&phase_a, &a, base, sarea, work, cfg_offset};
+    parallel_parts([](void *opaque, unsigned part, unsigned parts) {
+        auto &j = *static_cast<job_t *>(opaque);
+        const int64_t n = g_flow.heads;
+        (*j.pa)(n * part / parts, n * (part + 1) / parts);
+        if (part == 0) flow_hmx(*j.a, j.base, j.cfg_offset, j.sarea, j.work);
+        else flow_hvx(*j.a, j.sarea, j.work);
+    }, &job);
+    flow_reset(heads);
+#endif
 }
-
 }  // namespace gdn_chunk
 
 // The recurrence over `tokens` (a multiple of 32) prefill tokens of a 128 x 128
