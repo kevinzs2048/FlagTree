@@ -165,26 +165,29 @@ def normalize_paged_attention_attrs(
 def _online_fp16_row(torch, query, keys, values, length, scale, block):
     """One query row's attention with the online softmax in FP16 (llama.cpp's flash-attention form).
 
-    Per block of `block` keys: the scores in base 2 rounded to FP16 (the FP16
-    multiplier scale * log2 e), the block maximum, P = exp2(s - m) with the
-    difference and P rounded to FP16, P V from the FP16 probabilities; the
-    running maximum, row sum, corrections and output in FP32.
+    Per block of `block` keys: the query in FP16, the scores rounded to FP16 and
+    then in base 2 rounded to FP16 (the FP16 multiplier fp16(fp32(scale * log2 e))),
+    the block maximum, P = exp2(s - m) with the difference and P rounded to FP16,
+    each block's P V rounded to FP16; the running maximum, row sums,
+    corrections and output in FP32. A contract, not the device's bit pattern:
+    exp2 here is exact, the device's is a polynomial (it flushes below 2^-15).
     """
     half = torch.float16
-    scale2 = torch.tensor(scale * 1.4426950408889634, dtype=half).float()
+    scale2 = (torch.tensor(scale, dtype=torch.float32) * torch.tensor(1.4426950408889634, dtype=torch.float32)).to(half).float()
     heads = query.shape[0]
     maximum = torch.full((heads, 1), -float("inf"), device=query.device, dtype=torch.float32)
     denominator = torch.zeros_like(maximum)
     accumulator = torch.zeros(query.shape, device=query.device, dtype=torch.float32)
     for start in range(0, length, block):
         stop = min(start + block, length)
-        score = torch.einsum("hd,hsd->hs", query.float(), keys[:, start:stop].float())
+        score = torch.einsum("hd,hsd->hs", query.to(half).float(), keys[:, start:stop].float())
         score = (score.to(half).float() * scale2).to(half).float()
         updated = torch.maximum(maximum, score.max(-1, keepdim=True).values)
         probability = torch.exp2((score - updated).to(half).float()).to(half).float()
         correction = torch.exp2(maximum - updated)
         denominator = denominator * correction + probability.sum(-1, keepdim=True)
-        accumulator = accumulator * correction + torch.einsum("hs,hsd->hd", probability, values[:, start:stop].float())
+        accumulator = accumulator * correction + torch.einsum(
+            "hs,hsd->hd", probability, values[:, start:stop].float()).to(half).float()
         maximum = updated
     return (accumulator / denominator).to(query.dtype)
 

@@ -51,16 +51,16 @@ def _attend(rounding, block=256, query_dtype="float32"):
 def _manual_row(query, key, value, length, block):
     """The contract written out for one row and one head."""
     half = torch.float16
-    scale2 = torch.tensor(DIM**-0.5 * 1.4426950408889634, dtype=half).float()
+    scale2 = (torch.tensor(DIM**-0.5, dtype=torch.float32) * torch.tensor(1.4426950408889634, dtype=torch.float32)).to(half).float()
     maximum, denominator, accumulator = torch.tensor(-float("inf")), torch.tensor(0.0), torch.zeros(DIM)
     for start in range(0, length, block):
         keys, values = key[start:min(start + block, length)].half().float(), value[start:min(start + block, length)]
-        score = ((keys @ query).half().float() * scale2).half().float()
+        score = ((keys @ query.half().float()).half().float() * scale2).half().float()
         updated = torch.maximum(maximum, score.max())
         probability = torch.exp2((score - updated).half().float()).half().float()
         correction = torch.exp2(maximum - updated)
         denominator = denominator * correction + probability.sum()
-        accumulator = accumulator * correction + probability @ values.half().float()
+        accumulator = accumulator * correction + (probability @ values.half().float()).half().float()
         maximum = updated
     return accumulator / denominator
 

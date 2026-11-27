@@ -225,6 +225,27 @@ def _cpp_block_threads(descriptor, capability) -> int:
     return threads
 
 
+# Kernels of a Hexagon program that keep a prefill call's rows independent of
+# each other (padded rows cannot reach a prompt row), and the stateful ones
+# whose v73 templates honor valid_rows (state advanced by the prompt rows only,
+# padded rows kept finite). A program claims valid-rows/v1 only when every
+# kernel is one of these: any other stateful kernel would advance by all rows.
+_HEXAGON_ROW_LOCAL_FAMILIES = frozenset({
+    "block_fp8", "elementwise", "embedding", "greedy_sample", "interleaved_projection", "matmul_glu",
+    "norm_apply", "norm_stats", "paged_attention_combine", "paged_attention_partial", "rotary_embedding",
+})
+_HEXAGON_VALID_ROWS_KERNELS = frozenset({
+    ("qkv_rope_with_cache", "decode"), ("gdn_convolution", "persistent"), ("gdn_recurrent", "persistent"),
+})
+
+
+def _hexagon_valid_rows(descriptor) -> bool:
+    calls = descriptor.get("render_calls", ())
+    return bool(calls) and all(
+        call["family"] in _HEXAGON_ROW_LOCAL_FAMILIES
+        or (call["family"], call.get("variant")) in _HEXAGON_VALID_ROWS_KERNELS for call in calls)
+
+
 def describe_cpp_package(module: IRModule) -> dict[str, object]:
     """Extend the shared TIR descriptor with the C++ package's own facts."""
 
@@ -502,7 +523,8 @@ def _describe_cpp_entry(module, descriptor):
         # The launch flags a Hexagon program honors (the program word's high
         # 16 bits): bit 0 skips the next-token head, bits 4-13 are a prefill
         # call's valid rows (its rows after them padding).
-        **({"hexagon_launch_flags": ["skip-head/v1", "valid-rows/v1"]} if platform == "hexagon" else {}),
+        **({"hexagon_launch_flags": ["skip-head/v1"] + (["valid-rows/v1"] if _hexagon_valid_rows(descriptor) else [])}
+           if platform == "hexagon" else {}),
         "launch_scratch": ({
             "kind": "grid-barrier-counters/v1",
             "count": _grid_barrier_counter_slots(descriptor),

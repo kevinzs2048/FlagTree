@@ -293,15 +293,19 @@ class HexagonPipelineBackend:
         # kernels (once per load): run it here, not in the first request.
         started = time.perf_counter()
         self.append(0)
+        self.reset()
         started_chunk = time.perf_counter()
         self.append(0)  # timed after the first launch (its weight layout)
         self.decode_cost = time.perf_counter() - started_chunk
+        # Every launch from an empty prefix: within the context, and the costs comparable.
         for size in self.prefill_sets:
+            self.reset()
             self._prefill_chunk([0] * size)
         # The cost (seconds) of a chunk of each size, for planning padded prompts: timed on its
         # second launch (a program's first launch also lays out weights and checks offsets).
         self.prefill_cost = {}
         for size in self.prefill_sets:
+            self.reset()
             started_chunk = time.perf_counter()
             self._prefill_chunk([0] * size)
             self.prefill_cost[size] = time.perf_counter() - started_chunk
@@ -398,7 +402,7 @@ class HexagonPipelineBackend:
             for top in sizes:
                 whole = len(tokens) // top
                 rest = len(tokens) - whole * top
-                fits = [size for size in sizes if size >= rest]
+                fits = [size for size in sizes if rest <= size <= 0x3ff]  # valid rows: a 10-bit field
                 if rest > 1 and (not fits or whole * top + min(fits) > self.capacity):
                     continue  # a rest no padded chunk may take: the exact plan
                 tail = min(fits) if rest > 1 else 0  # one last token runs on the decode parts

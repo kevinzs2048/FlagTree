@@ -116,6 +116,10 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
         alignas(128) static float ftt_hvx_a[{{ call.value_heads }}];
 {% endif %}
 {% set ftt_wy = call.tokens > 1 and call.key_dim == 128 and call.value_dim == 128 and call.value_heads <= 32 %}
+{% if not ftt_wy %}
+        // Padded rows (valid_rows): the chunked form only (the per-token form leaves their outputs unwritten).
+        if (ftt::hexagon::valid_rows({{ call.tokens }}LL) != {{ call.tokens }}LL) __builtin_trap();
+{% endif %}
 {% if ftt_wy %}
         // Blocks of 32 tokens in chunked (WY) form on HMX when the rows are
         // dense and FP32 (checked once): the gates of every token first.

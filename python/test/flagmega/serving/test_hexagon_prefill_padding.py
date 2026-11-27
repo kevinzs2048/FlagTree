@@ -102,3 +102,23 @@ def test_measured_costs_keep_the_exact_plan_when_it_is_cheaper():
     backend = _measured(capacity=300)  # no padded chunk fits after 288
     backend.prefill(list(range(300)))
     assert backend.calls == [("chunk", 288, 288, False), ("chunk", 8, 8, False), ("chunk", 4, 4, True)]
+
+
+def test_valid_rows_claimed_only_when_every_kernel_honors_it():
+    from triton.flagmega.codegen.cpp.renderer import _hexagon_valid_rows
+    kernels = [{"family": "norm_apply", "variant": "local"}, {"family": "qkv_rope_with_cache", "variant": "decode"},
+               {"family": "gdn_convolution", "variant": "persistent"}, {"family": "gdn_recurrent", "variant": "persistent"},
+               {"family": "paged_attention_partial", "variant": "decode_t16"}]
+    assert _hexagon_valid_rows({"render_calls": kernels})
+    # an unfused cache update advances the sequence by every row of the call
+    assert not _hexagon_valid_rows({"render_calls": kernels + [{"family": "update_paged_attention_kv_cache",
+                                                                "variant": "decode"}]})
+    assert not _hexagon_valid_rows({"render_calls": []})
+
+
+def test_padded_tail_stays_inside_the_valid_rows_field():
+    backend = _backend(True)
+    backend.prefill_sets = {size: [] for size in (2048, 16)}
+    backend.prefill(list(range(2048 + 1000)))  # 1000 rows would need a 2048-row tail (> 1023 valid rows)
+    assert all(kind == "decode" or size <= 0x3ff or valid == size for kind, valid, size, _ in backend.calls)
+    assert sum(valid for kind, valid, size, _ in backend.calls) == 3048
