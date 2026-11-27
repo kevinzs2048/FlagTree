@@ -499,6 +499,10 @@ def _describe_cpp_entry(module, descriptor):
         "launch_admission": ("cuda-occupancy-cooperative/v1" if platform == "nvidia"
                              else "hexagon-sequential/v1" if platform == "hexagon" else "corex-sm-bound/v1"),
         "launch_abi_version": 2 if platform == "nvidia" else 1,
+        # The launch flags a Hexagon program honors (the program word's high
+        # 16 bits): bit 0 skips the next-token head, bits 4-13 are a prefill
+        # call's valid rows (its rows after them padding).
+        **({"hexagon_launch_flags": ["skip-head/v1", "valid-rows/v1"]} if platform == "hexagon" else {}),
         "launch_scratch": ({
             "kind": "grid-barrier-counters/v1",
             "count": _grid_barrier_counter_slots(descriptor),

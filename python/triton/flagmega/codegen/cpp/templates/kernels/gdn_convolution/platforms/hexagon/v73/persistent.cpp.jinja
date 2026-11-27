@@ -11,6 +11,8 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     auto *const ftt_gdn_state = {{ call.state | cppexpr }};
     auto *const ftt_gdn_weight = {{ call.weight | cppexpr }};
     auto *const ftt_gdn_result = {{ call.result | cppexpr }};
+    // A prefill call's prompt tokens (its padded rows neither shift the state nor are needed).
+    const ftt::dim_t ftt_tokens = ftt::hexagon::valid_rows({{ call.tokens }}LL);
 {% if call.history > 0 %}
     {
         // Hexagon: every channel of the call, dense and in order, on HVX.
@@ -42,15 +44,21 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                    {{ "true" if call.round_products else "false" }}, {{ "true" if call.round_before_activation else "false" }}>(
                    ftt_gdn_qkv, ftt_gdn_state, ftt_gdn_weight + ftt_weight_at(0), ftt_gdn_result,
                    {{ call.local_capacity }}LL, ftt_weight_at(1) - ftt_weight_at(0), {{ call.weight_kernel_stride }}LL,
-                   {{ call.tokens }}LL, ftt_x_rows, ftt_r_rows))
+                   ftt_tokens, ftt_x_rows, ftt_r_rows)) {
+            // Padded rows (valid_rows): zeros, not what the buffer held (q, k, v of the
+            // GDN recurrence: finite, so its zero gates keep them out of the state).
+            for (ftt::dim_t t = ftt_tokens; t < {{ call.tokens }}LL; ++t)
+                memset(ftt_gdn_result + t * ftt_r_rows, 0, {{ call.local_capacity }} * sizeof(*ftt_gdn_result));
             return;
+        }
     }
 {% endif %}
+    if (ftt_tokens != {{ call.tokens }}LL) __builtin_trap();  // padded rows: the dense HVX path only
 {{ entry.parallel_loop("local_channels", call.local_capacity) }} {
         if (!(local_channels < ({{ call.active_channels | cppexpr }})) || !({{ call.writer_active | cppexpr }})) continue;
         const ftt::dim_t channel = {{ call.global_channel | cppexpr }};
         const ftt::dim_t weight_base = {{ call.weight_offset | cppexpr }};
-        for (ftt::dim_t token_index = 0; token_index < {{ call.tokens }}LL; ++token_index) {
+        for (ftt::dim_t token_index = 0; token_index < ftt_tokens; ++token_index) {
             const float current = ftt::to_float(ftt_gdn_qkv[{{ call.source_offset | cppexpr }}]);
             const float current_coefficient = ftt::to_float(ftt_gdn_weight[weight_base + {{ call.history * call.weight_kernel_stride }}LL]);
             float accumulator = 0.0f;

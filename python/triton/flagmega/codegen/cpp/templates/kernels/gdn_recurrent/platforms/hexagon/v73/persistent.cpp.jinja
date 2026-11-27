@@ -241,7 +241,8 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
 {% endif %}
         } else
 {% endif %}
-        for (ftt::dim_t gdn_token = 0; gdn_token < {{ call.tokens }}LL; ++gdn_token) {
+        // A prefill call's prompt tokens: the padded rows after them leave the state as it is.
+        for (ftt::dim_t gdn_token = 0; gdn_token < ftt::hexagon::valid_rows({{ call.tokens }}LL); ++gdn_token) {
             auto *const ftt_gdn_qkv = ftt_gdn_qkv_rows + ({{ call.qkv_token_offset | cppexpr }});
             auto *const ftt_gdn_projection_input = ftt_gdn_projection_rows + ({{ call.projection_token_offset | cppexpr }});
 {% if ftt_hvx_gate_rows %}
@@ -283,6 +284,16 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
                 __builtin_trap();  // FP32 buffers only
         }
 {% if ftt_wy %}
+        if (ftt_chunked) {
+            // Padded rows: beta 0 and log decay 0 (decay 1): the chunk leaves the state as its prompt tokens do.
+            for (ftt::dim_t t = ftt::hexagon::valid_rows({{ call.tokens }}LL); t < {{ call.tokens }}LL; ++t)
+                for (ftt::dim_t value_head = 0; value_head < {{ call.value_heads }}LL; ++value_head) {
+                    ftt_chunk_gates[(t * {{ call.value_heads }}LL + value_head) * 2] = 0.0f;
+                    ftt_chunk_gates[(t * {{ call.value_heads }}LL + value_head) * 2 + 1] = 0.0f;
+                }
+        } else if (ftt::hexagon::valid_rows({{ call.tokens }}LL) != {{ call.tokens }}LL) {
+            __builtin_trap();  // padded rows: the chunked form only (the per-token form leaves their outputs unwritten)
+        }
         if (ftt_chunked
             && !ftt::hexagon::gdn_chunk_rule<{{ call.key_dim }}>(reinterpret_cast<const float *>(ftt_gdn_qkv_rows),
                    ftt_qkv_at(1), reinterpret_cast<float *>(ftt_gdn_state), reinterpret_cast<float *>(ftt_gdn_result_rows),

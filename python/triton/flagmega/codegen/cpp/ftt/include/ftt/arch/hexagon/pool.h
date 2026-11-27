@@ -14,8 +14,20 @@
 #include <stdint.h>
 #include "HAP_perf.h"
 
+// Launch flags of the call (the program word's high 16 bits, set by the
+// multi-program entry; generated programs define it weak as 0).
+extern "C" int ftt_hexagon_launch_flags;
+
 namespace ftt {
 namespace hexagon {
+
+// The rows of a prefill call of `rows` rows that are prompt tokens: launch
+// flags bits 4-13 (0: all). The rows after them are padding; every kernel that
+// carries state across calls must leave it as these rows alone leave it.
+inline int64_t valid_rows(int64_t rows) {
+    const int64_t valid = (ftt_hexagon_launch_flags >> 4) & 0x3ff;
+    return valid > 0 && valid < rows ? valid : rows;
+}
 
 // ---- worker pool -----------------------------------------------------------
 using part_job = void (*)(void *context, unsigned part, unsigned parts);

@@ -175,7 +175,8 @@ class HexagonPart:
             # weights, pools and states stay device-only between launches.
             for (buffer, _), name in zip(self.arguments, signature):
                 shared = shared_states is not None and (name in state_names or name == "rdata")
-                if name != self.first_name and name not in self.results and not shared:
+                # last_row stays host-visible: a padded prefill chunk sets it per call.
+                if name != self.first_name and name not in self.results and name != "last_row" and not shared:
                     self.session.set_host_access(buffer, False)
         except BaseException:
             if self._owns_session:
@@ -186,9 +187,17 @@ class HexagonPart:
     def buffer(self, name):
         return self.arguments[self._signature.index(name)][0]
 
-    def run(self, first, flags=0):
-        """One launch; returns the result views (aliasing the dmabuf memory)."""
+    def run(self, first, flags=0, valid=None):
+        """One launch; returns the result views (aliasing the dmabuf memory). ``valid``: of a prefill
+        chunk's rows, the leading ones that are prompt tokens (the rest are padding, launch flags 4-13)."""
         self.views[self.first_name].copy_(first.reshape(self.views[self.first_name].shape))
+        rows = int(self.metadata.get("tokens_per_call", 1))
+        if valid is not None and valid != rows:
+            if not 0 < valid < rows or valid > 0x3ff:
+                raise ValueError(f"{valid} valid rows of a {rows}-row call.")
+            flags = int(flags) | (int(valid) << 4)
+        if "last_row" in self.views:
+            self.views["last_row"].fill_((rows if valid is None else int(valid)) - 1)
         status, dsp_us, host_us = self.session.launch(self.arguments, self.program | (int(flags) << 16))
         if status:
             raise RuntimeError(f"Hexagon entry returned {status}.")
@@ -256,6 +265,10 @@ class HexagonPipelineBackend:
         self.prefill_sets = {size: chains[0] for size, chains in sorted(self.prefill_sets.items(), reverse=True)}
         self.prefill_parts = [part for chain in self.prefill_sets.values() for part in chain]
         self.prefill_tokens = max(self.prefill_sets, default=0)
+        # A prompt's last piece runs padded in a larger chunk only when every
+        # prefill program honors the valid-rows launch flag.
+        self.prefill_padding = bool(self.prefill_sets) and all(
+            "valid-rows/v1" in part.manifest["codegen"].get("hexagon_launch_flags", ()) for part in self.prefill_parts)
         # Prefill sets whose last part ends in logits (last_logits): a prompt's
         # last chunk gives its next-token logits, so every token runs in chunks.
         self.prefill_logits = bool(self.prefill_sets) and all(
@@ -328,12 +341,16 @@ class HexagonPipelineBackend:
             self.append(token)
         self.recomputed_tokens += len(prefix)
 
-    def _prefill_chunk(self, tokens, head=True):
+    def _prefill_chunk(self, tokens, head=True, size=None):
+        """``size``: the chunk program's rows, when larger than ``tokens`` (the rest padded)."""
         import torch
-        value = torch.tensor(tokens, dtype=torch.int32)
-        for part in self.prefill_sets[len(tokens)]:
+        size = len(tokens) if size is None else size
+        valid = len(tokens)
+        # Padding repeats the last token (any vocabulary ID: the padded rows change no state).
+        value = torch.tensor(list(tokens) + [tokens[-1]] * (size - valid), dtype=torch.int32)
+        for part in self.prefill_sets[size]:
             # Without head: the chunk's next-token logits are not read (a later chunk or token follows).
-            value, *rest = part.run(value, 0 if head else 1)
+            value, *rest = part.run(value, 0 if head else 1, valid=valid if valid < size else None)
         if self.prefill_logits:
             self.logits, self.token = value, rest[0]
 
@@ -351,7 +368,24 @@ class HexagonPipelineBackend:
         # The largest chunks that fit; the last prompt token runs on the decode
         # parts (its logits are sampled) unless the chunks end in logits.
         keep = 0 if self.prefill_logits else 1
-        for chunk in self.prefill_sets:
+        sizes = list(self.prefill_sets)
+        if self.prefill_padding and self.prefill_logits:
+            # Whole chunks of the largest size, then the rest in one chunk of the
+            # smallest size that holds it (its rows after the prompt padded):
+            # every chunk streams all the weights, so fewer chunks are faster.
+            while len(tokens) - done >= sizes[0]:
+                self._prefill_chunk(tokens[done:done + sizes[0]], head=done + sizes[0] >= len(tokens))
+                done += sizes[0]
+                self.prefill_chunks += 1
+            rest = len(tokens) - done
+            fits = [size for size in sizes if size >= rest]
+            # (one last token runs on the decode parts: cheaper than a 2-row chunk)
+            if rest >= 2 and fits and done + min(fits) <= self.capacity:
+                size = min(fits)
+                self._prefill_chunk(tokens[done:], head=True, size=size)
+                done += rest
+                self.prefill_chunks += 1
+        for chunk in sizes:
             while len(tokens) - keep - done >= chunk:
                 self._prefill_chunk(tokens[done:done + chunk], head=done + chunk >= len(tokens))
                 done += chunk
