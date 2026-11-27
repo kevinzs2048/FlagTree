@@ -12,7 +12,7 @@ the reference evaluator computes the target's arithmetic and codegen sees it.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from triton.flagmega.ir import DType
 from triton.flagmega.ir.ops.math._block_scaled import NATIVE_ACTIVATION_QUANTIZATIONS
@@ -37,6 +37,10 @@ class DenseDecodeNumerics:
     kv_cache: str = "bfloat16"
     #: GDN convolution state and activations.
     convolution_state: str = "bfloat16"
+    #: Paged attention's probability rounding (nn.paged_attention probability_rounding).
+    attention_probability: str = "normalized"
+    #: Keys per online-softmax block when the probabilities are rounded online.
+    attention_softmax_block: int = 64
 
     def __post_init__(self) -> None:
         for field in ("hidden", "normalized", "kv_cache", "convolution_state"):
@@ -45,6 +49,8 @@ class DenseDecodeNumerics:
             DType(self.projection_output)
         if DType(self.kv_cache) not in {DType.BFLOAT16, DType.FLOAT16}:
             raise ValueError("The KV cache element must be bfloat16 or float16.")
+        if self.attention_probability not in {"normalized", "online_bf16", "online_fp16"}:
+            raise ValueError(f"Unknown attention probability rounding {self.attention_probability!r}.")
         for quantization in (self.activation_quantization, self.gate_activation_quantization,
                              self.head_activation_quantization):
             if quantization is not None and quantization not in NATIVE_ACTIVATION_QUANTIZATIONS:
@@ -89,7 +95,19 @@ HEXAGON_V73_PREFILL = DenseDecodeNumerics(
     convolution_state="float32",
 )
 
-PROFILES = {profile.name: profile for profile in (FLAGMEGA_BF16, HEXAGON_V73_DECODE, HEXAGON_V73_PREFILL)}
+#: The prefill profile with attention's online softmax in FP16 (llama.cpp's
+#: ggml-hexagon flash-attention form): scores in base 2 and P in FP16 per
+#: 256-key HMX block, row sums and corrections in FP32. Faster, not the same
+#: arithmetic as hexagon-v73-prefill.
+HEXAGON_V73_PREFILL_FP16_SOFTMAX = replace(
+    HEXAGON_V73_PREFILL,
+    name="hexagon-v73-prefill-fp16-softmax",
+    attention_probability="online_fp16",
+    attention_softmax_block=256,
+)
+
+PROFILES = {profile.name: profile for profile in (FLAGMEGA_BF16, HEXAGON_V73_DECODE, HEXAGON_V73_PREFILL,
+                                                  HEXAGON_V73_PREFILL_FP16_SOFTMAX)}
 
 
 def dense_decode_numerics(name: str | None) -> DenseDecodeNumerics:
@@ -101,5 +119,5 @@ def dense_decode_numerics(name: str | None) -> DenseDecodeNumerics:
         raise ValueError(f"Unknown dense decode numerics {name!r}; known: {sorted(PROFILES)}.") from error
 
 
-__all__ = ["DenseDecodeNumerics", "FLAGMEGA_BF16", "HEXAGON_V73_DECODE", "HEXAGON_V73_PREFILL", "PROFILES",
-           "dense_decode_numerics"]
+__all__ = ["DenseDecodeNumerics", "FLAGMEGA_BF16", "HEXAGON_V73_DECODE", "HEXAGON_V73_PREFILL",
+           "HEXAGON_V73_PREFILL_FP16_SOFTMAX", "PROFILES", "dense_decode_numerics"]

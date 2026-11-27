@@ -226,8 +226,11 @@ class Qwen35DenseImporter:
                                                              layout=layout)
                 state = F.nn.update_paged_attention_kv_cache(packed_v, state, layer_id, advance, cache_kind='value',
                                                              layout=layout)
+                rounding = {} if numerics.attention_probability == 'normalized' else {
+                    'probability_rounding': numerics.attention_probability,
+                    'softmax_block_size': numerics.attention_softmax_block}
                 attended = F.nn.paged_attention(packed_q, state, layer_id, scale=c.head_dim**-0.5, layout=layout,
-                                                hidden_size=c.query_size)
+                                                hidden_size=c.query_size, **rounding)
                 attended = F.tensors.unpack(attended, axis=-1)
                 gate = F.math.sigmoid(gate)
                 gated = F.math.mul(cast(attended, gate.type.dtype.value, name + '_attention_result'), gate)

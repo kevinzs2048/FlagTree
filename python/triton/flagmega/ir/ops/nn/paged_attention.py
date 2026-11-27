@@ -71,6 +71,9 @@ class PagedAttention(OpDefinition):
         scalar = query.dtype.elem_type if isinstance(query.dtype, VectorType) else query.dtype
         if attrs.get("probability_rounding", "normalized") == "online_bf16" and scalar != DType.BFLOAT16:
             raise IRSchemaError("PagedAttention online BF16 probabilities require BF16 queries.")
+        if attrs.get("probability_rounding", "normalized") == "online_fp16" and scalar not in {
+                DType.FLOAT16, DType.FLOAT32}:
+            raise IRSchemaError("PagedAttention online FP16 probabilities require FP16 or FP32 queries.")
         layout = tuple(attrs["layout"])
         head_axis = layout.index("head")
         dim_axis = layout.index("dim")
@@ -143,8 +146,8 @@ def normalize_paged_attention_attrs(
         raise IRSchemaError("PagedAttention hidden_size must be a positive integer.")
     rounding = attributes.get("probability_rounding", "normalized")
     block = attributes.get("softmax_block_size", 64)
-    if rounding not in {"normalized", "online_bf16"}:
-        raise IRSchemaError("PagedAttention probability_rounding must be normalized or online_bf16.")
+    if rounding not in {"normalized", "online_bf16", "online_fp16"}:
+        raise IRSchemaError("PagedAttention probability_rounding must be normalized, online_bf16 or online_fp16.")
     if isinstance(block, bool) or not isinstance(block, int) or block < 16 or block % 16:
         raise IRSchemaError("PagedAttention softmax_block_size must be a positive multiple of 16.")
     traversal = attributes.get("softmax_traversal", "forward")
@@ -157,6 +160,33 @@ def normalize_paged_attention_attrs(
         **({"probability_rounding": rounding, "softmax_block_size": block, "softmax_traversal": traversal}
            if rounding != "normalized" else {}),
     }
+
+
+def _online_fp16_row(torch, query, keys, values, length, scale, block):
+    """One query row's attention with the online softmax in FP16 (llama.cpp's flash-attention form).
+
+    Per block of `block` keys: the scores in base 2 rounded to FP16 (the FP16
+    multiplier scale * log2 e), the block maximum, P = exp2(s - m) with the
+    difference and P rounded to FP16, P V from the FP16 probabilities; the
+    running maximum, row sum, corrections and output in FP32.
+    """
+    half = torch.float16
+    scale2 = torch.tensor(scale * 1.4426950408889634, dtype=half).float()
+    heads = query.shape[0]
+    maximum = torch.full((heads, 1), -float("inf"), device=query.device, dtype=torch.float32)
+    denominator = torch.zeros_like(maximum)
+    accumulator = torch.zeros(query.shape, device=query.device, dtype=torch.float32)
+    for start in range(0, length, block):
+        stop = min(start + block, length)
+        score = torch.einsum("hd,hsd->hs", query.float(), keys[:, start:stop].float())
+        score = (score.to(half).float() * scale2).to(half).float()
+        updated = torch.maximum(maximum, score.max(-1, keepdim=True).values)
+        probability = torch.exp2((score - updated).to(half).float()).to(half).float()
+        correction = torch.exp2(maximum - updated)
+        denominator = denominator * correction + probability.sum(-1, keepdim=True)
+        accumulator = accumulator * correction + torch.einsum("hs,hsd->hd", probability, values[:, start:stop].float())
+        maximum = updated
+    return (accumulator / denominator).to(query.dtype)
 
 
 def paged_attention_scalar_value(
@@ -203,6 +233,10 @@ def paged_attention_scalar_value(
     results = []
     for row, query in enumerate(query_value):
         length = base_position + row + 1
+        if probability_rounding == "online_fp16":
+            results.append(_online_fp16_row(context.torch, query, expanded_key, expanded_value, length, scale,
+                                            softmax_block_size))
+            continue
         if probability_rounding == "online_bf16":
             torch = context.torch
             maximum = torch.full((query_heads, 1), -float("inf"), device=query.device, dtype=torch.float32)

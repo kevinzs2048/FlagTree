@@ -117,6 +117,10 @@ def hexagon_implementation_model():
     for implementation in model.implementations:
         if implementation.id in _NATIVE_ONLY_CPP:
             implementation = replace(implementation, requires=())
+        if implementation.family == "paged_attention_partial":
+            # The HMX prefill path renders probability_rounding online_fp16
+            # (the template refuses it on any other path).
+            implementation = replace(implementation, facts={**implementation.facts, "online_fp16_probabilities": True})
         if (implementation.facts.get("host_tensor_descriptor") or implementation.transfer_pipeline is not None
                 or implementation.shared_workspaces or not capability.supports(implementation.requires)
                 or not has_template(implementation.family, implementation.variant)):

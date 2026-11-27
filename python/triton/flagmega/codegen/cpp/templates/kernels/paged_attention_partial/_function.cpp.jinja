@@ -51,6 +51,9 @@
    the physical_block clamp -- a stale block_table tail entry would otherwise
    compute an out-of-bounds address and fault the device (dmesg "XID: 24 mmu
    page fault"), which a grid barrier then turns into a permanent hang. #}
+{% if (call.probability_rounding | default("normalized")) == "online_fp16" %}
+#error "probability_rounding online_fp16 is not implemented by the generic C++ paged attention."
+{% endif %}
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
