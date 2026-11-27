@@ -293,8 +293,18 @@ class HexagonPipelineBackend:
         # kernels (once per load): run it here, not in the first request.
         started = time.perf_counter()
         self.append(0)
+        started_chunk = time.perf_counter()
+        self.append(0)  # timed after the first launch (its weight layout)
+        self.decode_cost = time.perf_counter() - started_chunk
         for size in self.prefill_sets:
             self._prefill_chunk([0] * size)
+        # The cost (seconds) of a chunk of each size, for planning padded prompts: timed on its
+        # second launch (a program's first launch also lays out weights and checks offsets).
+        self.prefill_cost = {}
+        for size in self.prefill_sets:
+            started_chunk = time.perf_counter()
+            self._prefill_chunk([0] * size)
+            self.prefill_cost[size] = time.perf_counter() - started_chunk
         self.reset()
         self.prepare_ms = (time.perf_counter() - started) * 1000
         self.prefill_chunks = 0
@@ -370,21 +380,44 @@ class HexagonPipelineBackend:
         keep = 0 if self.prefill_logits else 1
         sizes = list(self.prefill_sets)
         if self.prefill_padding and self.prefill_logits:
-            # Whole chunks of the largest size, then the rest in one chunk of the
-            # smallest size that holds it (its rows after the prompt padded):
-            # every chunk streams all the weights, so fewer chunks are faster.
-            while len(tokens) - done >= sizes[0]:
-                self._prefill_chunk(tokens[done:done + sizes[0]], head=done + sizes[0] >= len(tokens))
-                done += sizes[0]
-                self.prefill_chunks += 1
-            rest = len(tokens) - done
-            fits = [size for size in sizes if size >= rest]
-            # (one last token runs on the decode parts: cheaper than a 2-row chunk)
-            if rest >= 2 and fits and done + min(fits) <= self.capacity:
-                size = min(fits)
-                self._prefill_chunk(tokens[done:], head=True, size=size)
-                done += rest
-                self.prefill_chunks += 1
+            # Whole chunks of one size, then the rest (2 or more tokens) in one chunk of the
+            # smallest size that holds it, its rows after the prompt padded. Every chunk streams
+            # all the weights: the plan of the least measured cost (prefill_cost) is taken, else
+            # the one of the fewest chunks, then the fewest rows.
+            cost = getattr(self, "prefill_cost", None) or {}
+            measured = len(cost) == len(sizes)
+            decode = getattr(self, "decode_cost", 0.0)
+            # The exact plan (largest chunks that fit, a last token on the decode parts) competes.
+            exact, left = [], len(tokens)
+            for size in sizes:
+                while left >= size:
+                    exact.append(size)
+                    left -= size
+            best = ((sum(cost[size] for size in exact) + left * decode if measured else 0.0,
+                     len(exact) + left, len(tokens), 1), None, 0, 0)
+            for top in sizes:
+                whole = len(tokens) // top
+                rest = len(tokens) - whole * top
+                fits = [size for size in sizes if size >= rest]
+                if rest > 1 and (not fits or whole * top + min(fits) > self.capacity):
+                    continue  # a rest no padded chunk may take: the exact plan
+                tail = min(fits) if rest > 1 else 0  # one last token runs on the decode parts
+                last = rest == 1  # a decode step
+                estimate = (whole * cost[top] + (cost[tail] if tail else 0.0) + (decode if last else 0.0)) if measured else 0.0
+                key = (estimate, whole + bool(tail) + last, whole * top + tail + last, -top)
+                if key < best[0]:
+                    best = (key, top, whole, tail)
+            if best[1] is not None:
+                _, top, whole, tail = best
+                for _ in range(whole):
+                    self._prefill_chunk(tokens[done:done + top], head=done + top >= len(tokens))
+                    done += top
+                    self.prefill_chunks += 1
+                if tail:
+                    self._prefill_chunk(tokens[done:], head=True, size=tail)
+                    done = len(tokens)
+                    self.prefill_chunks += 1
+                keep = len(tokens) - done  # (a last token is appended below)
         for chunk in sizes:
             while len(tokens) - keep - done >= chunk:
                 self._prefill_chunk(tokens[done:done + chunk], head=done + chunk >= len(tokens))

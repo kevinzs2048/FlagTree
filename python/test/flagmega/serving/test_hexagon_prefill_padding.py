@@ -72,3 +72,33 @@ def test_run_encodes_valid_rows_and_the_last_row():
     assert launched[-1] == 1 << 16 and int(part.views["last_row"]) == 15
     with pytest.raises(ValueError):
         part.run(torch.arange(16, dtype=torch.int32), 0, valid=17)
+
+
+# Chunk costs (s) close to the QCS9075 measurements: 320-row chunks cost a little more per row.
+COST = {320: 0.607, 288: 0.552, 256: 0.500, 224: 0.452, 192: 0.410, 160: 0.360, 128: 0.320, 96: 0.236,
+        64: 0.200, 32: 0.180, 16: 0.170, 8: 0.165, 4: 0.160, 2: 0.158}
+
+
+def _measured(capacity=8192):
+    backend = _backend(True, capacity)
+    backend.prefill_sets = {size: [] for size in COST}
+    backend.prefill_cost, backend.decode_cost = dict(COST), 0.11
+    return backend
+
+
+@pytest.mark.parametrize("length, plan", [
+    (960, [("chunk", 320, 320, False)] * 2 + [("chunk", 320, 320, True)]),
+    (2304, [("chunk", 288, 288, False)] * 7 + [("chunk", 288, 288, True)]),
+    (300, [("chunk", 300, 320, True)]),
+    (289, [("chunk", 289, 320, True)]),  # one 320-row chunk: cheaper than 288 rows and a decode step
+])
+def test_measured_costs_choose_the_plan(length, plan):
+    backend = _measured()
+    backend.prefill(list(range(length)))
+    assert backend.calls == plan
+
+
+def test_measured_costs_keep_the_exact_plan_when_it_is_cheaper():
+    backend = _measured(capacity=300)  # no padded chunk fits after 288
+    backend.prefill(list(range(300)))
+    assert backend.calls == [("chunk", 288, 288, False), ("chunk", 8, 8, False), ("chunk", 4, 4, True)]
