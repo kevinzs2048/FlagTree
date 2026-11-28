@@ -249,7 +249,44 @@ extern "C" {{
 // Launch flags (high 16 bits of the program word; bit 0: skip the next-token head).
 int ftt_hexagon_launch_flags = 0;
 int main(int argc, char **argv) {{ (void)argc; (void)argv; return 0; }}
+static int ftt_dispatch_one(const unsigned char *in, int in_len, unsigned char *out, int out_len,
+                            unsigned long long *us);
+// A chained request runs several programs of this library in one call, in order: u32 magic 0xC4A1C4A1, u32
+// segments, then per segment u32 program word, u32 argument count and its argument descriptors. The reply is
+// the first failing segment's (or the last one's) with the summed entry microseconds.
 int hexagon_forward_buffers(const unsigned char *in, int in_len, unsigned char *out, int out_len,
+                            unsigned long long *us) {{
+    unsigned magic = 0;
+    if (in_len >= 8) memcpy(&magic, in, 4);
+    if (magic != 0xC4A1C4A1u) return ftt_dispatch_one(in, in_len, out, out_len, us);
+    unsigned segments = 0;
+    memcpy(&segments, in + 4, 4);
+    int at = 8;
+    unsigned long long total = 0;
+    static unsigned char request[4 + 64 * 16];
+    for (unsigned segment = 0; segment < segments; ++segment) {{
+        unsigned word = 0, count = 0;
+        if (at + 8 > in_len) return 97;
+        memcpy(&word, in + at, 4);
+        memcpy(&count, in + at + 4, 4);
+        at += 8;
+        if (count == 0 || count > 64 || at + int(16 * count) > in_len) return 98;
+        memcpy(request, &count, 4);
+        memcpy(request + 4, in + at, 16 * count);
+        memcpy(request + 8, &word, 4);  // the program word in the first descriptor's reserved u32
+        at += int(16 * count);
+        unsigned long long segment_us = 0;
+        const int rc = ftt_dispatch_one(request, int(4 + 16 * count), out, out_len, &segment_us);
+        total += segment_us;
+        int status = 0;
+        memcpy(&status, out, 4);
+        if (rc || status) {{ *us = total; return rc; }}
+    }}
+    memcpy(out + 8, &total, 8);
+    *us = total;
+    return 0;
+}}
+static int ftt_dispatch_one(const unsigned char *in, int in_len, unsigned char *out, int out_len,
                             unsigned long long *us) {{
     unsigned program = 0;
     if (in_len >= 12) memcpy(&program, in + 8, 4);

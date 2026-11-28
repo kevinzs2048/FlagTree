@@ -36,7 +36,7 @@
 #include "remote.h"
 
 #define FMH_CDSP 3
-#define FMH_MAX_SESSIONS 8
+#define FMH_MAX_SESSIONS 16
 #define FMH_MAX_BUFFERS 256
 #define FMH_MAX_ARGUMENTS 64
 
@@ -99,10 +99,14 @@ int fmh_open(int index, const char *library, unsigned int stack_bytes, int *load
     fmh_session *s = &g_sessions[index];
     char uri[512];
     int domain = FMH_CDSP;
-    if (index == 0) {
+    /* Sessions from FLAGMEGA_HEXAGON_CDSP1_FROM on run on the second cDSP (cdsp1) of SoCs that have one. */
+    const char *cdsp1_from = getenv("FLAGMEGA_HEXAGON_CDSP1_FROM");
+    const int on_cdsp1 = cdsp1_from && *cdsp1_from && index >= atoi(cdsp1_from);
+    if (index == 0 && !on_cdsp1) {
         snprintf(uri, sizeof(uri), "%s&_dom=cdsp", hexagon_buffer_runner_URI);
     } else {
-        char name[] = "cdsp";
+        char name[8];
+        snprintf(name, sizeof(name), "%s", on_cdsp1 ? "cdsp1" : "cdsp");
         char session_name[32];
         snprintf(session_name, sizeof(session_name), "flagmega%d", index);
         remote_rpc_reserve_new_session_t reserve = {0};
@@ -264,6 +268,60 @@ int fmh_launch_program(int index, unsigned program, int count, const int *fds, c
     unsigned int x = 0, y = 0;
     int entry = -1;
     int rc = hexagon_buffer_runner_invoke_buffers(s->handle, request, 4 + 16 * count, reply, sizeof(reply),
+                                                  &kernel_us, &entry, &x, &y, &a, &b, &c);
+    double t1 = now_us();
+    for (int i = 0; i < s->buffer_count; ++i)
+        if (s->buffers[i].host) sync_buffer(s->buffers[i].fd, 0);
+    if (rc) return rc;
+    if (entry) return entry;
+    int32_t status;
+    uint64_t us;
+    memcpy(&status, reply, 4);
+    memcpy(&us, reply + 8, 8);
+    *entry_status = status;
+    *dsp_us = us;
+    *host_us = t1 - t0;
+    return 0;
+}
+
+/* Several programs of a multi-program library in one call (the library's
+ * chained request, magic 0xC4A1C4A1): segment i runs programs[i] on counts[i]
+ * arguments, taken in order from fds/offsets. One cache sync of the host
+ * buffers around the whole chain; the reply is the first failing segment's
+ * or the last one's, with the summed entry microseconds. */
+int fmh_launch_chain(int index, int segments, const unsigned *programs, const int *counts, const int *fds,
+                     const unsigned long long *offsets, int *entry_status, unsigned long long *dsp_us,
+                     double *host_us) {
+    fmh_session *s = session_at(index);
+    if (!s || segments <= 0 || segments > 16) return -1;
+    unsigned char request[8 + 16 * (8 + FMH_MAX_ARGUMENTS * 16)], reply[16];
+    uint32_t magic = 0xC4A1C4A1u, n = (uint32_t)segments;
+    memcpy(request, &magic, 4);
+    memcpy(request + 4, &n, 4);
+    int at = 8, argument = 0;
+    for (int segment = 0; segment < segments; ++segment) {
+        if (counts[segment] <= 0 || counts[segment] > FMH_MAX_ARGUMENTS) return -1;
+        uint32_t word = programs[segment], count = (uint32_t)counts[segment];
+        memcpy(request + at, &word, 4);
+        memcpy(request + at + 4, &count, 4);
+        at += 8;
+        for (int i = 0; i < counts[segment]; ++i, ++argument) {
+            int32_t fd = fds[argument];
+            uint32_t reserved = 0;
+            uint64_t offset = offsets[argument];
+            memcpy(request + at, &fd, 4);
+            memcpy(request + at + 4, &reserved, 4);
+            memcpy(request + at + 8, &offset, 8);
+            at += 16;
+        }
+    }
+    for (int i = 0; i < s->buffer_count; ++i)
+        if (s->buffers[i].host) sync_buffer(s->buffers[i].fd, 1);
+    double t0 = now_us();
+    uint64 kernel_us = 0, a = 0, b = 0, c = 0;
+    unsigned int x = 0, y = 0;
+    int entry = -1;
+    int rc = hexagon_buffer_runner_invoke_buffers(s->handle, request, at, reply, sizeof(reply),
                                                   &kernel_us, &entry, &x, &y, &a, &b, &c);
     double t1 = now_us();
     for (int i = 0; i < s->buffer_count; ++i)

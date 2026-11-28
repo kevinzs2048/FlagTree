@@ -80,7 +80,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% set ftt_rows = call.local_capacity // call.num_query_heads %}
 {% set ftt_hmx_prefill = call.local_capacity % call.num_query_heads == 0 and ftt_rows > 1 and call.context_shards == 1
       and call.query_dim_stride == call.query_lanes and call.accumulator_dim_stride == 1 and call.head_dim % 64 == 0
-      and call.num_query_heads == 4 * call.num_kv_heads %}
+      and call.num_query_heads % (4 * call.num_kv_heads) == 0 %}
 {% set ftt_online_fp16 = (call.probability_rounding | default("normalized")) == "online_fp16" %}
 {% if ftt_online_fp16 and not ftt_hmx_prefill %}
 #error "probability_rounding online_fp16 is implemented on the HMX prefill path only."

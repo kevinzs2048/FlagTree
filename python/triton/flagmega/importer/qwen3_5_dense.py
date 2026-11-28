@@ -35,6 +35,11 @@ class Qwen35DenseConfig(Qwen35LayerConfig):
     rotary_dim: int
     rope_theta: float
     layer_types: tuple[str, ...]
+    # Mixture of experts (qwen35moe; 0 experts: the dense MLP).
+    num_experts: int = 0
+    num_experts_per_tok: int = 0
+    moe_intermediate_size: int = 0
+    shared_expert_intermediate_size: int = 0
 
     @property
     def query_size(self):
@@ -64,8 +69,16 @@ class Qwen35DenseConfig(Qwen35LayerConfig):
             raise ImporterError('Dense Qwen3.5 RoPE theta and RMSNorm epsilon must be finite and positive.')
         if text.get('attention_bias', False) or text.get('hidden_act', 'silu') != 'silu':
             raise ImporterError('Dense Qwen3.5 requires bias-free projections and SiLU.')
+        experts = int(text.get('num_experts', 0) or 0)
+        moe = {}
+        if experts:
+            moe = {'num_experts': experts, 'num_experts_per_tok': _positive_int(text, 'num_experts_per_tok'),
+                   'moe_intermediate_size': _positive_int(text, 'moe_intermediate_size'),
+                   'shared_expert_intermediate_size': _positive_int(text, 'shared_expert_intermediate_size')}
+            if moe['num_experts_per_tok'] > experts:
+                raise ImporterError('Qwen3.5 MoE num_experts_per_tok exceeds num_experts.')
         return cls(**vars(base), num_attention_heads=heads, num_key_value_heads=kv_heads, head_dim=dim,
-                   rotary_dim=int(rotary), rope_theta=theta, layer_types=kinds)
+                   rotary_dim=int(rotary), rope_theta=theta, layer_types=kinds, **moe)
 
     def weight_shapes(self, kind):
         h, i = self.hidden_size, self.intermediate_size
@@ -73,6 +86,16 @@ class Qwen35DenseConfig(Qwen35LayerConfig):
             'input_layernorm.weight': (h, ), 'post_attention_layernorm.weight': (h, ), 'mlp.gate_proj.weight': (i, h),
             'mlp.up_proj.weight': (i, h), 'mlp.down_proj.weight': (h, i)
         }
+        if self.num_experts:
+            e, f, fs = self.num_experts, self.moe_intermediate_size, self.shared_expert_intermediate_size
+            for key in ('mlp.gate_proj.weight', 'mlp.up_proj.weight', 'mlp.down_proj.weight'):
+                del result[key]
+            result.update({
+                'mlp.gate.weight': (e, h), 'mlp.experts.gate_proj': (e, f, h), 'mlp.experts.up_proj': (e, f, h),
+                'mlp.experts.down_proj': (e, h, f), 'mlp.shared_expert.gate_proj.weight': (fs, h),
+                'mlp.shared_expert.up_proj.weight': (fs, h), 'mlp.shared_expert.down_proj.weight': (h, fs),
+                'mlp.shared_expert_gate.weight': (h, )
+            })
         if kind == 'linear_attention':
             result.update({
                 'linear_attn.in_proj_qkv.weight': (self.conv_dim, h), 'linear_attn.in_proj_z.weight':
@@ -265,7 +288,29 @@ class Qwen35DenseImporter:
                                       name=name + '_attention_residual')
                 normalized = normalize(residual, weights['post_attention_layernorm.weight'], name + '_post_norm')
                 gate_key, up_key = 'mlp.gate_proj.weight', 'mlp.up_proj.weight'
-                if infos[gate_key].quant_type is not None and infos[up_key].quant_type is not None:
+                if c.num_experts:
+                    # The shared expert (a native SwiGLU projection), then the routed experts with the router,
+                    # top-k and the sigmoid-gated shared expert inside F.nn.routed_experts.
+                    gate_key, up_key = 'mlp.shared_expert.gate_proj.weight', 'mlp.shared_expert.up_proj.weight'
+                    scale = F.builtin.splat_const(tensor_type(
+                        'float32', ((c.shared_expert_intermediate_size + 127) // 128, (c.hidden_size + 127) // 128)), 1.0)
+                    shared = F.nn.matmul_glu(normalized, weights[gate_key], weights[up_key], scale, scale,
+                                             activation='silu', weight_block_n=128, weight_block_k=128,
+                                             gate_weight_encoding=infos[gate_key].quant_type,
+                                             up_weight_encoding=infos[up_key].quant_type, **quantization,
+                                             name=name + '_shared_gate_up')
+                    shared = self.project(shared, weights, infos, 'mlp.shared_expert.down_proj.weight',
+                                          name=name + '_shared_down')
+                    mlp = F.nn.routed_experts(
+                        normalized, weights['mlp.gate.weight'], weights['mlp.experts.gate_proj'],
+                        weights['mlp.experts.up_proj'], weights['mlp.experts.down_proj'], shared,
+                        weights['mlp.shared_expert_gate.weight'], top_k=c.num_experts_per_tok,
+                        intermediate_size=c.moe_intermediate_size,
+                        gate_encoding=infos['mlp.experts.gate_proj'].quant_type,
+                        up_encoding=infos['mlp.experts.up_proj'].quant_type,
+                        down_encoding=infos['mlp.experts.down_proj'].quant_type,
+                        activation_quantization=numerics.gate_quantization, name=name + "_routed_experts")
+                elif infos[gate_key].quant_type is not None and infos[up_key].quant_type is not None:
                     scale = F.builtin.splat_const(
                         tensor_type('float32', ((c.intermediate_size + 127) // 128, (c.hidden_size + 127) // 128)), 1.0)
                     mlp = F.nn.matmul_glu(normalized, weights[gate_key], weights[up_key], scale, scale,
@@ -277,7 +322,8 @@ class Qwen35DenseImporter:
                     gate = self.project(normalized, weights, infos, gate_key, name=name + '_mlp_gate')
                     up = self.project(normalized, weights, infos, up_key, name=name + '_mlp_up')
                     mlp = F.math.mul(F.math.mul(gate, F.math.sigmoid(gate)), up)
-                mlp = self.project(mlp, weights, infos, 'mlp.down_proj.weight', name=name + '_mlp_down')
+                if not c.num_experts:
+                    mlp = self.project(mlp, weights, infos, 'mlp.down_proj.weight', name=name + '_mlp_down')
                 output = F.math.add(residual, cast(mlp, numerics.hidden, name + '_mlp_hidden'), name=name + '_output')
                 self.function(name, params, (output, updated),
                               attrs={'calling_convention': 'device', 'noinline': True, 'reusable': True})

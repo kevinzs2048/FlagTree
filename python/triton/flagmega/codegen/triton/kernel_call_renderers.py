@@ -7475,6 +7475,36 @@ def _dsa_paged_attention_call(raw) -> dict[str, object]:
     }
 
 
+def _routed_experts_call(raw) -> dict[str, object]:
+    """Pointers, row offsets and the static geometry of nn.routed_experts (dense local buffers only)."""
+    names = ("value", "router_weight", "gate_weight", "up_weight", "down_weight", "shared", "shared_gate_weight")
+    bindings = {name: _buffer(raw, "inputs", name) for name in names}
+    result = _buffer(raw, "outputs", "result")
+    for name, binding in (*bindings.items(), ("result", result)):
+        abi = binding["abi"]
+        if int(abi.get("scalar_lane_count", 1)) != 1 or \
+                _static_shape(abi, "local_capacity_shape") != _static_shape(abi, "logical_shape"):
+            raise CodegenError(f"routed_experts requires an unsplit scalar {name} buffer.")
+    value_abi = bindings["value"]["abi"]
+    tokens, hidden = _static_shape(value_abi, "logical_shape")
+    experts = _static_shape(bindings["router_weight"]["abi"], "logical_shape")[0]
+    attrs = raw["semantic_attrs"]
+    return {
+        "pointers": {name: _pointer(binding) for name, binding in bindings.items()},
+        "result": _pointer(result),
+        "tokens": tokens,
+        "hidden": hidden,
+        "experts": experts,
+        "top_k": int(attrs["top_k"]),
+        "intermediate": int(attrs["intermediate_size"]),
+        "encodings": {name: attrs[name + "_encoding"] for name in ("gate", "up", "down")},
+        "normalize": bool(attrs["normalize"]),
+        "value_row": emit_local_scalar_offset(value_abi, ("ftt_token", "0")),
+        "shared_row": emit_local_scalar_offset(bindings["shared"]["abi"], ("ftt_token", "0")),
+        "result_row": emit_local_scalar_offset(result["abi"], ("ftt_token", "0")),
+    }
+
+
 def _greedy_sample_call(raw) -> dict[str, object]:
     logits = _buffer(raw, "inputs", "logits")
     result = _buffer(raw, "outputs", "result")
@@ -8798,6 +8828,7 @@ _FAMILY_ENCODERS = {
     "partitioned_linear": partitioned_linear_call,
     "partitioned_block_scaled_linear": partitioned_block_scaled_linear_call,
     "greedy_sample": _greedy_sample_call,
+    "routed_experts": _routed_experts_call,
 }
 
 __all__ = ["prepare_kernel_calls"]

@@ -62,11 +62,14 @@ def _local_type(value_type):
 class HexagonPart:
     """One artifact in one cDSP session: its states, results and pools in dmabuf."""
 
-    def __init__(self, index, artifact, library, shared_states=None, program=0):
+    def __init__(self, index, artifact, library, shared_states=None, program=0, session=None):
         """``shared_states``: another part over the same layers whose state
         buffers, rdata buffer (when this artifact's rdata is a byte prefix of
         its) and session this part uses: ``program`` of that part's
-        multi-program library."""
+        multi-program library. ``session``: an open session (another part's)
+        whose library holds this part as ``program``, with this part's own
+        states and rdata (several layer ranges in one cDSP process, each rdata
+        its own mapping)."""
         import torch
         from triton.flagmega.artifacts import load_artifact
         from triton.flagmega.ir import RefType
@@ -126,8 +129,11 @@ class HexagonPart:
         self._initial = {} if shared_states is not None else {name: host[name].clone() for name in state_names}
         self.program = program
         self._prefix_rdata = set()  # rdata digests verified as a prefix of this part's
-        self._owns_session = shared_states is None
-        self.session = HexagonSession(library, session=index) if shared_states is None else shared_states.session
+        self._owns_session = shared_states is None and session is None
+        if session is not None and shared_states is not None:
+            raise ValueError("A part takes either shared_states or a session, not both.")
+        self.session = (session if session is not None else
+                        HexagonSession(library, session=index) if shared_states is None else shared_states.session)
         shared_rdata = None
         if shared_states is not None and "rdata" in pools and "rdata" in shared_states._signature:
             owner = shared_states.views["rdata"]

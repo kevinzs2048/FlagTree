@@ -37,6 +37,19 @@ struct attention_geometry {
         return cache + ((((physical * Layers + layer) * 2) * BlockSize + token % BlockSize) * KvHeads + kv_head)
                            * HeadDim;
     }
+
+    // L2 prefetch of the key (value: + value_offset) rows of tokens [token, token + count) within token's block:
+    // one 2-D box of HeadDim FP16 per row at the cache's row stride. The rows are latency-bound DDR reads
+    // otherwise (one row per token, a kilobyte apart).
+    static void prefetch(const _Float16 *cache, const int *block_table, int64_t layer, int64_t kv_head, int64_t token,
+                         int64_t count, int64_t offset) {
+        const int64_t in_block = BlockSize - token % BlockSize;
+        const int64_t rows = count < in_block ? count : in_block;
+        if (rows <= 0) return;
+        const uint64_t stride = uint64_t(KvHeads) * HeadDim * 2, width = uint64_t(HeadDim) * 2;
+        Q6_l2fetch_AP(const_cast<_Float16 *>(key(cache, block_table, layer, kv_head, token) + offset),
+                      (stride << 32) | (width << 16) | uint64_t(rows));
+    }
 };
 
 // True when the call's buffers are the FP32 query/partials and FP16 cache this
@@ -76,7 +89,12 @@ inline bool attention_partial_head(QueryAt query_at, const KV *cache_any, const 
             }
         float scores[MaxContext] __attribute__((aligned(128)));
         float maximum = -__builtin_inff();
+        constexpr int64_t ahead = 32;  // tokens prefetched per step, one step ahead
+        geometry::prefetch(cache, block_table, layer, kv_head, begin, end - begin < 2 * ahead ? end - begin : 2 * ahead, 0);
         for (int64_t token = begin; token < end; ++token) {
+            if ((token - begin) % ahead == 0 && token + 2 * ahead <= end + ahead)
+                geometry::prefetch(cache, block_table, layer, kv_head, token + ahead,
+                                   end - token - ahead < ahead ? end - token - ahead : ahead, 0);
             const auto *key = reinterpret_cast<const HVX_UVector *>(
                 geometry::key(cache, block_table, layer, kv_head, token));
             HVX_Vector dot = Q6_V_vzero();
@@ -92,7 +110,12 @@ inline bool attention_partial_head(QueryAt query_at, const KV *cache_any, const 
         float sum = 0.0f;
         HVX_Vector value_even[vectors], value_odd[vectors];
         for (int j = 0; j < vectors; ++j) value_even[j] = value_odd[j] = Q6_V_vzero();
+        geometry::prefetch(cache, block_table, layer, kv_head, begin, end - begin < 2 * ahead ? end - begin : 2 * ahead,
+                           geometry::value_offset);
         for (int64_t token = begin; token < end; ++token) {
+            if ((token - begin) % ahead == 0 && token + 2 * ahead <= end + ahead)
+                geometry::prefetch(cache, block_table, layer, kv_head, token + ahead,
+                                   end - token - ahead < ahead ? end - token - ahead : ahead, geometry::value_offset);
             const float probability = ::ftt::exp(scores[token - begin] - maximum);
             sum += probability;
             const HVX_Vector p = hvx_splat_sf(probability);

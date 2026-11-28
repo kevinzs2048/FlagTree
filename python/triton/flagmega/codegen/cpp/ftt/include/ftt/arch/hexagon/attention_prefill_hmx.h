@@ -7,7 +7,8 @@
 // I8 experiment kernel (q35_attn_hmx.c) in FlagMega's buffers.
 //
 // Per KV head and group of 32 tokens, the rows R = 4 t + h are the group's
-// tokens times the KV head's query heads (HeadsPerKv = 4). Per block of 256
+// tokens times four of the KV head's query heads (HEADS_PER_KV = 4 per pass;
+// a KV head of 8, 12, ... query heads takes 2, 3, ... passes). Per block of 256
 // keys: S = Q K^T on HMX (FP16 operands and accumulator), the online softmax
 // in FP32 on HVX (causal: row t sees the keys up to position + t), P back in
 // FP16 and O = diag(correction) O + P V on HMX, O kept in FP32. The result is
@@ -210,7 +211,7 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
                                   int64_t kv_heads, float scale) {
     using namespace attention_prefill;
     constexpr unsigned DT = HeadDim / 32;
-    if (HeadDim % 64 || tokens < 1 || q_heads != kv_heads * HEADS_PER_KV) return false;  // a partial last group padded
+    if (HeadDim % 64 || tokens < 1 || q_heads % (kv_heads * HEADS_PER_KV)) return false;  // a partial last group padded
     const uint32_t config = (hexkl_micro_hmx_config_size() + 2047u) & ~2047u;
     // [accumulator][config][K NKT x DT][V DT x NKT] then per group of the set:
     // [Q 4 x DT][S 4 x NKT][PV 4 x DT][O FP32][m, l, correction]. A set of query
@@ -259,11 +260,13 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
         const int64_t hi = position + g * GROUP + GROUP;
         return hi > kvlen ? kvlen : hi;
     };
-    for (int64_t kh = 0; kh < kv_heads; ++kh) {
+    // Pass vh: query heads 4 vh .. 4 vh + 3, all of KV head kh (q_heads / kv_heads query heads per KV head).
+    for (int64_t vh = 0; vh < q_heads / HEADS_PER_KV; ++vh) {
+        const int64_t kh = vh / (q_heads / kv_heads / HEADS_PER_KV);
         auto row_of = [&](int64_t token) { return key_row(kh, token); };
         for (int64_t g0 = 0; g0 < groups; g0 += set) {
             const int64_t g1 = g0 + set < groups ? g0 + set : groups, count = g1 - g0;
-            // Q tiles (row R = 4 t + h: token t0 + t, head 4 kh + h) and the running state.
+            // Q tiles (row R = 4 t + h: token t0 + t, head 4 vh + h) and the running state.
             parallel_for(count, [&](int64_t begin, int64_t end) {
                 for (int64_t gi = begin; gi < end; ++gi) {
                     const int64_t t0 = (g0 + gi) * GROUP;
@@ -275,7 +278,7 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
                                 const unsigned R0 = r * 32 + 2 * p, R1 = R0 + 1;
                                 auto row = [&](unsigned R) -> HVX_Vector {  // rows past the chunk: zero (not written back)
                                     if (t0 + R / 4 >= tokens) return Q6_V_vzero();
-                                    return *reinterpret_cast<const HVX_UVector *>(query_at((t0 + R / 4) * q_heads + kh * 4 + R % 4) + d * 32);
+                                    return *reinterpret_cast<const HVX_UVector *>(query_at((t0 + R / 4) * q_heads + vh * 4 + R % 4) + d * 32);
                                 };
                                 tile[p] = Q6_Vhf_vcvt_VsfVsf(row(R0), row(R1));
                             }
@@ -632,7 +635,7 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
                         for (unsigned q = 0; q < 32; ++q) {
                             const unsigned R = r * 32 + q;
                             if (t0 + R / 4 >= tokens) continue;
-                            const int64_t state = (t0 + R / 4) * q_heads + kh * 4 + R % 4;
+                            const int64_t state = (t0 + R / 4) * q_heads + vh * 4 + R % 4;
                             // the FP16 form keeps the maximum in base 2: back to natural units
                             *max_at(state) = SoftmaxF16 ? lane0(mv[R]) * 0.693147180559945f : lane0(mv[R]);
                             *sum_at(state) = lane0(lv[R]);

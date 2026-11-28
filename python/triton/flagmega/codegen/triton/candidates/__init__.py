@@ -50,6 +50,7 @@ from .simple import (
     EmbeddingCandidateProvider,
     GdnCandidateProvider,
     GreedySampleCandidateProvider,
+    RoutedExpertsCandidateProvider,
     MatmulGluCandidateProvider,
     RmsNormCandidateProvider,
 )
@@ -80,6 +81,7 @@ def default_triton_candidate_registry() -> TritonCandidateProviderRegistry:
             SplitKDenseGluCandidateProvider(),
             EmbeddingCandidateProvider(),
             GreedySampleCandidateProvider(),
+            RoutedExpertsCandidateProvider(),
             RmsNormCandidateProvider(),
             NormStatsCandidateProvider(),
             NormApplyCandidateProvider(),
@@ -122,6 +124,7 @@ __all__ = [
     "EmbeddingCandidateProvider",
     "GdnCandidateProvider",
     "GreedySampleCandidateProvider",
+    "RoutedExpertsCandidateProvider",
     "MatmulGluCandidateProvider",
     "MhcCandidateProvider",
     "GatedNormApplyCandidateProvider",

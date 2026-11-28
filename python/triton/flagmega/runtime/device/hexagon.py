@@ -73,6 +73,11 @@ def _host_library(path: str | None):
                                             ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_double))
         host.fmh_set_host_access.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
         host.fmh_import.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t)
+        if hasattr(host, "fmh_launch_chain"):  # host libraries with chained launches
+            host.fmh_launch_chain.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_uint),
+                                              ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                                              ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_int),
+                                              ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_double))
         _HOST = host
     return _HOST
 
@@ -154,6 +159,23 @@ class HexagonSession:
                                                ctypes.byref(dsp_us), ctypes.byref(host_us))
         if status:
             raise RuntimeContractError(f"Hexagon launch failed with transport status {status}.")
+        return entry.value, int(dsp_us.value), float(host_us.value)
+
+    def launch_chain(self, segments) -> tuple[int, int, float]:
+        """Run several programs of a multi-program library in one call: ``segments``
+        is a list of (arguments, program word); returns (entry status, summed DSP
+        microseconds, host microseconds)."""
+        segments = list(segments)
+        flat = [argument for arguments, _ in segments for argument in arguments]
+        programs = (ctypes.c_uint * len(segments))(*(int(word) for _, word in segments))
+        counts = (ctypes.c_int * len(segments))(*(len(arguments) for arguments, _ in segments))
+        fds = (ctypes.c_int * len(flat))(*(-1 if buffer is None else buffer.fd for buffer, _ in flat))
+        offsets = (ctypes.c_ulonglong * len(flat))(*(int(offset) for _, offset in flat))
+        entry, dsp_us, host_us = ctypes.c_int(-1), ctypes.c_ulonglong(0), ctypes.c_double(0)
+        status = self._host.fmh_launch_chain(self.index, len(segments), programs, counts, fds, offsets,
+                                             ctypes.byref(entry), ctypes.byref(dsp_us), ctypes.byref(host_us))
+        if status:
+            raise RuntimeContractError(f"Hexagon chained launch failed with transport status {status}.")
         return entry.value, int(dsp_us.value), float(host_us.value)
 
     def close(self) -> None:

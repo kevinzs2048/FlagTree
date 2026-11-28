@@ -56,6 +56,7 @@ from triton.flagmega.ir.ops.nn.gdn_convolution import GatedDeltaNetConvolution
 from triton.flagmega.ir.ops.nn.gdn_recurrent_core import GatedDeltaNetRecurrentCore
 from triton.flagmega.ir.ops.nn.gdn_state_slice import GatedDeltaNetStateSlice
 from triton.flagmega.ir.ops.nn.greedy_sample import GreedySample
+from triton.flagmega.ir.ops.nn.routed_experts import RoutedExperts
 from triton.flagmega.ir.ops.nn.kda import KdaConvolution, KdaRecurrentCore
 from triton.flagmega.ir.ops.nn.kda_gated_recurrent_core import KdaGatedRecurrentCore
 from triton.flagmega.ir.ops.nn.kda_gated_step import KdaGatedStep
@@ -975,6 +976,36 @@ class _nn:
             name=name,
             metadata=metadata,
         )
+
+    @staticmethod
+    @_op_function(RoutedExperts)
+    def routed_experts(
+        value: Node,
+        router_weight: Node,
+        gate_weight: Node,
+        up_weight: Node,
+        down_weight: Node,
+        shared: Node,
+        shared_gate_weight: Node,
+        *,
+        top_k: int,
+        intermediate_size: int,
+        gate_encoding: str,
+        up_encoding: str,
+        down_encoding: str,
+        activation_quantization: str | None = None,
+        normalize: bool = True,
+        name: str | None = None,
+        metadata: Metadata = None,
+    ) -> Node:
+        """Top-k routed SwiGLU experts over native GGUF expert stacks (FP32 result)."""
+
+        return RoutedExperts.construct(value, router_weight, gate_weight, up_weight, down_weight, shared,
+                                       shared_gate_weight, top_k=top_k,
+                                       intermediate_size=intermediate_size, gate_encoding=gate_encoding,
+                                       up_encoding=up_encoding, down_encoding=down_encoding,
+                                       activation_quantization=activation_quantization, normalize=normalize,
+                                       name=name, metadata=metadata)
 
     @staticmethod
     @_op_function(GreedySample)

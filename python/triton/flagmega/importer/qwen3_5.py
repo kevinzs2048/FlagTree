@@ -378,7 +378,8 @@ class Qwen35Layer0Importer:
     def _parse_config(config: Mapping[str, Any]) -> Qwen35LayerConfig:
         model_type = str(config.get("model_type", ""))
         architectures = tuple(str(value) for value in config.get("architectures", ()))
-        if model_type != "qwen3_5" and "Qwen3_5ForConditionalGeneration" not in architectures:
+        if model_type not in ("qwen3_5", "qwen3_5_moe") and not {"Qwen3_5ForConditionalGeneration",
+                                                                 "Qwen3_5MoeForConditionalGeneration"} & set(architectures):
             raise ImporterError(
                 f"Expected Qwen3.5/Qwen3.8 config, got model_type={model_type!r}, architectures={architectures}.")
         text_config_value = config.get("text_config")

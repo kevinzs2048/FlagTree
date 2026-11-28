@@ -453,6 +453,29 @@ inline void quantize_int16_block32_hvx(const float *source, int16_t *codes, floa
     quantize_int16_block32_hvx_range(source, codes, scales, 0, K);
 }
 
+template <int64_t K, class T>
+inline void quantize_int16_block32(const T *source, int16_t *codes, float *scales) {
+    if constexpr (std::is_same_v<std::remove_cv_t<T>, float> && K % 64 == 0) {
+        quantize_int16_block32_hvx<K>(source, codes, scales);
+        return;
+    }
+    for (int64_t base = 0; base < K; base += 32) {
+        float amax = 0.0f;
+        for (int lane = 0; lane < 32; ++lane) {
+            const float magnitude = __builtin_fabsf(::ftt::to_float(source[base + lane]));
+            amax = magnitude > amax ? magnitude : amax;
+        }
+        const float scale = amax / 32767.0f;
+        const float inverse = scale > 0.0f ? 1.0f / scale : 0.0f;
+        for (int lane = 0; lane < 32; ++lane) {
+            float code = __builtin_rintf(::ftt::to_float(source[base + lane]) * inverse);
+            code = code > 32767.0f ? 32767.0f : (code < -32767.0f ? -32767.0f : code);
+            codes[base + lane] = static_cast<int16_t>(code);
+        }
+        scales[base / 32] = scale;
+    }
+}
+
 // quantize_int16_block32 of a decode activation on the pool (its blocks split over the parts: the same
 // codes and scales) and, with `sums`, scale * sum of codes per block. Called outside pool jobs only (as
 // the matrix-vector products that use it).
@@ -478,28 +501,6 @@ inline void quantize_int16_block32_pool(const T *source, int16_t *codes, float *
     }
 }
 
-template <int64_t K, class T>
-inline void quantize_int16_block32(const T *source, int16_t *codes, float *scales) {
-    if constexpr (std::is_same_v<std::remove_cv_t<T>, float> && K % 64 == 0) {
-        quantize_int16_block32_hvx<K>(source, codes, scales);
-        return;
-    }
-    for (int64_t base = 0; base < K; base += 32) {
-        float amax = 0.0f;
-        for (int lane = 0; lane < 32; ++lane) {
-            const float magnitude = __builtin_fabsf(::ftt::to_float(source[base + lane]));
-            amax = magnitude > amax ? magnitude : amax;
-        }
-        const float scale = amax / 32767.0f;
-        const float inverse = scale > 0.0f ? 1.0f / scale : 0.0f;
-        for (int lane = 0; lane < 32; ++lane) {
-            float code = __builtin_rintf(::ftt::to_float(source[base + lane]) * inverse);
-            code = code > 32767.0f ? 32767.0f : (code < -32767.0f ? -32767.0f : code);
-            codes[base + lane] = static_cast<int16_t>(code);
-        }
-        scales[base / 32] = scale;
-    }
-}
 
 // out[n] = row n . source for the rows of one kernel call, on HVX, when its
 // rows are a dense prefix [0, rows) of the call's capacity, laid out as one
