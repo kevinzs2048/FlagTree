@@ -1,0 +1,25 @@
+=== topk_softmax (k=8); strongC = fastest of vllm_hip, strong_w1, strong_w2, strong_dpp
+E=128 T=     1 | vllm    5.49 strong_dpp    3.44 gems    4.47 cpy    2.57 | cpy/strongC 134.0% cpy/gems 174.2%
+E=128 T=    16 | vllm    5.63 strong_dpp    3.45 gems    4.49 cpy    2.57 | cpy/strongC 134.1% cpy/gems 174.6%
+E=128 T=   128 | vllm    5.95 strong_dpp    3.54 gems    4.57 cpy    2.69 | cpy/strongC 131.8% cpy/gems 170.1%
+E=128 T=   512 | vllm    9.40 strong_dpp    4.16 gems    5.41 cpy    3.89 | cpy/strongC 106.9% cpy/gems 138.9%
+E=128 T=  2048 | vllm   20.34 strong_dpp   10.45 gems   10.31 cpy   10.36 | cpy/strongC 100.8% cpy/gems  99.5%
+E=128 T=  8192 | vllm   73.25 strong_dpp   34.90 gems   38.87 cpy   33.96 | cpy/strongC 102.8% cpy/gems 114.5%
+E=128 T= 32768 | vllm  258.47 strong_dpp  142.81 gems  148.58 cpy  130.73 | cpy/strongC 109.2% cpy/gems 113.7%
+E=256 T=     1 | vllm    5.61 strong_dpp    3.63 gems    3.40 cpy    2.80 | cpy/strongC 129.8% cpy/gems 121.3%
+E=256 T=    16 | vllm    5.76 strong_dpp    3.64 gems    3.40 cpy    2.80 | cpy/strongC 130.3% cpy/gems 121.5%
+E=256 T=   128 | vllm    6.08 strong_dpp    3.74 gems    3.55 cpy    2.95 | cpy/strongC 126.5% cpy/gems 120.3%
+E=256 T=   512 | vllm    9.57 strong_dpp    4.60 gems    5.06 cpy    4.63 | cpy/strongC  99.2% cpy/gems 109.3%
+E=256 T=  2048 | vllm   23.07 strong_dpp   12.81 gems   15.70 cpy   13.71 | cpy/strongC  93.5% cpy/gems 114.5%
+E=256 T=  8192 | vllm   80.38 strong_dpp   45.76 gems   55.08 cpy   44.34 | cpy/strongC 103.2% cpy/gems 124.2%
+E=256 T= 32768 | vllm  303.54 strong_dpp  186.14 gems  221.25 cpy  176.67 | cpy/strongC 105.4% cpy/gems 125.2%
+-- mode 1: incorrect=[] cpy/strongC min 93.5% med 109.2% max 134.1%
+-- mode 0: incorrect=[] cpy/strongC min 93.2% med 109.8% max 134.2%
+=== cumsum fp32 (rel err vs fp64 < 2e-6); strongC = fastest of torch (rocPRIM/ATen) and strong (2-pass hipcub)
+1x151936    | torch     5.75 strong     5.66 gems     7.66 cpy2pass     7.03 cpy_lookback     7.20 | best CPY/strongC  80.5%  (best CPY   173 GB/s)
+4x151936    | torch   202.63 strong    11.77 gems    14.23 cpy2pass    15.48 cpy_lookback    14.45 | best CPY/strongC  81.5%  (best CPY   337 GB/s)
+16x151936   | torch   204.86 strong    35.18 gems    38.33 cpy2pass    44.43 cpy_lookback    40.26 | best CPY/strongC  87.4%  (best CPY   483 GB/s)
+64x151936   | torch   419.41 strong   531.05 gems   554.21 cpy2pass   570.89 cpy_lookback   371.69 | best CPY/strongC 112.8%  (best CPY   209 GB/s)
+1x16777216  | torch   630.09 strong   903.94 gems   934.88 cpy2pass   985.53 cpy_lookback   696.82 | best CPY/strongC  90.4%  (best CPY   193 GB/s)
+-- mode 1: incorrect=[] bestCPY/strongC min 80.5% med 87.4% max 112.8%
+-- mode 0: incorrect=[] bestCPY/strongC min 80.3% med 86.3% max 112.7%

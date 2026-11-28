@@ -119,7 +119,7 @@ __device__ __forceinline__ void scatter4(int32_t* cursor, int32_t* sorted_ids, i
 // range [lo, hi): vector body (lo, hi multiples of 4 except the numel tail) + scalar tail
 #define FOR_IDS(lo, hi, BODY4, BODY1)                                              \
   {                                                                                \
-    const int vhi = (hi) & ~3;                                                     \
+    const int vhi = max((lo), (hi) & ~3); /* empty WG (hi <= lo): no tail work */ \
     for (int i = (lo) + 4 * tid; i < vhi; i += 4 * blockDim.x) {                   \
       int4 v = *reinterpret_cast<const int4*>(topk + i);                           \
       BODY4;                                                                       \

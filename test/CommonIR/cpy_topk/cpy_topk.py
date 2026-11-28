@@ -20,11 +20,10 @@ import triton.experimental.tle.language as tle
 
 def _args_type(bits_ctype, name):
     fields = [
-        ("x", C.POINTER(bits_ctype)),  # input bits [rows, stride]
+        # static per-shape part of the call (C API shape: topk(x, out_v, out_i, &args));
+        # x and the outputs change every call and are plain kernel arguments
         ("cand_key", C.POINTER(bits_ctype)),  # [rows, chunks*K] keys
         ("cand_idx", C.POINTER(C.c_int32)),  # [rows, chunks*K]
-        ("out_v", C.POINTER(bits_ctype)),  # [rows, K] value bits
-        ("out_i", C.POINTER(C.c_int64)),  # [rows, K]
         ("n_cols", C.c_int32),
         ("stride", C.c_int32),
         ("k", C.c_int32),
@@ -38,10 +37,13 @@ TopkArgs16 = _args_type(C.c_uint16, "TopkArgs16")
 
 
 @triton.jit
-def _to_key(b, NBITS: tl.constexpr):
+def _to_key(b, NBITS: tl.constexpr, INF: tl.constexpr):
+    """Order-preserving key of float bits; every NaN (either sign) maps to the
+    largest key, matching torch.topk, which ranks NaN above +inf."""
     top = tl.full(b.shape, 1 << (NBITS - 1), b.dtype)
     full = tl.full(b.shape, (1 << NBITS) - 1, b.dtype)
-    return b ^ tl.where((b & top) != 0, full, top)
+    key = b ^ tl.where((b & top) != 0, full, top)
+    return tl.where((b & (full ^ top)) > INF, full, key)
 
 
 @triton.jit
@@ -113,9 +115,8 @@ def _radix_select(key, K: tl.constexpr, RADIX_BITS: tl.constexpr, NBITS: tl.cons
 
 
 @triton.jit
-def cpy_topk_stage1(args, K: tl.constexpr, CHUNK: tl.constexpr, RADIX_BITS: tl.constexpr, HIST: tl.constexpr,
-                    PLACE: tl.constexpr = 0):
-    x = args.x
+def cpy_topk_stage1(args, x, K: tl.constexpr, CHUNK: tl.constexpr, RADIX_BITS: tl.constexpr, HIST: tl.constexpr,
+                    INF: tl.constexpr, PLACE: tl.constexpr = 0):
     cand_key = args.cand_key
     cand_idx = args.cand_idx
     n_cols = args.n_cols
@@ -127,7 +128,7 @@ def cpy_topk_stage1(args, K: tl.constexpr, CHUNK: tl.constexpr, RADIX_BITS: tl.c
     offs = c * CHUNK + tl.arange(0, CHUNK)
     valid = offs < n_cols
     bits = tl.load(x + row.to(tl.int64) * stride + offs, mask=valid, other=0)
-    key = tl.where(valid, _to_key(bits, NBITS), tl.zeros_like(bits))  # padding sorts below everything
+    key = tl.where(valid, _to_key(bits, NBITS, INF), tl.zeros_like(bits))  # padding sorts below everything
 
     p, keep = _radix_select(key, K, RADIX_BITS, NBITS, HIST, PLACE)
     base = (row * n_chunks + c) * K
@@ -136,11 +137,11 @@ def cpy_topk_stage1(args, K: tl.constexpr, CHUNK: tl.constexpr, RADIX_BITS: tl.c
 
 
 @triton.jit
-def cpy_topk_stage1_stream(args, K: tl.constexpr, CHUNK: tl.constexpr, SUB: tl.constexpr, RADIX_BITS: tl.constexpr):
+def cpy_topk_stage1_stream(args, x, K: tl.constexpr, CHUNK: tl.constexpr, SUB: tl.constexpr, RADIX_BITS: tl.constexpr,
+                           INF: tl.constexpr):
     """Stage 1 with the chunk streamed in SUB-element tiles every pass (L2-resident
     after the first pass) instead of held in registers: small register footprint,
     higher occupancy. Same radix select; output slots from LDS counters."""
-    x = args.x
     cand_key = args.cand_key
     cand_idx = args.cand_idx
     n_cols = args.n_cols
@@ -166,7 +167,7 @@ def cpy_topk_stage1_stream(args, K: tl.constexpr, CHUNK: tl.constexpr, SUB: tl.c
         for t in tl.static_range(0, CHUNK, SUB):
             o = lo + t + so
             v = o < n_cols
-            key = tl.where(v, _to_key(tl.load(xr + o, mask=v, other=0), NBITS), 0).to(utype)
+            key = tl.where(v, _to_key(tl.load(xr + o, mask=v, other=0), NBITS, INF), 0).to(utype)
             match = (key & dmask) == desired
             digit = ((key >> pos) & (RADIX - 1)).to(tl.int32)
             tl.atomic_add(tle.gpu.local_ptr(hist, (digit, )), one, mask=match, sem="relaxed", scope="cta")
@@ -184,7 +185,7 @@ def cpy_topk_stage1_stream(args, K: tl.constexpr, CHUNK: tl.constexpr, SUB: tl.c
     for t in tl.static_range(0, CHUNK, SUB):
         o = lo + t + so
         v = o < n_cols
-        key = tl.where(v, _to_key(tl.load(xr + o, mask=v, other=0), NBITS), 0).to(utype)
+        key = tl.where(v, _to_key(tl.load(xr + o, mask=v, other=0), NBITS, INF), 0).to(utype)
         gt = key > desired
         eq = key == desired
         r_gt = tl.atomic_add(tle.gpu.local_ptr(ctr, (zero_i, )), one, mask=gt, sem="relaxed", scope="cta")
@@ -196,12 +197,10 @@ def cpy_topk_stage1_stream(args, K: tl.constexpr, CHUNK: tl.constexpr, SUB: tl.c
 
 
 @triton.jit
-def cpy_topk_stage2(args, K: tl.constexpr, P: tl.constexpr, K_PAD: tl.constexpr, RADIX_BITS: tl.constexpr,
-                    HIST: tl.constexpr, PLACE: tl.constexpr = 0):
+def cpy_topk_stage2(args, out_v, out_i, K: tl.constexpr, P: tl.constexpr, K_PAD: tl.constexpr,
+                    RADIX_BITS: tl.constexpr, HIST: tl.constexpr, PLACE: tl.constexpr = 0):
     cand_key = args.cand_key
     cand_idx = args.cand_idx
-    out_v = args.out_v
-    out_i = args.out_i
     n_chunks = args.n_chunks
     row = tl.program_id(0)
     NBITS: tl.constexpr = cand_key.dtype.element_ty.primitive_bitwidth
@@ -230,6 +229,8 @@ CFG = {"chunk32": 2048, "chunk16": 2048, "radix_bits": 8, "nw1": 2, "nw1_few": 8
        "stage2": 1, "place": 1, "place2": 1}
 CFG.update(_json.loads(_os.environ.get("CPY_TOPK_CFG", "{}")))
 _cache = {}
+_INF = {torch.float32: 0x7F800000, torch.bfloat16: 0x7F80, torch.float16: 0x7C00}
+_UINT = {4: torch.uint32, 2: torch.uint16}
 
 
 def _p(t, ct):
@@ -237,36 +238,42 @@ def _p(t, ct):
 
 
 def topk_cpy(x, k):
-    assert x.ndim == 2 and x.stride(1) == 1
+    """Sorted descending top-k over the last dim of a 2-D fp32/bf16/fp16 tensor."""
+    assert x.ndim == 2 and x.stride(1) == 1 and x.dtype in _INF
     rows, n = x.shape
+    if not 0 < k <= n:
+        raise RuntimeError(f"selected index k out of range (k={k}, n={n})")
     nbits = x.element_size() * 8
     chunk = CFG["chunk32"] if nbits == 32 else CFG["chunk16"]
+    if k > chunk:
+        raise NotImplementedError(f"k={k} > chunk={chunk}")
     n_chunks = triton.cdiv(n, chunk)
-    key = (x.data_ptr(), rows, n, x.stride(0), k, x.dtype)
+    P = triton.next_power_of_2(n_chunks * k)
+    if P > 16384:
+        raise NotImplementedError(f"{n_chunks} chunks x k={k} candidates exceed one stage-2 workgroup")
+    key = (rows, n, x.stride(0), k, x.dtype)
     st = _cache.get(key)
-    if st is None:
+    if st is None:  # per-shape scratch + descriptor; never holds x or outputs
         bct = C.c_uint32 if nbits == 32 else C.c_uint16
-        udt = torch.int32 if nbits == 32 else torch.int16
-        cand_key = torch.empty(rows * n_chunks * k, dtype=udt, device=x.device)
+        cand_key = torch.empty(rows * n_chunks * k, dtype=_UINT[x.element_size()], device=x.device)
         cand_idx = torch.empty(rows * n_chunks * k, dtype=torch.int32, device=x.device)
-        out_v = torch.empty(rows, k, dtype=x.dtype, device=x.device)
-        out_i = torch.empty(rows, k, dtype=torch.int64, device=x.device)
         A = TopkArgs32 if nbits == 32 else TopkArgs16
-        raw = A(
-            _p(x, bct), _p(cand_key, bct), _p(cand_idx, C.c_int32), _p(out_v, bct), _p(out_i, C.c_int64), n,
-            x.stride(0), k, n_chunks)
-        # keep every buffer the descriptor points at alive with it
-        st = _cache[key] = (raw.to_device("cuda"), out_v, out_i, n_chunks, cand_key, cand_idx, x)
-    view, out_v, out_i, n_chunks = st[:4]
+        raw = A(_p(cand_key, bct), _p(cand_idx, C.c_int32), n, x.stride(0), k, n_chunks)
+        st = _cache[key] = (raw.to_device("cuda"), cand_key, cand_idx)
+    view = st[0]
+    out_v = torch.empty(rows, k, dtype=x.dtype, device=x.device)
+    out_i = torch.empty(rows, k, dtype=torch.int64, device=x.device)
+    xb, ovb = x.view(_UINT[x.element_size()]), out_v.view(_UINT[x.element_size()])
+    inf = _INF[x.dtype]
     if CFG.get("stream", 0):
-        cpy_topk_stage1_stream[(n_chunks, rows)](view, K=k, CHUNK=chunk, SUB=CFG["sub"], RADIX_BITS=CFG["radix_bits"],
-                                                 num_warps=CFG["nw1s"])
+        cpy_topk_stage1_stream[(n_chunks, rows)](view, xb, K=k, CHUNK=chunk, SUB=CFG["sub"],
+                                                 RADIX_BITS=CFG["radix_bits"], INF=inf, num_warps=CFG["nw1s"])
     else:
-      cpy_topk_stage1[(n_chunks, rows)](view, K=k, CHUNK=chunk, RADIX_BITS=CFG["radix_bits"], HIST=CFG["hist"],
-                                      PLACE=CFG.get("place", 0),
-                                      num_warps=CFG["nw1_few"] if n_chunks * rows < CFG["few_wg"] else CFG["nw1"])
+        cpy_topk_stage1[(n_chunks, rows)](view, xb, K=k, CHUNK=chunk, RADIX_BITS=CFG["radix_bits"], HIST=CFG["hist"],
+                                          INF=inf, PLACE=CFG.get("place", 0),
+                                          num_warps=CFG["nw1_few"] if n_chunks * rows < CFG["few_wg"] else CFG["nw1"])
     if CFG["stage2"]:
-            cpy_topk_stage2[(rows, )](view, K=k, P=triton.next_power_of_2(n_chunks * k), K_PAD=triton.next_power_of_2(k),
+        cpy_topk_stage2[(rows, )](view, ovb, out_i, K=k, P=P, K_PAD=triton.next_power_of_2(k),
                                   RADIX_BITS=CFG["radix_bits"], HIST=CFG["hist"], PLACE=CFG.get("place2", 0),
                                   num_warps=CFG["nw2"])
     return out_v, out_i

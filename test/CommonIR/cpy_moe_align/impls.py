@@ -108,6 +108,20 @@ def triton_empty():
 # ---------------------------------------------------------------- shapes / checking
 
 
+SENTINEL = -12345
+
+
+def full_check(topk_ids, num_experts, block_size, o):
+    """Whole-buffer check: segments (order-free within an expert), the sorted_ids
+    tail == numel, expert_ids tail == 0, post_pad. Buffers must have been
+    pre-filled with SENTINEL so a skipped write shows up."""
+    n_ref, e_ref, s_ref = reference(topk_ids, num_experts, block_size)
+    n, e, s = canonical(topk_ids, block_size, o["sorted_ids"], o["expert_ids"], o["post_pad"])
+    numel = topk_ids.numel()
+    return (n == n_ref and torch.equal(e, e_ref) and torch.equal(s, s_ref)
+            and bool(torch.all(o["sorted_ids"][n:] == numel)) and bool(torch.all(o["expert_ids"][n // block_size:] == 0)))
+
+
 def make_inputs(tokens, num_experts, topk, block_size, seed=0):
     g = torch.Generator(device="cuda").manual_seed(seed + tokens)
     topk_ids = torch.rand(tokens, num_experts, device="cuda", generator=g).topk(topk, dim=1).indices.to(torch.int32)
@@ -150,7 +164,8 @@ def reference(topk_ids, num_experts, block_size):
     numel = len(ids)
     per = [[] for _ in range(num_experts)]
     for i, e in enumerate(ids):
-        per[e].append(i)
+        if 0 <= e < num_experts:  # ids >= num_experts are skipped
+            per[e].append(i)
     seg, exp = [], []
     for e in range(num_experts):
         if not per[e]:
@@ -213,6 +228,7 @@ def moe_align_hip_strong(topk_ids, num_experts, block_size, sorted_ids, expert_i
                                               I(expert_ids.numel())])
         return
     nwg = max(2, min(max_wg, triton.cdiv(numel, tokens_per_wg)))
+    assert nwg <= 64  # strong2_scatter keeps one hist column of <= 64 entries in registers
     chunk = triton.cdiv(triton.cdiv(numel, nwg), 512) * 512
     hist = _strong_hist.get(nwg)
     if hist is None:

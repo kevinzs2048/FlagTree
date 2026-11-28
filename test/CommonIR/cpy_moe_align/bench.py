@@ -82,13 +82,12 @@ for B in [int(x) for x in a.blocks.split(",")]:
         calls, ok = {}, {}
         for nm in names:
             fn = IMPL[nm]
-            o = {k: v.clone() for k, v in out.items()}
+            o = {k: torch.full_like(v, impls.SENTINEL) for k, v in out.items()}
             call = (lambda fn=fn, o=o: fn(topk_ids, a.experts, B, o["sorted_ids"], o["expert_ids"], o["post_pad"],
                                           o["cumsum"]))
             call()
             torch.cuda.synchronize()
-            got = impls.canonical(topk_ids, B, o["sorted_ids"], o["expert_ids"], o["post_pad"])
-            ok[nm] = got[0] == ref[0] and torch.equal(got[1].cpu(), ref[1]) and torch.equal(got[2].cpu(), ref[2])
+            ok[nm] = impls.full_check(topk_ids, a.experts, B, o)
             calls[nm] = call
         graphs = {}
         for nm in names:

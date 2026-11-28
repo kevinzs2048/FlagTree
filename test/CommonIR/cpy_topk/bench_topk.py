@@ -22,6 +22,7 @@ ap.add_argument("--dtype", default="float32,bfloat16")
 ap.add_argument("--n", type=int, default=50)
 ap.add_argument("--rounds", type=int, default=5)
 ap.add_argument("--json", default=None)
+ap.add_argument("--rotate", type=int, default=1, help="cycle through R distinct inputs (cold L2/MALL)")
 a = ap.parse_args()
 
 
@@ -79,14 +80,22 @@ for dt in a.dtype.split(","):
                 x = torch.randn(Bt, V, device="cuda", dtype=torch.float32).to(dtype)
                 ref_v, _ = torch.topk(x.float(), k, dim=-1)
                 calls, ok = {}, {}
+                xs = [x] + [torch.randn(Bt, V, device="cuda", dtype=torch.float32).to(dtype) for _ in range(a.rotate - 1)]
                 for nm in names:
                     f = IMPL[nm]
-                    call = (lambda f=f: f(x, k))
-                    v, i = call()
+                    v, i = f(x, k)
+                    ctr = [0]
+
+                    def call(f=f, ctr=ctr):
+                        ctr[0] += 1
+                        return f(xs[ctr[0] % len(xs)], k)
+
                     torch.cuda.synchronize()
                     i = i.long()
-                    good = torch.equal(v.float(), ref_v)
-                    good &= torch.equal(x.gather(1, i).float(), v.float())
+                    same = lambda a, b: bool(torch.equal(torch.isnan(a), torch.isnan(b)) and
+                                             torch.equal(torch.nan_to_num(a, 0.0), torch.nan_to_num(b, 0.0)))
+                    good = same(v.float(), ref_v)
+                    good &= same(x.gather(1, i).float(), v.float())
                     good &= all(len(set(r)) == k for r in i.cpu().tolist())
                     ok[nm], calls[nm] = bool(good), call
                 graphs = {}

@@ -7,8 +7,9 @@
 #include <stdint.h>
 
 template <typename U>
-__device__ __forceinline__ U to_key(U b) {
+__device__ __forceinline__ U to_key(U b, U inf) {  // every NaN -> largest key (torch.topk order)
   const U top = U(U(1) << (sizeof(U) * 8 - 1));
+  if (U(b & U(~top)) > inf) return U(~U(0));
   return U(b ^ ((b & top) ? U(~U(0)) : top));
 }
 template <typename U>
@@ -66,7 +67,7 @@ __device__ __forceinline__ void radix_select(const U (&key)[PER], int K, U& thr,
 
 template <typename U, int NT = 64, int PER = 32>
 __device__ __forceinline__ void stage1(const U* __restrict__ x, U* __restrict__ cand_key, int* __restrict__ cand_idx,
-                                       int n_cols, int stride, int K, int n_chunks) {
+                                       int n_cols, int stride, int K, int n_chunks, U inf) {
   constexpr int CHUNK = NT * PER;
   __shared__ int hist[256];
   __shared__ int ctl[4];
@@ -76,7 +77,7 @@ __device__ __forceinline__ void stage1(const U* __restrict__ x, U* __restrict__ 
 #pragma unroll
   for (int j = 0; j < PER; ++j) {
     const int o = c * CHUNK + j * NT + tid;
-    key[j] = o < n_cols ? to_key(xr[o]) : U(0);
+    key[j] = o < n_cols ? to_key(xr[o], inf) : U(0);
   }
   U thr;
   int k_rem;
@@ -139,9 +140,9 @@ __device__ __forceinline__ void stage2(const U* __restrict__ cand_key, const int
 }
 
 extern "C" __global__ void __launch_bounds__(64) topk_s1_u32(const uint32_t* x, uint32_t* ck, int* ci, int n, int s,
-                                                              int K, int nc) { stage1<uint32_t>(x, ck, ci, n, s, K, nc); }
+                                                              int K, int nc, uint32_t inf) { stage1<uint32_t>(x, ck, ci, n, s, K, nc, inf); }
 extern "C" __global__ void __launch_bounds__(64) topk_s1_u16(const uint16_t* x, uint16_t* ck, int* ci, int n, int s,
-                                                              int K, int nc) { stage1<uint16_t>(x, ck, ci, n, s, K, nc); }
+                                                              int K, int nc, uint16_t inf) { stage1<uint16_t>(x, ck, ci, n, s, K, nc, inf); }
 extern "C" __global__ void __launch_bounds__(256) topk_s2_u32(const uint32_t* ck, const int* ci, uint32_t* ov,
                                                                long long* oi, int K, int nc) {
   stage2<uint32_t>(ck, ci, ov, oi, K, nc);
@@ -153,10 +154,10 @@ extern "C" __global__ void __launch_bounds__(256) topk_s2_u16(const uint16_t* ck
 
 // 256-thread variant (8 keys per thread) for launches with few workgroups
 extern "C" __global__ void __launch_bounds__(256) topk_s1w_u32(const uint32_t* x, uint32_t* ck, int* ci, int n, int s,
-                                                                int K, int nc) {
-  stage1<uint32_t, 256, 8>(x, ck, ci, n, s, K, nc);
+                                                                int K, int nc, uint32_t inf) {
+  stage1<uint32_t, 256, 8>(x, ck, ci, n, s, K, nc, inf);
 }
 extern "C" __global__ void __launch_bounds__(256) topk_s1w_u16(const uint16_t* x, uint16_t* ck, int* ci, int n, int s,
-                                                                int K, int nc) {
-  stage1<uint16_t, 256, 8>(x, ck, ci, n, s, K, nc);
+                                                                int K, int nc, uint16_t inf) {
+  stage1<uint16_t, 256, 8>(x, ck, ci, n, s, K, nc, inf);
 }
