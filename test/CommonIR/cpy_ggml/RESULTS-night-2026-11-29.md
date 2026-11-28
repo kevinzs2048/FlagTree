@@ -48,3 +48,41 @@
   v3 + weight loads before the reduction 2.48 (1.13x) | CPY 2.61
   -> the CPY win = 3 codegen defaults (static shape unrolling, DPP, every independent load issued first);
      C with all three beats CPY by 5% (float4 loads; the masked runtime-ncols loads of CPY stay 4-byte)
+
+## FLASH_ATTN_EXT decode (one query token, f16 KV), op_bench cold cache, same binary
+qwen35 shape H=24 Hkv=4 (G=6) D=256, and H=32 Hkv=8 D=128. ggml = fattn vec kernel.
+| step | n_kv 512 | 2048 | 8192 | 32768 (qwen35, CPY speed vs ggml) |
+| v1 in-kernel merge, 16-row partials (JIT, torch harness) | 59% | 66% | 84% | 88% |
+| v1 + partials/merge only next_pow2(G)=8 rows (JIT) | 88% | 93% | 97% | 96% |
+| ablation: v1 without merge (wrong result, timing only) | 15.5 us vs 22.0 full: merge = 30% at 512; 32 us at 32 splits |
+| v2 split kernel + parallel combine kernel (JIT, torch harness) | 103% | 110% | 102% | 97.5% |
+| v2 through ggml (AOT), first build | 57% | 46% | 40% | 37% |
+|   cause 1: AOT lacked integer divisibility hints -> K/V loads 144 x buffer_load_u16 instead of 16 x b128 (JIT) |
+| + AOT "i32:16" hints (C side checks strides % 16) | 92% | 89% | 80% | 75% |
+|   cause 2: HIP multiProcessorCount on RDNA = WGPs (20), not CUs (40) -> half the intended splits |
+| + 2 x nsm on RDNA (final) | 102.4% | 110.7% | 104.0% | 99.2% |
+| final, H=32 Hkv=8 D=128 | - | 112.6% | 103.8% | 102.7% |
+test-backend-ops FLASH_ATTN_EXT 3993/3993 (32 cases on CPY: n_batch 1, f16 KV, D 128/256, G in {1,2,4,6,8}; rest ggml)
+JIT FA tests vs float64 reference: 108 (G 6/8/2, D 128/256, n_kv 1..5000, masked tails, 1 / many splits)
+Lessons: (1) an AOT path must reproduce the JIT's integer specialization or it silently loses vectorization;
+(2) device "SM count" means WGPs on RDNA; (3) the CPY kernel loop was never the problem, the merge design was.
+
+## Prefill GEMM (compute bound): the case where C wins
+IQ4_XS x activations, 17408x5120, M = 512 tokens (op_bench for ggml, torch graph harness for CPY, weights rotated)
+| implementation | time | rate |
+| ggml mmq (int8 WMMA, LDS int8 tiles, per-32 rescale), op_bench | 3779 us | 24.2 TOPS |
+| CPY v1: int8 WMMA per 32-value sub-block + per-32 rescale (ggml structure, written naively) | 53654 us | 1.7 TOPS |
+| CPY v2: whole block dequantized to f16, f16 WMMA, no rescale | 9902 us | 9.2 TOPS |
+| CPY v3: v2 + v_perm table lookup | 9681 us | 9.4 TOPS |
+| ceiling: plain Triton f16 GEMM (W already f16, best of 8 tilings) | 5686 us | 16.1 TFLOPS |
+| ceiling: hipBLAS f16 (torch.matmul) | 2769 us | 33.0 TFLOPS |
+v1 ISA: 256 VGPR + join/reshape layout conversions + byte-gathered X; v2 ISA: 256 VGPR, 672 B scratch (202 spill ops),
+~15 VALU per weight for dequant (751 shift/and + 344 cndmask per block per wave), 64 WMMA per block per wave.
+Attribution: (1) Triton codegen for RDNA WMMA reaches 49% of hipBLAS even without dequant -> compiler ceiling;
+(2) dequant + register pressure cost another ~40% on top; ggml mmq (hand-written int8 WMMA) = 2.5x CPY.
+Decision: prefill stays on ggml mmq (CPY would slow pp ~2x). CPY covers the memory-bound decode ops.
+This is the counterexample to "CPY ~= C": parity holds where both hit the DRAM ceiling, not where codegen quality matters.
+
+## GEMV Q4_0 / Q8_0 int8 path (same algorithm as ggml mmvq: q8 x, v_dot4, u16-pair word assembly)
+through ggml, op_bench, same binary: Q4_0 98.0-98.9% (f32 v1 was 85-90%), Q8_0 97.9-99.5% (v1 96.5-99%)
+-> with the ggml algorithm all three formats are within 1-2% (remaining: x quantization kernel ~2.4 us + pool alloc)

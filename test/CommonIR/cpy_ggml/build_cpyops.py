@@ -29,7 +29,22 @@ for bn, nw in ((4, 2), (8, 4)):
 I8B = {"w": "*i32", "xq32": "*i32", "xd": "*fp32", "b": "*fp32", "y": "*fp32", "nblk": "i32", "N": "i32", "row_u32": "i32"}
 for bn, nw in ((4, 2), (8, 4)):
     specs.append(A.Spec(K.gemv_add_iq4_xs_i8, f"gemv_add_iq4_xs_i8_b{bn}_w{nw}", I8B, dict(BN=bn, **TT), num_warps=nw))
+Q8I = {"w": "*u16", "xq32": "*i32", "xd": "*fp32", "y": "*fp32", "nblk": "i32", "N": "i32", "row_u16": "i32"}
+Q4I = {"w": "*u16", "xq32": "*i32", "xd": "*fp32", "xs": "*fp32", "y": "*fp32", "nblk": "i32", "N": "i32", "row_u16": "i32"}
+specs.append(A.Spec(K.gemv_q8_0_i8, "gemv_q8_0_i8_b2_w1", Q8I, dict(BN=2), num_warps=1))
+specs.append(A.Spec(K.gemv_q4_0_i8, "gemv_q4_0_i8_b4_w2", Q4I, dict(BN=4), num_warps=2))
 specs.append(A.Spec(K.gemv_glu_iq4_xs_i8, "gemv_glu_iq4_xs_i8_b4_w2", I8G, dict(BN=4, **TT), num_warps=2))
+FAS = {"q": "*fp32", "k": "*fp16", "v": "*fp16", "mask": "*fp16", "out": "*fp32", "part_o": "*fp32", "part_ml": "*fp32",
+       "n_kv": "i32", "split_tok": "i32:16", "nsplit": "i32", "q_head_stride": "i32:16", "k_tok": "i32:16",
+       "k_head": "i32:16", "v_tok": "i32:16", "v_head": "i32:16", "scale_log2": "fp32"}
+FAC = {"part_o": "*fp32", "part_ml": "*fp32", "out": "*fp32", "nsplit": "i32"}
+for G in (1, 2, 4, 6, 8):
+    GM = 1 << (G - 1).bit_length()
+    for Dh in (128, 256):
+        for hm in (0, 1):
+            specs.append(A.Spec(K.fa_decode_f16_split, f"fa_split_d{Dh}_g{G}{'_m' if hm else ''}", FAS,
+                                dict(G=G, GP=16, D=Dh, T=16, HAS_MASK=bool(hm), GM=GM), num_warps=4))
+        specs.append(A.Spec(K.fa_combine, f"fa_combine_d{Dh}_g{G}", FAC, dict(G=G, GM=GM, D=Dh, CH=16), num_warps=4))
 R = {"x": "*fp32", "wt": "*fp32", "y": "*fp32", "ncols": "i32", "nrows": "i32", "sx_row": "i32", "sy_row": "i32",
      "sw_row": "i32", "w_rows": "i32", "eps": "fp32"}
 for b in (128, 256, 512, 1024, 2048, 4096, 8192):

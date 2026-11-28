@@ -308,3 +308,391 @@ def gemv_glu_iq4_xs_i8(wg, wu, xq32, xd, y, nblk, N, row_u32, BN: tl.constexpr, 
 # kvalues_iq4nl as four little-endian u32 words
 _KVB = bytes((v & 0xFF) for v in _KV)
 KVW = [int.from_bytes(_KVB[4 * i:4 * i + 4], "little") for i in range(4)]
+
+
+# ---------------------------------------------------------------------------------------------
+# FLASH_ATTN_EXT, decode (one query token): ggml layout, f16 K/V (token stride / head stride in
+# elements), optional f16 mask row, any GQA group G <= 16 (padded to 16 rows for tl.dot).
+# Same algorithm as the CPY paged decode: grid (kv_head, split); tl.dot + online softmax over
+# T-token tiles; split partials merged in-kernel by the last workgroup (acq_rel ticket), which
+# resets its counter. Scratch (partials, counters) comes from the caller (ggml pool + memset).
+# ---------------------------------------------------------------------------------------------
+@triton.jit
+def fa_decode_f16(q, k, v, mask, out, part_o, part_ml, counters, n_kv, split_tok, nsplit, q_head_stride, k_tok,
+                  k_head, v_tok, v_head, scale_log2, G: tl.constexpr, GP: tl.constexpr, D: tl.constexpr,
+                  T: tl.constexpr, HAS_MASK: tl.constexpr, GM: tl.constexpr, CH: tl.constexpr = 8,
+                  ABL_NOMERGE: tl.constexpr = False):
+    """GM = next_pow2(G) <= GP: partials keep GM rows only (the padding rows of tl.dot are not stored)."""
+    LOG2E: tl.constexpr = 1.4426950408889634
+    h = tl.program_id(0)
+    s = tl.program_id(1)
+    g = tl.arange(0, GP)
+    d = tl.arange(0, D)
+    gm = g < G
+    qt = tl.load(q + (h * G + g).to(tl.int64)[:, None] * q_head_stride + d[None, :], mask=gm[:, None], other=0.0)
+    qt = (qt * scale_log2).to(tl.float16)
+    t0 = s * split_tok
+    t1 = tl.minimum(t0 + split_tok, n_kv)
+    m_i = tl.full([GP], -float("inf"), tl.float32)
+    l_i = tl.zeros([GP], tl.float32)
+    acc = tl.zeros([GP, D], tl.float32)
+    tt = tl.arange(0, T)
+    kb = k + h.to(tl.int64) * k_head
+    vb = v + h.to(tl.int64) * v_head
+    for tb in range(t0, t1, T):
+        t = tb + tt
+        tm = t < t1
+        kt = tl.load(kb + t.to(tl.int64)[:, None] * k_tok + d[None, :], mask=tm[:, None], other=0.0)
+        sc = tl.dot(qt, tl.trans(kt))  # [GP, T], log2 units
+        if HAS_MASK:
+            sc += tl.load(mask + t, mask=tm, other=0.0).to(tl.float32)[None, :] * LOG2E
+        sc = tl.where(tm[None, :], sc, -float("inf"))
+        m_new = tl.maximum(m_i, tl.max(sc, axis=1))
+        m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)  # a tile fully masked by -inf so far
+        alpha = tl.exp2(m_i - m_safe)
+        p = tl.exp2(sc - m_safe[:, None])
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        vt = tl.load(vb + t.to(tl.int64)[:, None] * v_tok + d[None, :], mask=tm[:, None], other=0.0)
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), vt)
+        m_i = m_new
+    o_off = (h * G + g)[:, None] * D + d[None, :]
+    if nsplit == 1:
+        tl.store(out + o_off, acc / l_i[:, None], mask=gm[:, None])
+    else:
+        po = part_o + ((h * nsplit + s) * GM).to(tl.int64) * D
+        pml = part_ml + (h * nsplit + s) * 2 * GM
+        keep = g < GM
+        tl.store(po + g[:, None] * D + d[None, :], acc, mask=keep[:, None])
+        tl.store(pml + g, m_i, mask=keep)
+        tl.store(pml + GM + g, l_i, mask=keep)
+        ticket = tl.atomic_add(counters + h, 1, sem="acq_rel")
+        if ABL_NOMERGE:  # ablation only (wrong result): every split resets the counter, nobody merges
+            if ticket == nsplit - 1:
+                tl.store(counters + h, 0)
+        elif ticket == nsplit - 1:
+            gg = tl.arange(0, GM)
+            bo = part_o + (h * nsplit * GM).to(tl.int64) * D
+            bml = part_ml + h * nsplit * 2 * GM
+            cj = tl.arange(0, CH)
+            M = tl.full([GM], -float("inf"), tl.float32)
+            for i0 in range(0, nsplit, CH):
+                mm = tl.load(bml + (i0 + cj)[:, None] * 2 * GM + gg[None, :], mask=(i0 + cj)[:, None] < nsplit,
+                             other=-float("inf"))
+                M = tl.maximum(M, tl.max(mm, axis=0))
+            Ms = tl.where(M == -float("inf"), 0.0, M)
+            S = tl.zeros([GM], tl.float32)
+            O = tl.zeros([GM, D], tl.float32)
+            for i0 in range(0, nsplit, CH):
+                im = (i0 + cj) < nsplit
+                mm = tl.load(bml + (i0 + cj)[:, None] * 2 * GM + gg[None, :], mask=im[:, None], other=-float("inf"))
+                ll = tl.load(bml + (i0 + cj)[:, None] * 2 * GM + GM + gg[None, :], mask=im[:, None], other=0.0)
+                w = tl.exp2(mm - Ms[None, :])
+                S += tl.sum(w * ll, axis=0)
+                pt = tl.load(bo + ((i0 + cj)[:, None, None] * GM + gg[None, :, None]).to(tl.int64) * D + d[None, None, :],
+                             mask=im[:, None, None], other=0.0)
+                O += tl.sum(w[:, :, None] * pt, axis=0)
+            oo = (h * G + gg)[:, None] * D + d[None, :]
+            tl.store(out + oo, O / S[:, None], mask=(gg < G)[:, None])
+            tl.store(counters + h, 0)
+
+
+# FA decode v2: the split kernel only writes partials (no ticket, no in-kernel merge); a separate combine
+# kernel merges them with one program per (kv_head, query row) -- the in-kernel merge by the last
+# workgroup was a serial, latency-bound tail (ablation: 30% of the time at n_kv = 512).
+@triton.jit
+def fa_decode_f16_split(q, k, v, mask, out, part_o, part_ml, n_kv, split_tok, nsplit, q_head_stride, k_tok, k_head,
+                        v_tok, v_head, scale_log2, G: tl.constexpr, GP: tl.constexpr, D: tl.constexpr, T: tl.constexpr,
+                        HAS_MASK: tl.constexpr, GM: tl.constexpr):
+    LOG2E: tl.constexpr = 1.4426950408889634
+    h = tl.program_id(0)
+    s = tl.program_id(1)
+    g = tl.arange(0, GP)
+    d = tl.arange(0, D)
+    gm = g < G
+    qt = tl.load(q + (h * G + g).to(tl.int64)[:, None] * q_head_stride + d[None, :], mask=gm[:, None], other=0.0)
+    qt = (qt * scale_log2).to(tl.float16)
+    t0 = s * split_tok
+    t1 = tl.minimum(t0 + split_tok, n_kv)
+    m_i = tl.full([GP], -float("inf"), tl.float32)
+    l_i = tl.zeros([GP], tl.float32)
+    acc = tl.zeros([GP, D], tl.float32)
+    tt = tl.arange(0, T)
+    kb = k + h.to(tl.int64) * k_head
+    vb = v + h.to(tl.int64) * v_head
+    for tb in range(t0, t1, T):
+        t = tb + tt
+        tm = t < t1
+        kt = tl.load(kb + t.to(tl.int64)[:, None] * k_tok + d[None, :], mask=tm[:, None], other=0.0)
+        sc = tl.dot(qt, tl.trans(kt))
+        if HAS_MASK:
+            sc += tl.load(mask + t, mask=tm, other=0.0).to(tl.float32)[None, :] * LOG2E
+        sc = tl.where(tm[None, :], sc, -float("inf"))
+        m_new = tl.maximum(m_i, tl.max(sc, axis=1))
+        m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
+        alpha = tl.exp2(m_i - m_safe)
+        p = tl.exp2(sc - m_safe[:, None])
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        vt = tl.load(vb + t.to(tl.int64)[:, None] * v_tok + d[None, :], mask=tm[:, None], other=0.0)
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), vt)
+        m_i = m_new
+    if nsplit == 1:
+        tl.store(out + (h * G + g)[:, None] * D + d[None, :], acc / l_i[:, None], mask=gm[:, None])
+    else:
+        keep = g < GM
+        po = part_o + ((h * nsplit + s) * GM).to(tl.int64) * D
+        pml = part_ml + (h * nsplit + s) * 2 * GM
+        tl.store(po + g[:, None] * D + d[None, :], acc, mask=keep[:, None])
+        tl.store(pml + g, m_i, mask=keep)
+        tl.store(pml + GM + g, l_i, mask=keep)
+
+
+@triton.jit
+def fa_combine(part_o, part_ml, out, nsplit, G: tl.constexpr, GM: tl.constexpr, D: tl.constexpr, CH: tl.constexpr):
+    """program (kv_head h, row g): out[h*G+g] = sum_s w_s O_s / sum_s w_s l_s, w_s = exp2(m_s - max m)."""
+    h = tl.program_id(0) // G
+    g = tl.program_id(0) % G
+    d = tl.arange(0, D)
+    c = tl.arange(0, CH)
+    mbase = part_ml + h * nsplit * 2 * GM + g
+    M = tl.full([CH], -float("inf"), tl.float32)
+    for i0 in range(0, nsplit, CH):
+        M = tl.maximum(M, tl.load(mbase + (i0 + c) * 2 * GM, mask=(i0 + c) < nsplit, other=-float("inf")))
+    Mx = tl.max(M, axis=0)
+    Mx = tl.where(Mx == -float("inf"), 0.0, Mx)
+    S = tl.zeros([CH], tl.float32)
+    O = tl.zeros([CH, D], tl.float32)
+    obase = part_o + (h * nsplit * GM + g).to(tl.int64) * D
+    for i0 in range(0, nsplit, CH):
+        im = (i0 + c) < nsplit
+        w = tl.exp2(tl.load(mbase + (i0 + c) * 2 * GM, mask=im, other=-float("inf")) - Mx)
+        S += w * tl.load(mbase + (i0 + c) * 2 * GM + GM, mask=im, other=0.0)
+        O += w[:, None] * tl.load(obase + ((i0 + c) * GM).to(tl.int64)[:, None] * D + d[None, :], mask=im[:, None], other=0.0)
+    tl.store(out + (h * G + g) * D + d, tl.sum(O, axis=0) / tl.sum(S, axis=0))
+
+
+# ---------------------------------------------------------------------------------------------
+# Prefill GEMM: Y[t, n] = sum_k W[n, k] X[t, k], W IQ4_XS, X quantized to int8 per 32 (as for the
+# GEMV; ggml's mmq does the same with q8_1). Per 32-value sub-block: int8 W tile [BN, 32] (LUT via
+# v_perm) . int8 X tile [32, BT] with tl.dot (WMMA iu8 on gfx11) -> int32, rescaled by
+# d_w * (ls - 32) * d_x and accumulated in f32 -- the structure of ggml's mmq.
+# Byte layout of a sub-block: byte j holds element j (low nibble) and j + 16 (high nibble); the W tile
+# is built as [lo bytes | hi bytes] interleaved per element pair, and X is loaded with the same order.
+# ---------------------------------------------------------------------------------------------
+@triton.jit
+def _bytes4(u):
+    """u32 [R, C] -> int8 [R, 4C] in little-endian byte order (byte j of word c at column 4c + j)."""
+    b0 = (u & 0xFF).to(tl.int8)
+    b1 = ((u >> 8) & 0xFF).to(tl.int8)
+    b2 = ((u >> 16) & 0xFF).to(tl.int8)
+    b3 = ((u >> 24) & 0xFF).to(tl.int8)
+    # tl.join adds a trailing axis: join(join(b0, b2), join(b1, b3))[.., k, m] = byte 2k + m
+    j = tl.join(tl.join(b0, b2), tl.join(b1, b3))
+    return tl.reshape(j, [u.shape[0], u.shape[1] * 4])
+
+
+@triton.jit
+def gemm_iq4_xs_i8(w, xq, xd, y, nblk, N, M, row_u32, x_row, y_row, BN: tl.constexpr, BT: tl.constexpr,
+                   T0: tl.constexpr, T1: tl.constexpr, T2: tl.constexpr, T3: tl.constexpr):
+    """w: u32 view of IQ4_XS rows; xq: int8 [M, x_row] activations; xd: f32 [M, K/32] scales; y f32 [M, y_row]."""
+    pn = tl.program_id(0)
+    pt = tl.program_id(1)
+    rows = pn * BN + tl.arange(0, BN)
+    rm = rows < N
+    toks = pt * BT + tl.arange(0, BT)
+    tm = toks < M
+    rbase = rows.to(tl.int64) * row_u32
+    t4 = tl.arange(0, 4)
+    # position p in the 32-wide tile <-> element: p = 2 i + c, c = 0 -> i (low nibbles), c = 1 -> 16 + i
+    p = tl.arange(0, 32)
+    elem = (p // 2) + 16 * (p % 2)
+    nkb = x_row // 32
+    acc = tl.zeros([BN, BT], tl.float32)
+    for blk in range(0, nblk):
+        boff = rbase + blk * 34
+        h0 = tl.load(w + boff, mask=rm, other=0)
+        h1 = tl.load(w + boff + 1, mask=rm, other=0).to(tl.uint32)
+        d = _f16bits_to_f32(h0 & 0xFFFF)
+        sh = (h0 >> 16).to(tl.uint32)
+        for ib in tl.static_range(8):
+            q = tl.load(w + boff[:, None] + 2 + ib * 4 + t4[None, :], mask=rm[:, None], other=0).to(tl.uint32)  # [BN, 4]
+            ve, vo = _lut16(q, T0, T1, T2, T3)
+            wlo = _bytes4(ve)  # [BN, 16]: elements 0..15 of the sub-block
+            whi = _bytes4(vo)  # [BN, 16]: elements 16..31
+            wt = tl.reshape(tl.join(wlo, whi), [BN, 32])  # column 2i + c
+            kidx = blk * 256 + ib * 32 + elem
+            xt = tl.load(xq + toks.to(tl.int64)[None, :] * x_row + kidx[:, None], mask=tm[None, :], other=0)  # [32, BT]
+            prod = tl.dot(wt, xt, out_dtype=tl.int32)
+            ls = (((h1 >> ((ib // 2) * 8 + (ib % 2) * 4)) & 0xF) | (((sh >> (2 * ib)) & 3) << 4)).to(tl.int32) - 32
+            dx = tl.load(xd + toks * nkb + blk * 8 + ib, mask=tm, other=0.0)
+            acc += prod.to(tl.float32) * ((d * ls.to(tl.float32))[:, None] * dx[None, :])
+    tl.store(y + toks.to(tl.int64)[None, :] * y_row + rows[:, None], acc, mask=rm[:, None] & tm[None, :])
+
+
+@triton.jit
+def quantize_rows_q8(x, xq, xd, K, x_row, xq_row, NB: tl.constexpr):
+    """x f32 [M, x_row] -> xq int8 [M, xq_row] and xd [M, K/32] (ggml q8 rounding), program = (row, NB blocks)."""
+    r = tl.program_id(1)
+    b = tl.program_id(0) * NB + tl.arange(0, NB)
+    e = tl.arange(0, 32)
+    off = b[:, None] * 32 + e[None, :]
+    m = off < K
+    v = tl.load(x + r.to(tl.int64) * x_row + off, mask=m, other=0.0)
+    amax = tl.max(tl.abs(v), axis=1)
+    d = tl.math.div_rn(amax, tl.full(amax.shape, 127.0, tl.float32))
+    dd = tl.where(d > 0, d, 1.0)
+    q = tl.where(d[:, None] > 0, tl.extra.hip.libdevice.round(tl.math.div_rn(v, dd[:, None])), 0.0).to(tl.int32)
+    tl.store(xq + r.to(tl.int64) * xq_row + off, q.to(tl.int8), mask=m)
+    tl.store(xd + r * (K // 32) + b, d, mask=b * 32 < K)
+
+
+# Prefill GEMM v2: dequantize a whole IQ4_XS block (256 values) of BN rows to f16 in registers and use
+# f16 WMMA with f32 accumulation (activations f16). No per-32 rescaling of the accumulator, no nibble
+# permutation: element order is restored by building the tile as [sub-block, lo|hi, 16] -> reshape.
+@triton.jit
+def gemm_iq4_xs_f16(w, x, y, nblk, N, M, row_u32, x_row, y_row, BN: tl.constexpr, BT: tl.constexpr,
+                    KV_LO: tl.constexpr, KV_HI: tl.constexpr):
+    """w: u32 view of IQ4_XS rows; x: f16 [M, x_row]; y: f32 [M, y_row] (ggml dst layout: token-major)."""
+    pn = tl.program_id(0)
+    pt = tl.program_id(1)
+    rows = pn * BN + tl.arange(0, BN)
+    rm = rows < N
+    toks = pt * BT + tl.arange(0, BT)
+    tm = toks < M
+    rbase = rows.to(tl.int64) * row_u32
+    # one u32 word per (sub-block ib, word t): 4 bytes -> elements 32ib + 4t + j (lo) and 32ib + 16 + 4t + j (hi)
+    wi = tl.arange(0, 32)
+    ib = wi // 4
+    kk = tl.arange(0, 256)
+    acc = tl.zeros([BN, BT], tl.float32)
+    for blk in range(0, nblk):
+        boff = rbase + blk * 34
+        h0 = tl.load(w + boff, mask=rm, other=0)
+        h1 = tl.load(w + boff + 1, mask=rm, other=0).to(tl.uint32)
+        q = tl.load(w + boff[:, None] + 2 + wi[None, :], mask=rm[:, None], other=0).to(tl.uint32)  # [BN, 32]
+        d = _f16bits_to_f32(h0 & 0xFFFF)
+        sh = (h0 >> 16).to(tl.uint32)
+        ls = (((h1[:, None] >> ((ib // 2) * 8 + (ib % 2) * 4)[None, :].to(tl.uint32)) & 0xF) |
+              (((sh[:, None] >> (2 * ib)[None, :].to(tl.uint32)) & 3) << 4)).to(tl.int32) - 32
+        dl = d[:, None] * ls.to(tl.float32)  # [BN, 32] per word
+        v0 = dl * _iq4_lut(((q >> 0) & 0xF).to(tl.int32), KV_LO, KV_HI)
+        v1 = dl * _iq4_lut(((q >> 8) & 0xF).to(tl.int32), KV_LO, KV_HI)
+        v2 = dl * _iq4_lut(((q >> 16) & 0xF).to(tl.int32), KV_LO, KV_HI)
+        v3 = dl * _iq4_lut(((q >> 24) & 0xF).to(tl.int32), KV_LO, KV_HI)
+        u0 = dl * _iq4_lut(((q >> 4) & 0xF).to(tl.int32), KV_LO, KV_HI)
+        u1 = dl * _iq4_lut(((q >> 12) & 0xF).to(tl.int32), KV_LO, KV_HI)
+        u2 = dl * _iq4_lut(((q >> 20) & 0xF).to(tl.int32), KV_LO, KV_HI)
+        u3 = dl * _iq4_lut(((q >> 28) & 0xF).to(tl.int32), KV_LO, KV_HI)
+        # lo[BN, 32 words, 4 j] -> element 32ib + 4t + j ; hi -> + 16
+        lo4 = tl.join(tl.join(v0, v2), tl.join(v1, v3))  # [BN, 32, 2, 2] -> j = 2a + b
+        hi4 = tl.join(tl.join(u0, u2), tl.join(u1, u3))
+        lo16 = tl.reshape(lo4, [BN, 8, 16])  # [BN, ib, 4t + j]
+        hi16 = tl.reshape(hi4, [BN, 8, 16])
+        wt = tl.reshape(tl.join(lo16, hi16), [BN, 8, 16, 2])  # [BN, ib, i, half]
+        wt = tl.reshape(tl.permute(wt, (0, 1, 3, 2)), [BN, 256]).to(tl.float16)  # element 32ib + 16half + i
+        xt = tl.load(x + toks.to(tl.int64)[None, :] * x_row + (blk * 256 + kk)[:, None], mask=tm[None, :], other=0.0)
+        acc = tl.dot(wt, xt, acc)
+    tl.store(y + toks.to(tl.int64)[None, :] * y_row + rows[:, None], acc, mask=rm[:, None] & tm[None, :])
+
+
+# Prefill GEMM v3: as v2, but the table lookup is ggml's v_perm byte select (4 values per instruction,
+# _lut16) instead of a per-value 64-bit shift + select (v2 spent ~15 VALU per weight on dequant).
+@triton.jit
+def gemm_iq4_xs_f16p(w, x, y, nblk, N, M, row_u32, x_row, y_row, BN: tl.constexpr, BT: tl.constexpr,
+                     T0: tl.constexpr, T1: tl.constexpr, T2: tl.constexpr, T3: tl.constexpr):
+    pn = tl.program_id(0)
+    pt = tl.program_id(1)
+    rows = pn * BN + tl.arange(0, BN)
+    rm = rows < N
+    toks = pt * BT + tl.arange(0, BT)
+    tm = toks < M
+    rbase = rows.to(tl.int64) * row_u32
+    wi = tl.arange(0, 32)
+    ib = wi // 4
+    kk = tl.arange(0, 256)
+    acc = tl.zeros([BN, BT], tl.float32)
+    for blk in range(0, nblk):
+        boff = rbase + blk * 34
+        h0 = tl.load(w + boff, mask=rm, other=0)
+        h1 = tl.load(w + boff + 1, mask=rm, other=0).to(tl.uint32)
+        q = tl.load(w + boff[:, None] + 2 + wi[None, :], mask=rm[:, None], other=0).to(tl.uint32)  # [BN, 32]
+        d = _f16bits_to_f32(h0 & 0xFFFF)
+        sh = (h0 >> 16).to(tl.uint32)
+        ls = (((h1[:, None] >> ((ib // 2) * 8 + (ib % 2) * 4)[None, :].to(tl.uint32)) & 0xF) |
+              (((sh[:, None] >> (2 * ib)[None, :].to(tl.uint32)) & 3) << 4)).to(tl.int32) - 32
+        dl = (d[:, None] * ls.to(tl.float32)).to(tl.float16)  # [BN, 32]
+        ve, vo = _lut16(q, T0, T1, T2, T3)  # 4 int8 table values per word (lo nibbles / hi nibbles)
+        lo = _bytes4(ve).to(tl.float16)  # [BN, 128]: word t -> columns 4t .. 4t + 3
+        hi = _bytes4(vo).to(tl.float16)
+        lo = tl.reshape(tl.reshape(lo, [BN, 32, 4]) * dl[:, :, None], [BN, 8, 16])  # [BN, ib, 4t + j]
+        hi = tl.reshape(tl.reshape(hi, [BN, 32, 4]) * dl[:, :, None], [BN, 8, 16])
+        wt = tl.reshape(tl.permute(tl.reshape(tl.join(lo, hi), [BN, 8, 16, 2]), (0, 1, 3, 2)), [BN, 256])
+        xt = tl.load(x + toks.to(tl.int64)[None, :] * x_row + (blk * 256 + kk)[:, None], mask=tm[None, :], other=0.0)
+        acc = tl.dot(wt, xt, acc)
+    tl.store(y + toks.to(tl.int64)[None, :] * y_row + rows[:, None], acc, mask=rm[:, None] & tm[None, :])
+
+
+# int8 (ggml-algorithm) GEMV for Q8_0 / Q4_0: blocks are 2-byte aligned, so qs words are assembled
+# from two u16 loads (ggml get_int_b2); one wave lane per qs word.
+@triton.jit
+def _dot_q8_0_i8(w, xq32, xd, rows, rm, nblk, row_u16, BN: tl.constexpr):
+    rbase = rows.to(tl.int64) * row_u16
+    wi = tl.arange(0, 32)
+    bo = wi // 8  # 4 blocks per step, 8 words each
+    t = wi % 8
+    acc = tl.zeros([BN, 32], tl.float32)
+    for b0 in range(0, nblk, 4):
+        blk = b0 + bo
+        ok = blk < nblk
+        m2 = rm[:, None] & ok[None, :]
+        base = rbase[:, None] + (blk * 17)[None, :]
+        lo = tl.load(w + base + 1 + 2 * t[None, :], mask=m2, other=0).to(tl.uint32)
+        hi = tl.load(w + base + 2 + 2 * t[None, :], mask=m2, other=0).to(tl.uint32)
+        q = (lo | (hi << 16)).to(tl.int32, bitcast=True)
+        dw = _f16bits_to_f32(tl.load(w + base, mask=m2, other=0))
+        xw = tl.load(xq32 + blk * 8 + t, mask=ok, other=0)
+        dx = tl.load(xd + blk, mask=ok, other=0.0)
+        sumi = _dot4(q, xw[None, :], tl.zeros([BN, 32], tl.int32))
+        acc += (dw * dx[None, :]) * sumi.to(tl.float32)
+    return tl.sum(acc, axis=1)
+
+
+@triton.jit
+def _dot_q4_0_i8(w, xq32, xd, xs, rows, rm, nblk, row_u16, BN: tl.constexpr):
+    rbase = rows.to(tl.int64) * row_u16
+    wi = tl.arange(0, 32)
+    bo = wi // 4  # 8 blocks per step, 4 words each
+    t = wi % 4
+    acc = tl.zeros([BN, 32], tl.float32)
+    for b0 in range(0, nblk, 8):
+        blk = b0 + bo
+        ok = blk < nblk
+        m2 = rm[:, None] & ok[None, :]
+        base = rbase[:, None] + (blk * 9)[None, :]
+        lo = tl.load(w + base + 1 + 2 * t[None, :], mask=m2, other=0).to(tl.uint32)
+        hi = tl.load(w + base + 2 + 2 * t[None, :], mask=m2, other=0).to(tl.uint32)
+        q = lo | (hi << 16)
+        vlo = (q & 0x0F0F0F0F).to(tl.int32, bitcast=True)  # elements 4t + j, values 0..15
+        vhi = ((q >> 4) & 0x0F0F0F0F).to(tl.int32, bitcast=True)  # elements 16 + 4t + j
+        dw = _f16bits_to_f32(tl.load(w + base, mask=m2, other=0))
+        xlo = tl.load(xq32 + blk * 8 + t, mask=ok, other=0)
+        xhi = tl.load(xq32 + blk * 8 + 4 + t, mask=ok, other=0)
+        dx = tl.load(xd + blk, mask=ok, other=0.0)
+        sx = tl.load(xs + blk, mask=ok & (t == 0), other=0.0)  # the -8 offset correction once per block
+        sumi = _dot4(vlo, xlo[None, :], tl.zeros([BN, 32], tl.int32))
+        sumi = _dot4(vhi, xhi[None, :], sumi)
+        acc += dw * (dx[None, :] * sumi.to(tl.float32) - 8.0 * sx[None, :])
+    return tl.sum(acc, axis=1)
+
+
+@triton.jit
+def gemv_q8_0_i8(w, xq32, xd, y, nblk, N, row_u16, BN: tl.constexpr):
+    rows = tl.program_id(0) * BN + tl.arange(0, BN)
+    rm = rows < N
+    tl.store(y + rows, _dot_q8_0_i8(w, xq32, xd, rows, rm, nblk, row_u16, BN), mask=rm)
+
+
+@triton.jit
+def gemv_q4_0_i8(w, xq32, xd, xs, y, nblk, N, row_u16, BN: tl.constexpr):
+    rows = tl.program_id(0) * BN + tl.arange(0, BN)
+    rm = rows < N
+    tl.store(y + rows, _dot_q4_0_i8(w, xq32, xd, xs, rows, rm, nblk, row_u16, BN), mask=rm)

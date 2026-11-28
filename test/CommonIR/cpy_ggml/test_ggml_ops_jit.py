@@ -3,6 +3,7 @@
 import os, sys
 import numpy as np
 import pytest
+import triton
 import torch
 
 sys.path.insert(0, os.path.expanduser("~/commonir-amd/llamacpp/llama.cpp/gguf-py"))
@@ -179,4 +180,139 @@ def test_gemv_add_iq4_xs_i8(N, Kdim):
                                                  bias, y, Kdim // 256, N, raw.shape[1] // 4, BN=4, num_warps=2,
                                                  T0=K.KVW[0], T1=K.KVW[1], T2=K.KVW[2], T3=K.KVW[3])
     err = (np.abs(y.cpu().double().numpy() - ref) / (np.abs(wf) @ np.abs(xdeq) + 1)).max()
+    assert err < 1e-5, err
+
+
+def fa_plan(n_kv, Hkv, T, target=80):
+    ntile = triton_cdiv(n_kv, T)
+    want = max(1, min(ntile, triton_cdiv(target, Hkv)))
+    split_tok = triton_cdiv(triton_cdiv(n_kv, want), T) * T
+    return split_tok, triton_cdiv(n_kv, split_tok)
+
+
+def fa_launch(q, kc, vc, mask, H, Hkv, D, n_kv, T=16, target=80, nw=4):
+    G = H // Hkv
+    GP = 16
+    split_tok, nsplit = fa_plan(n_kv, Hkv, T, target)
+    out = torch.full((H, D), float("nan"), device="cuda")
+    part_o = torch.empty(Hkv * nsplit * GP * D, device="cuda")
+    part_ml = torch.empty(Hkv * nsplit * 2 * GP, device="cuda")
+    counters = torch.zeros(Hkv, dtype=torch.int32, device="cuda")
+    scale = 1.0 / D**0.5
+    for _ in range(2):  # second call checks the self-reset of the tickets
+        K.fa_decode_f16[(Hkv, nsplit)](q, kc, vc, mask if mask is not None else q, out, part_o, part_ml, counters, n_kv,
+                                       split_tok, nsplit, D, Hkv * D, D, Hkv * D, D, scale * 1.4426950408889634, G=G,
+                                       GP=GP, D=D, T=T, HAS_MASK=mask is not None, GM=triton.next_power_of_2(G), num_warps=nw)
+    assert counters.abs().sum().item() == 0
+    return out, nsplit
+
+
+@pytest.mark.parametrize("H,Hkv", [(24, 4), (32, 4), (16, 8)])
+@pytest.mark.parametrize("D", [128, 256])
+@pytest.mark.parametrize("n_kv,masked_tail", [(1, 0), (17, 0), (256, 40), (1000, 0), (4096, 300), (5000, 2000)])
+@pytest.mark.parametrize("target", [1, 80, 100000])
+def test_fa_decode(H, Hkv, D, n_kv, masked_tail, target):
+    torch.manual_seed(n_kv + D)
+    q = torch.randn(H, D, device="cuda")
+    kc = (torch.randn(n_kv, Hkv, D, device="cuda") * 0.5).half()
+    vc = torch.randn(n_kv, Hkv, D, device="cuda").half()
+    mask = torch.zeros(n_kv, device="cuda").half()
+    if masked_tail:
+        mask[n_kv - masked_tail:] = float("-inf")
+    mask[::7] += -0.5  # some finite mask values
+    out, nsplit = fa_launch(q, kc, vc, mask, H, Hkv, D, n_kv, target=target)
+    G = H // Hkv
+    kd, vd, qd = kc.double(), vc.double(), q.double()
+    ref = torch.empty(H, D, dtype=torch.float64, device="cuda")
+    for hh in range(H):
+        s = (kd[:, hh // G, :] @ qd[hh]) / D**0.5 + mask.double()
+        ref[hh] = torch.softmax(s, 0) @ vd[:, hh // G, :]
+    err = (out.double() - ref).abs().max().item()
+    assert err < 2e-3, (err, nsplit)
+
+
+def _quant_rows(X):
+    M, Kd = X.shape
+    xq = torch.empty(M, Kd, dtype=torch.int8, device="cuda")
+    xd = torch.empty(M, Kd // 32, device="cuda")
+    K.quantize_rows_q8[(triton_cdiv(Kd // 32, 32), M)](X, xq, xd, Kd, Kd, Kd, NB=32, num_warps=4)
+    return xq, xd
+
+
+@pytest.mark.parametrize("N,Kdim,M", [(16, 256, 1), (64, 512, 17), (130, 1024, 64), (512, 5120, 128)])
+@pytest.mark.parametrize("BN,BT", [(16, 16), (64, 32), (128, 64)])
+def test_gemm_iq4_xs_i8(N, Kdim, M, BN, BT):
+    qt = QT.IQ4_XS
+    X = torch.randn(M, Kdim, device="cuda")
+    xq, xd = _quant_rows(X)
+    q, d = _q8_emulate(X.cpu().numpy().reshape(-1))
+    assert np.array_equal(xq.cpu().numpy().astype(np.int32).reshape(-1, 32), q)
+    Xdeq = (xq.cpu().numpy().astype(np.float64).reshape(M, -1, 32) * xd.cpu().numpy().astype(np.float64)[:, :, None]).reshape(M, Kdim)
+    raw = rand_q(qt, N, Kdim, seed=N + M)
+    wf = dequantize(raw, qt).astype(np.float64).reshape(N, Kdim)
+    ref = Xdeq @ wf.T  # [M, N]
+    Y = torch.full((M, N), float("nan"), device="cuda")
+    K.gemm_iq4_xs_i8[(triton_cdiv(N, BN), triton_cdiv(M, BT))](torch.from_numpy(raw).cuda().view(torch.int32), xq, xd, Y,
+                                                               Kdim // 256, N, M, raw.shape[1] // 4, Kdim, N, BN=BN, BT=BT,
+                                                               T0=K.KVW[0], T1=K.KVW[1], T2=K.KVW[2], T3=K.KVW[3],
+                                                               num_warps=4)
+    err = (np.abs(Y.cpu().double().numpy() - ref) / (np.abs(Xdeq) @ np.abs(wf).T + 1e-30)).max()
+    assert err < 1e-5, err
+
+
+@pytest.mark.parametrize("N,Kdim,M", [(16, 256, 1), (64, 512, 17), (130, 1024, 64), (512, 5120, 128)])
+@pytest.mark.parametrize("BN,BT", [(16, 16), (64, 64), (128, 64)])
+def test_gemm_iq4_xs_f16(N, Kdim, M, BN, BT):
+    qt = QT.IQ4_XS
+    X = torch.randn(M, Kdim, device="cuda").half()
+    raw = rand_q(qt, N, Kdim, seed=N + M + 5)
+    wf = dequantize(raw, qt).astype(np.float64).reshape(N, Kdim)
+    Xd = X.double().cpu().numpy()
+    ref = Xd @ wf.T
+    Y = torch.full((M, N), float("nan"), device="cuda")
+    K.gemm_iq4_xs_f16[(triton_cdiv(N, BN), triton_cdiv(M, BT))](torch.from_numpy(raw).cuda().view(torch.int32), X, Y,
+                                                                Kdim // 256, N, M, raw.shape[1] // 4, Kdim, N, BN=BN, BT=BT,
+                                                                KV_LO=K.KV_LO, KV_HI=K.KV_HI, num_warps=4,
+                                                                num_stages=1 if BN >= 128 else 2)
+    # W is rounded to f16 before the dot: error bound ~ 2^-11 * sum |w x|
+    err = (np.abs(Y.cpu().double().numpy() - ref) / (np.abs(Xd) @ np.abs(wf).T + 1e-30)).max()
+    assert err < 2e-3, err
+
+
+@pytest.mark.parametrize("N,Kdim,M", [(16, 256, 1), (64, 512, 17), (130, 1024, 64), (512, 5120, 128)])
+@pytest.mark.parametrize("BN,BT", [(16, 16), (64, 64)])
+def test_gemm_iq4_xs_f16p(N, Kdim, M, BN, BT):
+    qt = QT.IQ4_XS
+    X = torch.randn(M, Kdim, device="cuda").half()
+    raw = rand_q(qt, N, Kdim, seed=N + M + 9)
+    wf = dequantize(raw, qt).astype(np.float64).reshape(N, Kdim)
+    Xd = X.double().cpu().numpy()
+    ref = Xd @ wf.T
+    Y = torch.full((M, N), float("nan"), device="cuda")
+    K.gemm_iq4_xs_f16p[(triton_cdiv(N, BN), triton_cdiv(M, BT))](torch.from_numpy(raw).cuda().view(torch.int32), X, Y,
+                                                                 Kdim // 256, N, M, raw.shape[1] // 4, Kdim, N, BN=BN, BT=BT,
+                                                                 T0=K.KVW[0], T1=K.KVW[1], T2=K.KVW[2], T3=K.KVW[3],
+                                                                 num_warps=4)
+    err = (np.abs(Y.cpu().double().numpy() - ref) / (np.abs(Xd) @ np.abs(wf).T + 1e-30)).max()
+    assert err < 2e-3, err
+
+
+@pytest.mark.parametrize("qt", [QT.Q8_0, QT.Q4_0])
+@pytest.mark.parametrize("N,Kdim", [(1, 32), (7, 96), (130, 5120), (64, 17408)])
+@pytest.mark.parametrize("BN", [1, 2, 4])
+def test_gemv_q_i8(qt, N, Kdim, BN):
+    x = torch.randn(Kdim, device="cuda")
+    xq, xd, xs = _quant_x(x)
+    xdeq = (xq.cpu().numpy().astype(np.float64).reshape(-1, 32) * xd.cpu().numpy().astype(np.float64)[:, None]).reshape(-1)
+    raw = rand_q(qt, N, Kdim, seed=N * 3 + Kdim)
+    wf = dequantize(raw, qt).astype(np.float64).reshape(N, Kdim)
+    ref = wf @ xdeq
+    y = torch.full((N, ), float("nan"), device="cuda")
+    w16 = torch.from_numpy(raw).cuda().view(torch.uint16)
+    g = (triton_cdiv(N, BN), )
+    if qt == QT.Q8_0:
+        K.gemv_q8_0_i8[g](w16, xq.view(torch.int32), xd, y, Kdim // 32, N, raw.shape[1] // 2, BN=BN, num_warps=1)
+    else:
+        K.gemv_q4_0_i8[g](w16, xq.view(torch.int32), xd, xs, y, Kdim // 32, N, raw.shape[1] // 2, BN=BN, num_warps=1)
+    err = (np.abs(y.cpu().double().numpy() - ref) / (np.abs(wf) @ np.abs(xdeq) + 1e-30)).max()
     assert err < 1e-5, err

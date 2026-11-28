@@ -50,6 +50,37 @@ int main(int argc, char ** argv) {
             outs.push_back(ggml_mul_mat(ctx, w, x));
         }
         op_bytes = wbytes;
+    } else if (op == "gemm") {  // gemm <type> <N> <K> <M tokens>: prefill mul_mat (ggml: quantize_q8_1 + mmq)
+        ggml_type t = parse_type(argv[2]);
+        int64_t N = atoll(argv[3]), K = atoll(argv[4]), Mt = atoll(argv[5]);
+        size_t wbytes = ggml_row_size(t, K) * N;
+        R = std::max<int>(1, (int) ((128ull << 20) / wbytes + 1));
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, Mt);
+        inputs.push_back(x);
+        for (int r = 0; r < R; r++) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, t, K, N);
+            inputs.push_back(w);
+            outs.push_back(ggml_mul_mat(ctx, w, x));
+        }
+        op_bytes = (size_t) (2.0 * N * K * Mt / 1e3);  // reported "GB/s" column = TOPS for gemm
+    } else if (op == "fa") {  // fa <n_kv> <H> <Hkv> <D>: decode attention, f16 KV cache layout [D*Hkv, n_kv]
+        int64_t n_kv = atoll(argv[2]), H = atoll(argv[3]), Hkv = atoll(argv[4]), D = atoll(argv[5]);
+        size_t kvb = 2 * (size_t) n_kv * Hkv * D * 2;
+        R = std::max<int>(1, (int) ((256ull << 20) / kvb + 1));
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, 1, H);
+        ggml_tensor * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, 1);
+        inputs.push_back(q);
+        inputs.push_back(mask);
+        for (int r = 0; r < R; r++) {
+            ggml_tensor * kc = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, D * Hkv, n_kv);
+            ggml_tensor * vc = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, D * Hkv, n_kv);
+            inputs.push_back(kc);
+            inputs.push_back(vc);
+            ggml_tensor * k = ggml_view_3d(ctx, kc, D, n_kv, Hkv, kc->nb[1], D * 2, 0);
+            ggml_tensor * v = ggml_view_3d(ctx, vc, D, n_kv, Hkv, vc->nb[1], D * 2, 0);
+            outs.push_back(ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f / sqrtf((float) D), 0.0f, 0.0f));
+        }
+        op_bytes = kvb;
     } else if (op == "rms") {
         int64_t nc = atoll(argv[2]), nr = atoll(argv[3]);
         bool mul = atoi(argv[4]);
@@ -72,7 +103,12 @@ int main(int argc, char ** argv) {
     // fill inputs: f32 ~ N(0,1); quantized = random bytes with fp16 scales ~ N(0, 0.02)
     for (auto * t : inputs) {
         std::vector<uint8_t> h(ggml_nbytes(t));
-        if (t->type == GGML_TYPE_F32) {
+        if (t->type == GGML_TYPE_F16) {
+            std::normal_distribution<float> nd;
+            ggml_fp16_t * f = (ggml_fp16_t *) h.data();
+            const bool is_mask = t->ne[1] == 1 && ggml_n_dims(t) <= 2;
+            for (size_t i = 0; i < h.size() / 2; i++) f[i] = ggml_fp32_to_fp16(is_mask ? 0.0f : nd(rng));
+        } else if (t->type == GGML_TYPE_F32) {
             std::normal_distribution<float> nd;
             float * f = (float *) h.data();
             for (size_t i = 0; i < h.size() / 4; i++) f[i] = nd(rng);
@@ -105,9 +141,11 @@ int main(int argc, char ** argv) {
     double cs = 0, mx = 0;
     for (float v : o0) { cs += v; mx = std::max(mx, (double) std::fabs(v)); }
     const char * mode = getenv("GGML_CPY_OPS");
-    printf("%s %s ops/graph=%d  %.2f us/op  %.1f GB/s  checksum=%.6e maxabs=%.4e  [%s]\n", op.c_str(),
-           op == "gemv" ? (std::string(argv[2]) + " N=" + argv[3] + " K=" + argv[4]).c_str()
-                        : (std::string("ncols=") + argv[2] + " nrows=" + argv[3] + " mul=" + argv[4]).c_str(),
+    std::string desc = op == "gemm" ? (std::string(argv[2]) + " N=" + argv[3] + " K=" + argv[4] + " M=" + argv[5])
+                     : op == "gemv" ? (std::string(argv[2]) + " N=" + argv[3] + " K=" + argv[4])
+                     : op == "fa" ? (std::string("n_kv=") + argv[2] + " H=" + argv[3] + " Hkv=" + argv[4] + " D=" + argv[5])
+                     : (std::string("ncols=") + argv[2] + " nrows=" + argv[3] + " mul=" + argv[4]);
+    printf("%s %s ops/graph=%d  %.2f us/op  %.1f GB/s  checksum=%.6e maxabs=%.4e  [%s]\n", op.c_str(), desc.c_str(),
            R, us, op_bytes / us / 1e3, cs, mx, mode && *mode ? mode : "ggml");
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);

@@ -1,7 +1,7 @@
 From db80b491847bbe7b7544f58c7765ce1ac5127337 Mon Sep 17 00:00:00 2001
 From: kevin <kevinzs2060@gmail.com>
 Date: Sun, 29 Nov 2026 02:23:32 +0900
-Subject: [PATCH] ggml-hip: opt-in CPY operators (AOT-compiled Triton DSL
+Subject: [PATCH 1/2] ggml-hip: opt-in CPY operators (AOT-compiled Triton DSL
  kernels) for decode GEMV and RMS norm
 
 GGML_CPY_OPS=gemv,rms_norm (or all) routes, when shapes/alignment allow:
@@ -460,6 +460,172 @@ index b54abbea8..80713c3c0 100644
      test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 256, 4, 3, 2 }, 1e-6f, false, false, true, false, true));
      test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 1536, 1, 1, 1 }, 1e-6f, false, false, false, true));
      test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 256, 4, 1, 1 }, 1e-6f, false, false, false, true));
+-- 
+2.53.0
+
+
+From 59edeededf0c3576f79ae511ad91a7d5fa594c61 Mon Sep 17 00:00:00 2001
+From: kevin <kevinzs2060@gmail.com>
+Date: Sun, 29 Nov 2026 03:19:53 +0900
+Subject: [PATCH 2/2] ggml-hip CPY ops: int8 GEMV for all formats, MUL_MAT+ADD
+ fusion, decode FLASH_ATTN_EXT
+
+- IQ4_XS / Q4_0 / Q8_0 GEMV on the int8 path (x quantized like q8_1, dot4) by default;
+  GGML_CPY_OPS_GEMV_F32=1 keeps the f32-dequant kernels
+- MUL_MAT+ADD (bias / residual) fusion hook
+- GGML_CPY_OPS=fa: FLASH_ATTN_EXT with one query token (f16 KV, D 128/256, G 1/2/4/6/8):
+  split kernel + combine kernel, scratch from the pool; strides must be multiples of 16
+  (AOT divisibility hints); split plan uses 2 x nsm on RDNA (nsm counts WGPs)
+- x quantization matches ggml rounding (correctly rounded x / d, roundf)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/cpy-ops.cu | 84 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 81 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/cpy-ops.cu b/ggml/src/ggml-cuda/cpy-ops.cu
+index 0b84655e7..d2c126aba 100644
+--- a/ggml/src/ggml-cuda/cpy-ops.cu
++++ b/ggml/src/ggml-cuda/cpy-ops.cu
+@@ -4,12 +4,13 @@
+ #include <cstring>
+ #include <string>
+ #include <atomic>
++#include <algorithm>
+ #include <cstdio>
+ 
+ #ifdef GGML_HIP_CPY_OPS
+ #include "cpyops.h"
+ 
+-enum : unsigned { CPY_GEMV = 1u << 0, CPY_RMS = 1u << 1 };
++enum : unsigned { CPY_GEMV = 1u << 0, CPY_RMS = 1u << 1, CPY_FA = 1u << 2 };
+ 
+ static unsigned cpy_mask() {
+     static const unsigned m = [] {
+@@ -20,6 +21,7 @@ static unsigned cpy_mask() {
+         if (s.find(",all,") != std::string::npos) return ~0u;
+         if (s.find(",gemv,") != std::string::npos) r |= CPY_GEMV;
+         if (s.find(",rms_norm,") != std::string::npos) r |= CPY_RMS;
++        if (s.find(",fa,") != std::string::npos) r |= CPY_FA;
+         return r;
+     }();
+     return m;
+@@ -27,9 +29,9 @@ static unsigned cpy_mask() {
+ 
+ // GGML_CPY_OPS_STATS=1: count CPY launches and fallbacks to ggml, printed at exit
+ enum { ST_GEMV_IQ4, ST_GEMV_Q4_0, ST_GEMV_Q8_0, ST_GEMV_FALLBACK, ST_RMS, ST_RMS_MUL, ST_RMS_FALLBACK, ST_GLU,
+-       ST_GLU_FALLBACK, ST_ADD, ST_ADD_FALLBACK, ST_N };
++       ST_GLU_FALLBACK, ST_ADD, ST_ADD_FALLBACK, ST_FA, ST_FA_FALLBACK, ST_N };
+ static const char * st_name[ST_N] = {"gemv_iq4_xs", "gemv_q4_0", "gemv_q8_0", "mul_mat->ggml", "rms_norm", "rms_norm*mul",
+-                                     "rms_norm->ggml", "gemv_glu", "gemv_glu->ggml", "gemv_add", "gemv_add->ggml"};
++                                     "rms_norm->ggml", "gemv_glu", "gemv_glu->ggml", "gemv_add", "gemv_add->ggml", "fa", "fa->ggml"};
+ static std::atomic<long> st[ST_N];
+ static void st_dump() {
+     fprintf(stderr, "CPY ops stats:");
+@@ -101,6 +103,11 @@ static bool cpy_gemv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+         case GGML_TYPE_Q4_0: {
+             if (K % 32 || w->nb[1] % 2) return false;
+             const int nb = (int) (K / 32), rs = (int) (w->nb[1] / 2), n = (int) N;
++            if (use_i8()) {
++                cpy_qx q(ctx, x);
++                e = cpyops_gemv_q4_0_i8_b4_w2(s, g(N, 4), 1, 1, w->data, q.xq, q.xd, q.xs, dst->data, nb, n, rs);
++                break;
++            }
+             if (N >= 100000) e = cpyops_gemv_q4_0_b4_k4_w1(s, g(N, 4), 1, 1, w->data, x->data, dst->data, nb, n, rs);
+             else             e = cpyops_gemv_q4_0_b2_k8_w1(s, g(N, 2), 1, 1, w->data, x->data, dst->data, nb, n, rs);
+             break;
+@@ -108,6 +115,11 @@ static bool cpy_gemv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+         case GGML_TYPE_Q8_0: {
+             if (K % 32 || w->nb[1] % 2) return false;
+             const int nb = (int) (K / 32), rs = (int) (w->nb[1] / 2), n = (int) N;
++            if (use_i8()) {
++                cpy_qx q(ctx, x);
++                e = cpyops_gemv_q8_0_i8_b2_w1(s, g(N, 2), 1, 1, w->data, q.xq, q.xd, dst->data, nb, n, rs);
++                break;
++            }
+             if (K >= 16384) e = cpyops_gemv_q8_0_b4_k4_w2(s, g(N, 4), 1, 1, w->data, x->data, dst->data, nb, n, rs);
+             else            e = cpyops_gemv_q8_0_b1_k8_w1(s, g(N, 1), 1, 1, w->data, x->data, dst->data, nb, n, rs);
+             break;
+@@ -230,6 +242,66 @@ static bool cpy_rms(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, co
+     return true;
+ }
+ 
++// FLASH_ATTN_EXT with one query token: split kernel (partials) + combine kernel, scratch from the ggml pool
++using fa_split_fn = hipError_t (*)(hipStream_t, unsigned, unsigned, unsigned, void *, void *, void *, void *, void *, void *,
++                                   void *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float);
++using fa_comb_fn = hipError_t (*)(hipStream_t, unsigned, unsigned, unsigned, void *, void *, void *, int32_t);
++#define CPY_FA_ROW(Dh, G) {cpyops_fa_split_d##Dh##_g##G, cpyops_fa_split_d##Dh##_g##G##_m, cpyops_fa_combine_d##Dh##_g##G}
++struct fa_fns { fa_split_fn nomask, mask; fa_comb_fn comb; };
++static const int fa_g[5] = {1, 2, 4, 6, 8};
++static const fa_fns fa_tab[2][5] = {
++    {CPY_FA_ROW(128, 1), CPY_FA_ROW(128, 2), CPY_FA_ROW(128, 4), CPY_FA_ROW(128, 6), CPY_FA_ROW(128, 8)},
++    {CPY_FA_ROW(256, 1), CPY_FA_ROW(256, 2), CPY_FA_ROW(256, 4), CPY_FA_ROW(256, 6), CPY_FA_ROW(256, 8)}};
++#undef CPY_FA_ROW
++
++static bool cpy_fa(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * Q = dst->src[0], * Kt = dst->src[1], * V = dst->src[2], * mask = dst->src[3];
++    if (dst->src[4] != nullptr) return false;  // attention sinks
++    float scale, max_bias, softcap;
++    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
++    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&softcap, (const float *) dst->op_params + 2, sizeof(float));
++    if (max_bias != 0.0f || softcap != 0.0f) return false;
++    if (Q->type != GGML_TYPE_F32 || Kt->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32) return false;
++    const int64_t Dh = Q->ne[0], H = Q->ne[2], Hkv = Kt->ne[2], n_kv = Kt->ne[1];
++    if (Q->ne[1] != 1 || Q->ne[3] != 1 || Kt->ne[3] != 1 || V->ne[3] != 1 || Kt->ne[0] != Dh || V->ne[0] != Dh || V->ne[1] != n_kv ||
++        V->ne[2] != Hkv || (Dh != 128 && Dh != 256) || Hkv == 0 || H % Hkv != 0) return false;
++    const int G = (int) (H / Hkv);
++    int gi = -1;
++    for (int i = 0; i < 5; i++) if (fa_g[i] == G) gi = i;
++    if (gi < 0) return false;
++    if (Q->nb[0] != 4 || Kt->nb[0] != 2 || V->nb[0] != 2 || Q->nb[2] % 4 || Kt->nb[1] % 2 || Kt->nb[2] % 2 || V->nb[1] % 2 ||
++        V->nb[2] % 2) return false;
++    if (!ggml_is_contiguous(dst) || dst->ne[0] != Dh || dst->ne[1] != H || dst->ne[2] != 1) return false;
++    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[0] < n_kv || mask->ne[2] != 1 || mask->ne[3] != 1 || !ok_ptr(mask->data))) return false;
++    if (!ok_ptr(Q->data) || !ok_ptr(Kt->data) || !ok_ptr(V->data) || !ok_ptr(dst->data) || !ok_size(Kt) || !ok_size(V)) return false;
++    if (n_kv < 1 || n_kv >= INT32_MAX / 2) return false;
++    // the AOT specialization assumes these strides (in elements) are multiples of 16 (tt.divisibility 16)
++    if ((Q->nb[2] / 4) % 16 || (Kt->nb[1] / 2) % 16 || (Kt->nb[2] / 2) % 16 || (V->nb[1] / 2) % 16 || (V->nb[2] / 2) % 16) return false;
++    // split plan: about one workgroup per CU, whole 16-token tiles per split. On RDNA, HIP's
++    // multiProcessorCount (ggml nsm) counts WGPs = 2 CUs each (gfx1151: 20 -> 40 CUs).
++    const auto & dinfo = ggml_cuda_info().devices[ctx.device];
++    const int ncu = GGML_CUDA_CC_IS_RDNA(dinfo.cc) ? 2 * dinfo.nsm : dinfo.nsm;
++    const int64_t ntile = (n_kv + 15) / 16;
++    const int64_t want = std::max<int64_t>(1, std::min<int64_t>(ntile, (ncu + Hkv - 1) / Hkv));
++    const int64_t split_tok = ((n_kv + want - 1) / want + 15) / 16 * 16;
++    const int64_t nsplit = (n_kv + split_tok - 1) / split_tok;
++    const int GM = G == 6 ? 8 : G;
++    ggml_cuda_pool_alloc<float> part_o(ctx.pool(), nsplit > 1 ? Hkv * nsplit * GM * Dh : 1);
++    ggml_cuda_pool_alloc<float> part_ml(ctx.pool(), nsplit > 1 ? Hkv * nsplit * 2 * GM : 1);
++    const fa_fns & f = fa_tab[Dh == 256][gi];
++    hipStream_t s = ctx.stream();
++    CUDA_CHECK((mask ? f.mask : f.nomask)(s, (unsigned) Hkv, (unsigned) nsplit, 1, Q->data, Kt->data, V->data,
++                                          mask ? mask->data : Q->data, dst->data, part_o.get(), part_ml.get(), (int) n_kv,
++                                          (int) split_tok, (int) nsplit, (int) (Q->nb[2] / 4), (int) (Kt->nb[1] / 2),
++                                          (int) (Kt->nb[2] / 2), (int) (V->nb[1] / 2), (int) (V->nb[2] / 2),
++                                          scale * 1.4426950408889634f));
++    if (nsplit > 1) {
++        CUDA_CHECK(f.comb(s, (unsigned) (Hkv * G), 1, 1, part_o.get(), part_ml.get(), dst->data, (int) nsplit));
++    }
++    return true;
++}
++
+ bool ggml_cuda_cpy_ops_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const unsigned m = cpy_mask();
+     if (m == 0) return false;
+@@ -248,6 +320,12 @@ bool ggml_cuda_cpy_ops_forward(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+             if (!ok) st[ST_RMS_FALLBACK]++;
+             return ok;
+         }
++        case GGML_OP_FLASH_ATTN_EXT: {
++            if (!(m & CPY_FA)) return false;
++            const bool ok = cpy_fa(ctx, dst);
++            st[ok ? ST_FA : ST_FA_FALLBACK]++;
++            return ok;
++        }
+         default: return false;
+     }
+ }
 -- 
 2.53.0
 
