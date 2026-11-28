@@ -363,6 +363,7 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
                 *ftt_beta = beta;
                 *ftt_decay = decay;
             };
+            bool ftt_norm_ran = false;
             using ftt_gate_t = decltype(ftt_gate_of);
             void (*const ftt_gate_call)(void *, int64_t, float *, float *) = [](void *context, int64_t value_head,
                     float *ftt_beta, float *ftt_decay) { (*static_cast<ftt_gate_t *>(context))(value_head, ftt_beta, ftt_decay); };
@@ -409,9 +410,9 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
                     {{ call.value_heads }}LL, {{ call.key_heads }}LL, {{ call.repeats }}LL, {{ call.value_dim }}LL,
                     {{ "true" if call.tiled_value_heads else "false" }}, {{ call.qk_norm_epsilon | cppfloat }},
                     {{ "true" if call.qk_norm_add else "false" }}, {{ call.query_scale | cppfloat }}{% if ftt_norm_fuse %},
-                    ftt_norm_dense > 0 ? &ftt_norm : nullptr, ftt_gate_call, &ftt_gate_of{% endif %})) {
+                    ftt_norm_dense > 0 ? &ftt_norm : nullptr, ftt_gate_call, &ftt_gate_of, &ftt_norm_ran{% endif %})) {
 {% if ftt_norm_fuse %}
-                {{ call.symbol }}__norm_fused = ftt_norm_dense > 0;
+                {{ call.symbol }}__norm_fused = ftt_norm_ran;
 {% endif %}
                 return;
             }

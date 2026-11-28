@@ -112,6 +112,85 @@ __attribute__((destructor, used)) static void pool_unload() {
     g_pool.started = 0;
 }
 
+// ---- side threads -----------------------------------------------------------
+// Two more resident threads for scalar work beside a pool job (the cDSP runs six hardware threads; the
+// pool's four run HVX, the side threads must not): side(context, i, 2) on each while the parts run. They
+// spin only briefly between jobs (their spin would take issue slots from the HVX threads).
+constexpr unsigned pool_side_workers = 2;
+struct side_state {
+    part_job job;
+    void *context;
+    alignas(8) unsigned generation;
+    unsigned remaining;
+    unsigned sleeping;
+    int started;
+    unsigned created;
+    int stop;
+    qurt_thread_t threads[pool_side_workers];
+};
+inline side_state g_side;
+alignas(8) inline unsigned char g_side_stacks[pool_side_workers][pool_stack_bytes];
+
+inline void side_worker(void *argument) {
+    const unsigned index = static_cast<unsigned>(reinterpret_cast<uintptr_t>(argument));
+    constexpr unsigned long long spin_ticks = 384;  // 20 us of the 19.2 MHz qtimer
+    unsigned seen = 0;
+    for (;;) {
+        unsigned now = __atomic_load_n(&g_side.generation, __ATOMIC_ACQUIRE);
+        if (now == seen) {
+            const unsigned long long start = HAP_perf_get_qtimer_count();
+            while ((now = __atomic_load_n(&g_side.generation, __ATOMIC_ACQUIRE)) == seen
+                   && HAP_perf_get_qtimer_count() - start < spin_ticks)
+                __asm__ __volatile__("pause(#64)" ::: "memory");
+        }
+        if (now == seen) {
+            __atomic_fetch_add(&g_side.sleeping, 1u, __ATOMIC_SEQ_CST);
+            qurt_futex_wait(&g_side.generation, static_cast<int>(seen));
+            __atomic_fetch_sub(&g_side.sleeping, 1u, __ATOMIC_SEQ_CST);
+            continue;
+        }
+        seen = now;
+        if (__atomic_load_n(&g_side.stop, __ATOMIC_ACQUIRE)) qurt_thread_exit(0);
+        g_side.job(g_side.context, index, pool_side_workers);
+        __atomic_fetch_sub(&g_side.remaining, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+inline bool side_start() {
+    if (g_side.started) return g_side.started > 0;
+    int priority = qurt_thread_get_priority(qurt_thread_get_id());
+    if (priority < 1) priority = 1;
+    if (priority > 254) priority = 254;
+    for (unsigned i = 0; i < pool_side_workers; ++i) {
+        qurt_thread_attr_t attributes;
+        qurt_thread_attr_init(&attributes);
+        qurt_thread_attr_set_stack_addr(&attributes, g_side_stacks[i]);
+        qurt_thread_attr_set_stack_size(&attributes, pool_stack_bytes);
+        qurt_thread_attr_set_priority(&attributes, static_cast<unsigned short>(priority));
+        if (qurt_thread_create(&g_side.threads[i], &attributes, side_worker,
+                               reinterpret_cast<void *>(static_cast<uintptr_t>(i))) != QURT_EOK) {
+            g_side.started = -1;  // jobs run without side threads (callers must not need them)
+            return false;
+        }
+        ++g_side.created;
+    }
+    g_side.started = 1;
+    return true;
+}
+
+__attribute__((destructor, used)) static void side_unload() {
+    if (!g_side.created) return;
+    __atomic_store_n(&g_side.stop, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_side.generation, 1u, __ATOMIC_SEQ_CST);
+    qurt_futex_wake(&g_side.generation, static_cast<int>(pool_side_workers));
+    for (unsigned i = 0; i < g_side.created; ++i) {
+        int status;
+        qurt_thread_join(g_side.threads[i], &status);
+    }
+    g_side.created = 0;
+    g_side.started = 0;
+}
+
 // Run job(context, part, parts) for every part; returns when all are done.
 inline void parallel_parts(part_job job, void *context) {
     if (!pool_start()) {
@@ -126,6 +205,27 @@ inline void parallel_parts(part_job job, void *context) {
         qurt_futex_wake(&g_pool.generation, static_cast<int>(pool_workers));
     job(context, 0, pool_parts);
     while (__atomic_load_n(&g_pool.remaining, __ATOMIC_ACQUIRE)) __asm__ __volatile__("pause(#16)" ::: "memory");
+}
+
+// job on the pool's parts and side on the side threads at once; returns when both are done. Without side
+// threads only job runs: work given to side must also be reachable from job.
+inline void parallel_parts_side(part_job job, void *context, part_job side, void *side_context) {
+#if !defined(FTT_HEXAGON_NO_SIDE_THREADS)
+    if (pool_start() && side_start()) {
+        g_side.job = side;
+        g_side.context = side_context;
+        __atomic_store_n(&g_side.remaining, pool_side_workers, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_side.generation, 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&g_side.sleeping, __ATOMIC_SEQ_CST))
+            qurt_futex_wake(&g_side.generation, static_cast<int>(pool_side_workers));
+        parallel_parts(job, context);
+        while (__atomic_load_n(&g_side.remaining, __ATOMIC_ACQUIRE)) __asm__ __volatile__("pause(#16)" ::: "memory");
+        return;
+    }
+#endif
+    (void)side;
+    (void)side_context;
+    parallel_parts(job, context);
 }
 
 // body(begin, end) over [0, n) in pool_parts contiguous ranges, in parallel.

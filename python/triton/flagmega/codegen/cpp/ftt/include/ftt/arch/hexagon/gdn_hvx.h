@@ -221,20 +221,117 @@ inline void gdn_normalize_head(const gdn_delta_job &job, int64_t key_head, float
 #ifndef FTT_GDN_DELTA_ROWS
 #define FTT_GDN_DELTA_ROWS 4
 #endif
+// ---- the scalar work of a decode call beside its rows ---------------------------------------------
+// Per value head h: the normalized q and k of its key head (once per key head) and its silu(z)
+// ("prep", before its rows), and its output norm ("out", after them). The tasks are taken in the order the
+// parts consume the heads, from two counters, by the side threads (pool.h) and by every part that waits for
+// its next head or is done with its rows: they complete without the side threads too, and each one runs
+// the operations of the serial form (bitwise its results).
+constexpr int64_t gdn_max_heads = 128, gdn_max_key_heads = 64, gdn_max_act = 16384;
+struct gdn_flow {
+    unsigned epoch;  // this call's value of the ready stamps
+    unsigned next_norm, next_silu, outs_done;
+    int64_t key_count;
+    int64_t key_order[gdn_max_key_heads];       // key heads in the order the parts need them
+    int64_t heads;
+    int64_t order[gdn_max_heads];               // heads in the order the parts reach them
+    unsigned act_ready[gdn_max_heads], key_ready[gdn_max_key_heads], core_ready[gdn_max_heads];
+    unsigned out_claim[gdn_max_heads];          // == epoch once some thread runs the head's out task
+};
+alignas(128) inline gdn_flow g_gdn_flow;
+alignas(128) inline float g_gdn_act[gdn_max_act];  // silu(z) of every value
+template <int KeyDim> inline float *gdn_normalized() {  // kn[KeyDim] then qn[KeyDim] per key head
+    alignas(128) static float buffer[gdn_max_key_heads * 2 * KeyDim];
+    return buffer;
+}
+inline int64_t gdn_key_head(const gdn_delta_job &job, int64_t head) {
+    return job.tiled ? head % job.key_heads : head / job.repeats;
+}
+
+// Normalization tasks (one per key head, in the order the parts need them) come first, then the silu tasks
+// (one per value head): the rows wait only for the former.
+template <int KeyDim> inline bool gdn_take_norm(const gdn_delta_job &job, gdn_flow &flow) {
+    const int64_t i = __atomic_fetch_add(&flow.next_norm, 1u, __ATOMIC_ACQ_REL);
+    if (i >= flow.key_count) return false;
+    const int64_t key_head = flow.key_order[i];
+    gdn_normalize_head<KeyDim>(job, key_head, gdn_normalized<KeyDim>() + key_head * 2 * KeyDim);
+    __atomic_store_n(&flow.key_ready[key_head], flow.epoch, __ATOMIC_RELEASE);
+    return true;
+}
+inline bool gdn_take_silu(const gdn_delta_job &job, gdn_flow &flow) {
+    if (!job.norm) return false;
+    const int64_t i = __atomic_fetch_add(&flow.next_silu, 1u, __ATOMIC_ACQ_REL);
+    if (i >= flow.heads) return false;
+    const int64_t head = flow.order[i];
+#if defined(FTT_GDN_ABL_NOSILU)  // measurement builds only
+    for (int64_t v = 0; v < job.value_dim; ++v) g_gdn_act[head * job.value_dim + v] = job.norm->z[head * job.value_dim + v];
+#else
+    gdn_silu_values(job.norm->z + head * job.value_dim, g_gdn_act + head * job.value_dim, job.value_dim);
+#endif
+    __atomic_store_n(&flow.act_ready[head], flow.epoch, __ATOMIC_RELEASE);
+    return true;
+}
+template <int KeyDim> inline bool gdn_take_prep(const gdn_delta_job &job, gdn_flow &flow) {
+    return gdn_take_norm<KeyDim>(job, flow) || gdn_take_silu(job, flow);
+}
+
+// The norm phase's per-head loop (its operations and order) for a head whose core values are in, by the
+// first thread to claim it: the head's part right after its rows when the silu is in (Vector: the three
+// products on HVX, the IEEE products of the scalar form), else a side thread (scalar) or the part at its end.
+template <bool Vector = false>
+inline bool gdn_out(const gdn_delta_job &job, gdn_flow &flow, int64_t head) {
+    if (__atomic_exchange_n(&flow.out_claim[head], flow.epoch, __ATOMIC_ACQ_REL) == flow.epoch) return false;
+    while (__atomic_load_n(&flow.act_ready[head], __ATOMIC_ACQUIRE) != flow.epoch)
+        __asm__ __volatile__("pause(#8)" ::: "memory");
+    const gdn_output_norm *const norm = job.norm;
+    const float *const core = job.core + head * job.value_dim;
+    const float *const act = g_gdn_act + head * job.value_dim;
+    float square_sum = 0.0f;
+    FTT_NO_UNROLL
+    for (int64_t i = 0; i < job.value_dim; ++i) {
+        const float value = core[i];
+        square_sum += value * value;
+    }
+    const float inverse_rms = ftt::rsqrt(square_sum / float(job.value_dim) + norm->epsilon);
+    float *const out = norm->result + head * job.value_dim;
+    int64_t i = 0;
+    if constexpr (Vector) {
+        const HVX_Vector r = hvx_splat_sf(inverse_rms);
+        for (; i + 32 <= job.value_dim; i += 32)
+            *reinterpret_cast<HVX_UVector *>(out + i) = Q6_Vsf_vmpy_VsfVsf(
+                Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(*reinterpret_cast<const HVX_UVector *>(core + i), r),
+                                   *reinterpret_cast<const HVX_UVector *>(norm->weight + i)),
+                *reinterpret_cast<const HVX_UVector *>(act + i));
+    }
+    // Scalar (the side threads run no HVX).
+#pragma clang loop vectorize(disable) interleave(disable)
+    for (; i < job.value_dim; ++i)
+        out[i] = ((core[i] * inverse_rms) * norm->weight[i]) * act[i];
+    __atomic_fetch_add(&flow.outs_done, 1u, __ATOMIC_RELEASE);
+    return true;
+}
+
+// A side thread's share: prep tasks in order, then out tasks.
+template <int KeyDim> inline void gdn_side_part(void *opaque, unsigned, unsigned) {
+    const auto &job = *static_cast<const gdn_delta_job *>(opaque);
+    gdn_flow &flow = g_gdn_flow;
+    while (gdn_take_prep<KeyDim>(job, flow)) {}
+    if (!job.norm) return;
+    for (int64_t i = 0; i < flow.heads; ++i) {  // out tasks as the heads complete, in order
+        const int64_t head = flow.order[i];
+        while (__atomic_load_n(&flow.core_ready[head], __ATOMIC_ACQUIRE) != flow.epoch)
+            __asm__ __volatile__("pause(#8)" ::: "memory");
+        gdn_out(job, flow, head);
+    }
+}
+
 template <int KeyDim>
 inline void gdn_delta_part(void *opaque, unsigned part, unsigned parts) {
     const auto &job = *static_cast<const gdn_delta_job *>(opaque);
     constexpr int vectors = KeyDim / 32;
     constexpr int R = FTT_GDN_DELTA_ROWS;  // rows per step: their two reductions shared (hvx_sum_rows_sf)
-    // Each part normalizes the key heads of its own value heads (no serial pass before the parts).
-    alignas(128) static float normalized[pool_parts][2 * KeyDim];
-    float *const kn_buffer = normalized[part];
-    // The head's silu(z) as its rows go by (scalar work beside the vector work), for the fused norm.
-    constexpr int64_t act_capacity = 512;
-    alignas(128) static float activations[pool_parts][act_capacity];
-    const gdn_output_norm *const norm = job.value_dim <= act_capacity ? job.norm : nullptr;
-    float *const act = activations[part];
-    int64_t normalized_head = -1;
+    gdn_flow &flow = g_gdn_flow;
+    const gdn_output_norm *const norm = job.norm;
     const int64_t first = job.value_heads * part / parts, last = job.value_heads * (part + 1) / parts;
 #if defined(FTT_HEXAGON_HMX) && !defined(FTT_GDN_NO_DMA)
     // Chunk c of the part's rows: read into buffer c % 4 two chunks ahead, written back from it after its rows.
@@ -279,13 +376,14 @@ inline void gdn_delta_part(void *opaque, unsigned part, unsigned parts) {
     }
 #endif
     for (int64_t head = first; head < last; ++head) {
-        const int64_t key_head = job.tiled ? head % job.key_heads : head / job.repeats;
-        if (key_head != normalized_head) {
-            gdn_normalize_head<KeyDim>(job, key_head, kn_buffer);
-            normalized_head = key_head;
-        }
-        const auto *kn = reinterpret_cast<const HVX_Vector *>(kn_buffer);
+        const int64_t key_head = gdn_key_head(job, head);
+        // This head's gates, key-head normalization and silu (prep tasks): help with the next ones
+        // until they are done.
+        while (__atomic_load_n(&flow.key_ready[key_head], __ATOMIC_ACQUIRE) != flow.epoch)
+            if (!gdn_take_norm<KeyDim>(job, flow)) __asm__ __volatile__("pause(#8)" ::: "memory");
+        const auto *kn = reinterpret_cast<const HVX_Vector *>(gdn_normalized<KeyDim>() + key_head * 2 * KeyDim);
         const auto *qn = kn + vectors;
+        // The gates by the head's own part (the template's callback may hold HVX code; side threads run none).
         float beta, decay;
         if (job.gate) {
             job.gate(job.gate_context, head, &beta, &decay);
@@ -334,16 +432,6 @@ inline void gdn_delta_part(void *opaque, unsigned part, unsigned parts) {
             *reinterpret_cast<HVX_Vector *>(lanes) = hvx_sum_rows_sf<R>(core);
             for (int r = 0; r < R; ++r) job.core[value + r] = lanes[gdn_row_lane<R>(r)];
         };
-        // The head's silu(z) for the fused norm: scalar calls, kept out of the vector steps (HVX registers
-        // do not survive a call).
-        const unsigned long long t_s = FTT_GDN_T();
-        if (norm)
-#if defined(FTT_GDN_ABL_NOSILU)  // measurement builds only
-            for (int64_t i = 0; i < job.value_dim; ++i) act[i] = norm->z[head * job.value_dim + i];
-#else
-            gdn_silu_values(norm->z + head * job.value_dim, act, job.value_dim);
-#endif
-        if (part == 0) FTT_GDN_PHASE(1, t_s);
         const unsigned long long t_r = FTT_GDN_T();
         for (; v + R <= job.value_dim; v += R) {
             const int64_t value = head * job.value_dim + v;
@@ -386,21 +474,10 @@ inline void gdn_delta_part(void *opaque, unsigned part, unsigned parts) {
             job.core[value] = hvx_sum_sf(core);
         }
         if (part == 0) FTT_GDN_PHASE(2, t_r);
-        const unsigned long long t_o = FTT_GDN_T();
-        if (norm) {  // the norm phase's per-head loop (its operations and order)
-            const float *const core = job.core + head * job.value_dim;
-            float square_sum = 0.0f;
-            FTT_NO_UNROLL
-            for (int64_t i = 0; i < job.value_dim; ++i) {
-                const float value = core[i];
-                square_sum += value * value;
-            }
-            const float inverse_rms = ftt::rsqrt(square_sum / float(job.value_dim) + norm->epsilon);
-            float *const out = norm->result + head * job.value_dim;
-            for (int64_t i = 0; i < job.value_dim; ++i)
-                out[i] = ((core[i] * inverse_rms) * norm->weight[i]) * act[i];
+        if (norm) {
+            __atomic_store_n(&flow.core_ready[head], flow.epoch, __ATOMIC_RELEASE);  // its out task may run
+            if (__atomic_load_n(&flow.act_ready[head], __ATOMIC_ACQUIRE) == flow.epoch) gdn_out<true>(job, flow, head);
         }
-        if (part == 0) FTT_GDN_PHASE(3, t_o);
     }
 #if defined(FTT_HEXAGON_HMX) && !defined(FTT_GDN_NO_DMA)
     if (dma && chunk >= 0) {  // the last chunk back, then every write done before the part returns
@@ -412,6 +489,9 @@ inline void gdn_delta_part(void *opaque, unsigned part, unsigned parts) {
             if (reads[b] && !reads[b]->done) udma_wait(reads[b]);
     }
 #endif
+    while (gdn_take_prep<KeyDim>(job, flow)) {}  // (a part with no heads)
+    if (norm)  // this part's heads whose out task no side thread took yet
+        for (int64_t head = first; head < last; ++head) gdn_out<true>(job, flow, head);
 }
 
 // True when the call's q/k/v, state and core buffers are FP32 (the HVX path).
@@ -430,7 +510,8 @@ template <int KeyDim, class Q, class S, class C>
 inline bool gdn_delta_rule(const Q *qkv_any, S *state_any, C *core_any, const float *gates, int64_t value_heads,
                            int64_t key_heads, int64_t repeats, int64_t value_dim, bool tiled, float epsilon,
                            bool norm_add, float query_scale, const gdn_output_norm *norm = nullptr,
-                           void (*gate)(void *, int64_t, float *, float *) = nullptr, void *gate_context = nullptr) {
+                           void (*gate)(void *, int64_t, float *, float *) = nullptr, void *gate_context = nullptr,
+                           bool *norm_fused = nullptr) {
     static_assert(KeyDim % 32 == 0, "key_dim must fill HVX vectors");
     if constexpr (!gdn_hvx_types<const Q *, S *, C *>()) {
         return false;
@@ -439,10 +520,36 @@ inline bool gdn_delta_rule(const Q *qkv_any, S *state_any, C *core_any, const fl
 #if defined(FTT_HEXAGON_HMX) && !defined(FTT_GDN_NO_DMA)
     vtcm = q8_0_vtcm();
 #endif
+    if (value_heads > gdn_max_heads || key_heads > gdn_max_key_heads) __builtin_trap();
+    if (norm && value_heads * value_dim > gdn_max_act) norm = nullptr;  // the norm phase runs after the core
+    if (norm_fused) *norm_fused = norm != nullptr;
     gdn_delta_job job{qkv_any, state_any, core_any, gates, value_heads, key_heads, repeats, KeyDim, value_dim,
                       tiled, norm_add, epsilon, query_scale, norm, vtcm, gate, gate_context};
+    // The heads in the order the parts reach them (their t-th heads, part by part); the first head of each
+    // key head in that order normalizes it.
+    gdn_flow &flow = g_gdn_flow;
+    flow.epoch += 1;
+    if (!flow.epoch) flow.epoch = 1;  // 0 is never ready
+    flow.next_norm = flow.next_silu = flow.outs_done = 0;
+    flow.key_count = 0;
+    flow.heads = value_heads;
+    bool seen[gdn_max_key_heads] = {};
+    int64_t n = 0;
+    for (int64_t t = 0; n < value_heads; ++t)
+        for (unsigned p = 0; p < pool_parts; ++p) {
+            const int64_t first = value_heads * p / pool_parts, last = value_heads * (p + 1) / pool_parts;
+            if (first + t >= last) continue;
+            const int64_t head = first + t, key_head = gdn_key_head(job, head);
+            flow.order[n] = head;
+            if (!seen[key_head]) flow.key_order[flow.key_count++] = key_head;
+            seen[key_head] = true;
+            ++n;
+        }
     const unsigned long long t_p = FTT_GDN_T();
-    parallel_parts(gdn_delta_part<KeyDim>, &job);
+    parallel_parts_side(gdn_delta_part<KeyDim>, &job, gdn_side_part<KeyDim>, &job);
+    if (norm)
+        while (__atomic_load_n(&flow.outs_done, __ATOMIC_ACQUIRE) < unsigned(value_heads))
+            __asm__ __volatile__("pause(#8)" ::: "memory");
     FTT_GDN_PHASE(4, t_p);
     return true;
     }
