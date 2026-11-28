@@ -18,7 +18,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 class _Hip:
 
-    def __init__(self, hsaco):
+    def __init__(self, hsaco, names=("moe_align_block_size_kernel", "count_and_sort_expert_tokens_kernel",
+                                     "empty_kernel")):
         torch.cuda.init()
         torch.empty(1, device="cuda")  # make torch create the context
         lib = glob.glob(os.path.join(os.path.dirname(torch.__file__), "lib", "libamdhip64.so*"))[0]
@@ -26,7 +27,7 @@ class _Hip:
         self.mod = C.c_void_p()
         self._chk(self.rt.hipModuleLoad(C.byref(self.mod), hsaco.encode()), "hipModuleLoad")
         self.fn = {}
-        for name in ("moe_align_block_size_kernel", "count_and_sort_expert_tokens_kernel", "empty_kernel"):
+        for name in names:
             f = C.c_void_p()
             self._chk(self.rt.hipModuleGetFunction(C.byref(f), self.mod, name.encode()), name)
             self.fn[name] = f
@@ -183,3 +184,45 @@ def moe_align_tle(topk_ids, num_experts, block_size, sorted_ids, expert_ids, pos
     finally:
         M.moe_align_block_size_stage1 = saved
         M.HAS_TLE = False
+
+
+# ---------------------------------------------------------------- strong HIP C (same algorithm as CPY)
+
+_strong = None
+_strong_hist = {}
+
+
+def strong():
+    global _strong
+    if _strong is None:
+        _strong = _Hip(os.path.join(HERE, "moe_align_strong.hsaco"), ("strong_fused", "strong_hist", "strong_scatter", "strong2_fused",
+                                                                    "strong2_hist", "strong2_scatter"))
+    return _strong
+
+
+def moe_align_hip_strong(topk_ids, num_experts, block_size, sorted_ids, expert_ids, post_pad, cumsum=None,
+                         min_numel=2048, tokens_per_wg=512, max_wg=40, ver=""):
+    assert num_experts <= 256
+    h = strong()
+    numel = topk_ids.numel()
+    P = lambda t: C.c_void_p(t.data_ptr())
+    I = C.c_int32
+    if numel < min_numel:
+        h.launch(f"strong{ver}_fused", 1, 1024, 0, [P(topk_ids), P(sorted_ids), P(expert_ids), P(post_pad), I(numel),
+                                              I(num_experts), I(block_size), I(sorted_ids.numel()),
+                                              I(expert_ids.numel())])
+        return
+    nwg = max(2, min(max_wg, triton.cdiv(numel, tokens_per_wg)))
+    chunk = triton.cdiv(triton.cdiv(numel, nwg), 512) * 512
+    hist = _strong_hist.get(nwg)
+    if hist is None:
+        hist = _strong_hist[nwg] = torch.empty(nwg * 256, dtype=torch.int32, device="cuda")
+    h.launch(f"strong{ver}_hist", nwg, 256, 0, [P(topk_ids), P(sorted_ids), P(hist), I(numel), I(num_experts),
+                                          I(sorted_ids.numel()), I(chunk)])
+    h.launch(f"strong{ver}_scatter", nwg, 256, 0, [P(topk_ids), P(sorted_ids), P(expert_ids), P(post_pad), P(hist),
+                                             I(numel), I(num_experts), I(block_size), I(expert_ids.numel()),
+                                             I(chunk)])
+
+
+def moe_align_hip_strong2(*a, **k):
+    moe_align_hip_strong(*a, ver="2", **k)

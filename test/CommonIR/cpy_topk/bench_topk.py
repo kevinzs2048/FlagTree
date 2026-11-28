@@ -32,6 +32,11 @@ def gems_topk(x, k):
 
 IMPL = {"torch": lambda x, k: torch.topk(x, k, dim=-1, largest=True, sorted=True), "gems": gems_topk}
 try:
+    import hip_topk
+    IMPL["hip_strong"] = hip_topk.topk_hip_strong
+except Exception as ex:
+    print("hip_strong not available:", ex, file=sys.stderr)
+try:
     import cpy_topk
     IMPL["cpy"] = cpy_topk.topk_cpy
 except ImportError as ex:

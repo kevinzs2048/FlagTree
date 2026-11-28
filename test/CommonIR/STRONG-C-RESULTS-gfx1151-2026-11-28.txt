@@ -1,0 +1,42 @@
+=== moe_align_block_size (graph us); strongC = min(hip_strong, hip_strong2)
+-- mode 1: incorrect=0
+B=16 T=    1 | vllm_hip   5.42 triton  22.79 strongC   3.60 cpy   3.63 | cpy/strongC perf  99.0%
+B=16 T=   16 | vllm_hip   5.49 triton  23.08 strongC   3.84 cpy   3.72 | cpy/strongC perf 103.0%
+B=16 T=  128 | vllm_hip   5.61 triton  23.50 strongC   4.46 cpy   4.14 | cpy/strongC perf 107.6%
+B=16 T=  256 | vllm_hip   5.87 triton  23.42 strongC   5.38 cpy   5.56 | cpy/strongC perf  96.8%
+B=16 T=  512 | vllm_hip   6.27 triton  23.69 strongC   5.54 cpy   5.65 | cpy/strongC perf  98.2%
+B=16 T= 1024 | vllm_hip   7.27 triton  24.14 strongC   5.80 cpy   5.84 | cpy/strongC perf  99.5%
+B=16 T= 2048 | vllm_hip   9.24 triton  25.77 strongC   6.62 cpy   6.74 | cpy/strongC perf  98.2%
+B=16 T= 8192 | vllm_hip  22.73 triton  31.01 strongC  10.78 cpy  11.90 | cpy/strongC perf  90.6%
+B=16 T=16384 | vllm_hip  39.88 triton  38.58 strongC  14.65 cpy  16.42 | cpy/strongC perf  89.2%
+B=64 T=    1 | vllm_hip   5.81 triton  22.93 strongC   5.13 cpy   5.57 | cpy/strongC perf  92.1%
+B=64 T=   16 | vllm_hip   5.87 triton  23.27 strongC   5.85 cpy   5.51 | cpy/strongC perf 106.2%
+B=64 T=  128 | vllm_hip   5.98 triton  23.71 strongC   6.86 cpy   5.66 | cpy/strongC perf 121.3%
+B=64 T=  256 | vllm_hip   6.21 triton  23.68 strongC   5.53 cpy   5.93 | cpy/strongC perf  93.2%
+B=64 T=  512 | vllm_hip   6.59 triton  23.79 strongC   5.64 cpy   5.88 | cpy/strongC perf  95.9%
+B=64 T= 1024 | vllm_hip   7.56 triton  24.25 strongC   5.84 cpy   5.94 | cpy/strongC perf  98.3%
+B=64 T= 2048 | vllm_hip   9.52 triton  25.92 strongC   6.62 cpy   6.70 | cpy/strongC perf  98.9%
+B=64 T= 8192 | vllm_hip  21.30 triton  30.44 strongC  10.25 cpy  11.39 | cpy/strongC perf  90.0%
+B=64 T=16384 | vllm_hip  36.56 triton  37.01 strongC  13.93 cpy  15.67 | cpy/strongC perf  88.9%
+   cpy as % of strongC: min 88.9% max 121.3%
+-- mode 0: incorrect=0
+   cpy as % of strongC: min 89.0% max 122.3%
+=== topk (graph us)
+-- mode 1: incorrect=0
+float32  B= 1 | torch  158.64 gems  140.14 strongC   23.51 cpy   16.63 | cpy/strongC perf 141.4%  cpy vs torch 9.54x
+float32  B= 2 | torch   89.65 gems  157.37 strongC   24.90 cpy   21.21 | cpy/strongC perf 117.4%  cpy vs torch 4.23x
+float32  B= 4 | torch   87.37 gems  217.44 strongC   30.99 cpy   28.79 | cpy/strongC perf 107.7%  cpy vs torch 3.03x
+float32  B= 8 | torch  103.75 gems  317.19 strongC   37.51 cpy   44.70 | cpy/strongC perf  83.9%  cpy vs torch 2.32x
+float32  B=16 | torch  152.54 gems  546.64 strongC   60.41 cpy   64.34 | cpy/strongC perf  93.9%  cpy vs torch 2.37x
+float32  B=32 | torch  253.40 gems  986.12 strongC  110.17 cpy  120.53 | cpy/strongC perf  91.4%  cpy vs torch 2.10x
+float32  B=64 | torch  934.00 gems 1906.30 strongC  327.90 cpy  255.19 | cpy/strongC perf 128.5%  cpy vs torch 3.66x
+bfloat16 B= 1 | torch   41.73 gems  141.09 strongC   20.23 cpy   13.83 | cpy/strongC perf 146.3%  cpy vs torch 3.02x
+bfloat16 B= 2 | torch   58.67 gems  161.25 strongC   21.63 cpy   17.57 | cpy/strongC perf 123.1%  cpy vs torch 3.34x
+bfloat16 B= 4 | torch   54.65 gems  214.25 strongC   23.80 cpy   20.59 | cpy/strongC perf 115.6%  cpy vs torch 2.65x
+bfloat16 B= 8 | torch   70.33 gems  320.65 strongC   31.17 cpy   34.25 | cpy/strongC perf  91.0%  cpy vs torch 2.05x
+bfloat16 B=16 | torch  106.12 gems  552.25 strongC   51.79 cpy   48.92 | cpy/strongC perf 105.9%  cpy vs torch 2.17x
+bfloat16 B=32 | torch  183.93 gems 1004.66 strongC   95.34 cpy   92.71 | cpy/strongC perf 102.8%  cpy vs torch 1.98x
+bfloat16 B=64 | torch  357.73 gems 1913.16 strongC  170.26 cpy  174.68 | cpy/strongC perf  97.5%  cpy vs torch 2.05x
+   cpy as % of strongC: min 83.9% max 146.3%
+-- mode 0: incorrect=0
+   cpy as % of strongC: min 85.9% max 146.5%

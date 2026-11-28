@@ -52,7 +52,8 @@ def _from_key(key, NBITS: tl.constexpr):
 
 
 @triton.jit
-def _radix_select(key, K: tl.constexpr, RADIX_BITS: tl.constexpr, NBITS: tl.constexpr, HIST: tl.constexpr):
+def _radix_select(key, K: tl.constexpr, RADIX_BITS: tl.constexpr, NBITS: tl.constexpr, HIST: tl.constexpr,
+                  PLACE: tl.constexpr = 0):
     """Exact top-K selection on integer keys held in registers. Returns the
     output slot of every element (< K) and the keep mask; ties broken by
     position (prefix sum), so the result is deterministic."""
@@ -89,15 +90,28 @@ def _radix_select(key, K: tl.constexpr, RADIX_BITS: tl.constexpr, NBITS: tl.cons
     # desired == key of the K-th largest; K - k_rem strict winners, then k_rem ties
     gt = key > desired
     eq = key == desired
-    p_gt = tl.cumsum(gt.to(tl.int32), axis=0) - 1
-    p_eq = (K - k_rem) + tl.cumsum(eq.to(tl.int32), axis=0) - 1
-    p = tl.where(gt, p_gt, p_eq)
-    keep = gt | (eq & (p_eq < K))
+    if PLACE == 0:
+        # deterministic: prefix sums over the chunk
+        p_gt = tl.cumsum(gt.to(tl.int32), axis=0) - 1
+        p_eq = (K - k_rem) + tl.cumsum(eq.to(tl.int32), axis=0) - 1
+        p = tl.where(gt, p_gt, p_eq)
+        keep = gt | (eq & (p_eq < K))
+    else:
+        # C-style: two LDS counters hand out slots (only the ~K selected lanes are active)
+        ctr = tle.gpu.alloc([2], dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+        two = tl.arange(0, 2)
+        tl.store(tle.gpu.local_ptr(ctr, (two, )), tl.zeros([2], tl.int32))
+        zero_i = tl.zeros([N], tl.int32)
+        r_gt = tl.atomic_add(tle.gpu.local_ptr(ctr, (zero_i, )), one, mask=gt, sem="relaxed", scope="cta")
+        r_eq = tl.atomic_add(tle.gpu.local_ptr(ctr, (zero_i + 1, )), one, mask=eq, sem="relaxed", scope="cta")
+        p = tl.where(gt, r_gt, (K - k_rem) + r_eq)
+        keep = gt | (eq & (r_eq < k_rem))
     return p, keep
 
 
 @triton.jit
-def cpy_topk_stage1(args, K: tl.constexpr, CHUNK: tl.constexpr, RADIX_BITS: tl.constexpr, HIST: tl.constexpr):
+def cpy_topk_stage1(args, K: tl.constexpr, CHUNK: tl.constexpr, RADIX_BITS: tl.constexpr, HIST: tl.constexpr,
+                    PLACE: tl.constexpr = 0):
     x = args.x
     cand_key = args.cand_key
     cand_idx = args.cand_idx
@@ -112,7 +126,7 @@ def cpy_topk_stage1(args, K: tl.constexpr, CHUNK: tl.constexpr, RADIX_BITS: tl.c
     bits = tl.load(x + row.to(tl.int64) * stride + offs, mask=valid, other=0)
     key = tl.where(valid, _to_key(bits, NBITS), tl.zeros_like(bits))  # padding sorts below everything
 
-    p, keep = _radix_select(key, K, RADIX_BITS, NBITS, HIST)
+    p, keep = _radix_select(key, K, RADIX_BITS, NBITS, HIST, PLACE)
     base = (row * n_chunks + c) * K
     tl.store(cand_key + base + p, key, mask=keep)
     tl.store(cand_idx + base + p, offs, mask=keep)
@@ -120,7 +134,7 @@ def cpy_topk_stage1(args, K: tl.constexpr, CHUNK: tl.constexpr, RADIX_BITS: tl.c
 
 @triton.jit
 def cpy_topk_stage2(args, K: tl.constexpr, P: tl.constexpr, K_PAD: tl.constexpr, RADIX_BITS: tl.constexpr,
-                    HIST: tl.constexpr):
+                    HIST: tl.constexpr, PLACE: tl.constexpr = 0):
     cand_key = args.cand_key
     cand_idx = args.cand_idx
     out_v = args.out_v
@@ -133,7 +147,7 @@ def cpy_topk_stage2(args, K: tl.constexpr, P: tl.constexpr, K_PAD: tl.constexpr,
     m = o < n
     key = tl.load(cand_key + row * n + o, mask=m, other=0)
     idx = tl.load(cand_idx + row * n + o, mask=m, other=0)
-    p, keep = _radix_select(key, K, RADIX_BITS, NBITS, HIST)
+    p, keep = _radix_select(key, K, RADIX_BITS, NBITS, HIST, PLACE)
     # survivors -> LDS slots [0, K), then one small sort of K_PAD packed keys
     sel = tle.gpu.alloc([K_PAD], dtype=tl.uint64, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
     ko = tl.arange(0, K_PAD)
@@ -148,7 +162,9 @@ def cpy_topk_stage2(args, K: tl.constexpr, P: tl.constexpr, K_PAD: tl.constexpr,
     tl.store(out_i + row * K + ko, ii, mask=w)
 
 
-CFG = {"chunk32": 2048, "chunk16": 2048, "radix_bits": 8, "nw1": 2, "nw2": 16, "hist": 0, "stage2": 1}  # gfx1151 sweep
+# gfx1151 sweep: LDS-counter placement (place=1) halves VGPRs vs prefix-sum placement; few WGs -> more warps each
+CFG = {"chunk32": 2048, "chunk16": 2048, "radix_bits": 8, "nw1": 2, "nw1_few": 8, "few_wg": 128, "nw2": 16, "hist": 0,
+       "stage2": 1, "place": 1, "place2": 1}
 CFG.update(_json.loads(_os.environ.get("CPY_TOPK_CFG", "{}")))
 _cache = {}
 
@@ -180,8 +196,10 @@ def topk_cpy(x, k):
         st = _cache[key] = (raw.to_device("cuda"), out_v, out_i, n_chunks, cand_key, cand_idx, x)
     view, out_v, out_i, n_chunks = st[:4]
     cpy_topk_stage1[(n_chunks, rows)](view, K=k, CHUNK=chunk, RADIX_BITS=CFG["radix_bits"], HIST=CFG["hist"],
-                                      num_warps=CFG["nw1"])
+                                      PLACE=CFG.get("place", 0),
+                                      num_warps=CFG["nw1_few"] if n_chunks * rows < CFG["few_wg"] else CFG["nw1"])
     if CFG["stage2"]:
             cpy_topk_stage2[(rows, )](view, K=k, P=triton.next_power_of_2(n_chunks * k), K_PAD=triton.next_power_of_2(k),
-                                  RADIX_BITS=CFG["radix_bits"], HIST=CFG["hist"], num_warps=CFG["nw2"])
+                                  RADIX_BITS=CFG["radix_bits"], HIST=CFG["hist"], PLACE=CFG.get("place2", 0),
+                                  num_warps=CFG["nw2"])
     return out_v, out_i
