@@ -1,7 +1,7 @@
 From db80b491847bbe7b7544f58c7765ce1ac5127337 Mon Sep 17 00:00:00 2001
 From: kevin <kevinzs2060@gmail.com>
 Date: Sun, 29 Nov 2026 02:23:32 +0900
-Subject: [PATCH 1/2] ggml-hip: opt-in CPY operators (AOT-compiled Triton DSL
+Subject: [PATCH 1/3] ggml-hip: opt-in CPY operators (AOT-compiled Triton DSL
  kernels) for decode GEMV and RMS norm
 
 GGML_CPY_OPS=gemv,rms_norm (or all) routes, when shapes/alignment allow:
@@ -467,7 +467,7 @@ index b54abbea8..80713c3c0 100644
 From 59edeededf0c3576f79ae511ad91a7d5fa594c61 Mon Sep 17 00:00:00 2001
 From: kevin <kevinzs2060@gmail.com>
 Date: Sun, 29 Nov 2026 03:19:53 +0900
-Subject: [PATCH 2/2] ggml-hip CPY ops: int8 GEMV for all formats, MUL_MAT+ADD
+Subject: [PATCH 2/3] ggml-hip CPY ops: int8 GEMV for all formats, MUL_MAT+ADD
  fusion, decode FLASH_ATTN_EXT
 
 - IQ4_XS / Q4_0 / Q8_0 GEMV on the int8 path (x quantized like q8_1, dot4) by default;
@@ -626,6 +626,154 @@ index 0b84655e7..d2c126aba 100644
          default: return false;
      }
  }
+-- 
+2.53.0
+
+
+From 29a3dcc733ae7bbef1aacb362fadbe7cfa371b09 Mon Sep 17 00:00:00 2001
+From: kevin <kevinzs2060@gmail.com>
+Date: Sun, 29 Nov 2026 04:00:52 +0900
+Subject: [PATCH 3/3] ggml-hip CPY ops: GATED_DELTA_NET decode, FA skips fully
+ masked KV tiles
+
+- GGML_CPY_OPS=gdn: one-token scalar-gate GATED_DELTA_NET (S 64/128, K == 1), hooked at the
+  impl entry so both the plain path and the state->cache fused path are covered
+- FA decode: each 16-token tile reads its mask first and skips K/V when the whole tile is -inf
+  (llama.cpp pads n_kv; ggml does the same via KV_max)
+- GGML_CPY_FA_MIN_SPLIT knob (default 16, the best on gfx1151)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/cpy-ops.cu         | 42 ++++++++++++++++++++++++---
+ ggml/src/ggml-cuda/cpy-ops.cuh        |  3 ++
+ ggml/src/ggml-cuda/gated_delta_net.cu |  5 ++++
+ 3 files changed, 46 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/cpy-ops.cu b/ggml/src/ggml-cuda/cpy-ops.cu
+index d2c126aba..06b557b1a 100644
+--- a/ggml/src/ggml-cuda/cpy-ops.cu
++++ b/ggml/src/ggml-cuda/cpy-ops.cu
+@@ -10,7 +10,7 @@
+ #ifdef GGML_HIP_CPY_OPS
+ #include "cpyops.h"
+ 
+-enum : unsigned { CPY_GEMV = 1u << 0, CPY_RMS = 1u << 1, CPY_FA = 1u << 2 };
++enum : unsigned { CPY_GEMV = 1u << 0, CPY_RMS = 1u << 1, CPY_FA = 1u << 2, CPY_GDN = 1u << 3 };
+ 
+ static unsigned cpy_mask() {
+     static const unsigned m = [] {
+@@ -22,6 +22,7 @@ static unsigned cpy_mask() {
+         if (s.find(",gemv,") != std::string::npos) r |= CPY_GEMV;
+         if (s.find(",rms_norm,") != std::string::npos) r |= CPY_RMS;
+         if (s.find(",fa,") != std::string::npos) r |= CPY_FA;
++        if (s.find(",gdn,") != std::string::npos) r |= CPY_GDN;
+         return r;
+     }();
+     return m;
+@@ -29,9 +30,9 @@ static unsigned cpy_mask() {
+ 
+ // GGML_CPY_OPS_STATS=1: count CPY launches and fallbacks to ggml, printed at exit
+ enum { ST_GEMV_IQ4, ST_GEMV_Q4_0, ST_GEMV_Q8_0, ST_GEMV_FALLBACK, ST_RMS, ST_RMS_MUL, ST_RMS_FALLBACK, ST_GLU,
+-       ST_GLU_FALLBACK, ST_ADD, ST_ADD_FALLBACK, ST_FA, ST_FA_FALLBACK, ST_N };
++       ST_GLU_FALLBACK, ST_ADD, ST_ADD_FALLBACK, ST_FA, ST_FA_FALLBACK, ST_GDN, ST_GDN_FALLBACK, ST_N };
+ static const char * st_name[ST_N] = {"gemv_iq4_xs", "gemv_q4_0", "gemv_q8_0", "mul_mat->ggml", "rms_norm", "rms_norm*mul",
+-                                     "rms_norm->ggml", "gemv_glu", "gemv_glu->ggml", "gemv_add", "gemv_add->ggml", "fa", "fa->ggml"};
++                                     "rms_norm->ggml", "gemv_glu", "gemv_glu->ggml", "gemv_add", "gemv_add->ggml", "fa", "fa->ggml", "gdn", "gdn->ggml"};
+ static std::atomic<long> st[ST_N];
+ static void st_dump() {
+     fprintf(stderr, "CPY ops stats:");
+@@ -282,8 +283,11 @@ static bool cpy_fa(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     // multiProcessorCount (ggml nsm) counts WGPs = 2 CUs each (gfx1151: 20 -> 40 CUs).
+     const auto & dinfo = ggml_cuda_info().devices[ctx.device];
+     const int ncu = GGML_CUDA_CC_IS_RDNA(dinfo.cc) ? 2 * dinfo.nsm : dinfo.nsm;
++    // each split gets at least min_split tokens: tiny splits are all fixed cost (q load, partial write, combine)
++    static const int64_t min_split = getenv("GGML_CPY_FA_MIN_SPLIT") ? atoll(getenv("GGML_CPY_FA_MIN_SPLIT")) : 16;
+     const int64_t ntile = (n_kv + 15) / 16;
+-    const int64_t want = std::max<int64_t>(1, std::min<int64_t>(ntile, (ncu + Hkv - 1) / Hkv));
++    const int64_t max_splits = std::max<int64_t>(1, n_kv / std::max<int64_t>(16, min_split));
++    const int64_t want = std::max<int64_t>(1, std::min<int64_t>(std::min(ntile, max_splits), (ncu + Hkv - 1) / Hkv));
+     const int64_t split_tok = ((n_kv + want - 1) / want + 15) / 16 * 16;
+     const int64_t nsplit = (n_kv + split_tok - 1) / split_tok;
+     const int GM = G == 6 ? 8 : G;
+@@ -302,6 +306,35 @@ static bool cpy_fa(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     return true;
+ }
+ 
++bool ggml_cuda_cpy_ops_gdn(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * state_out) {
++    if (!(cpy_mask() & CPY_GDN)) return false;
++    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * g = dst->src[3], * b = dst->src[4],
++                      * s0 = dst->src[5];
++    const int64_t S = v->ne[0], H = v->ne[1], n_tokens = v->ne[2], n_seqs = v->ne[3];
++    bool ok = (S == 64 || S == 128) && n_tokens == 1 && g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) == 1 &&
++              q->ne[0] == S && q->ne[1] == k->ne[1] && H % q->ne[1] == 0 && n_seqs % q->ne[3] == 0 &&
++              q->nb[0] == 4 && k->nb[0] == 4 && v->nb[0] == 4 && ggml_are_same_stride(q, k) &&
++              ggml_is_contiguous(g) && ggml_is_contiguous(b) && ggml_is_contiguous(s0) && ggml_is_contiguous(dst) &&
++              ok_ptr(q->data) && ok_ptr(k->data) && ok_ptr(v->data) && ok_ptr(g->data) && ok_ptr(b->data) &&
++              ok_ptr(s0->data) && ok_ptr(dst->data) && ok_size(s0) && ok_size(dst) && H * n_seqs < 65536;
++    if (ok) {
++        float * attn = (float *) dst->data;
++        float * so = state_out ? state_out : attn + S * H * n_tokens * n_seqs;
++        ok = ok_ptr(so);
++        if (ok) {
++            const int sq1 = (int) (q->nb[1] / 4), sq3 = (int) (q->nb[3] / 4), sv1 = (int) (v->nb[1] / 4), sv3 = (int) (v->nb[3] / 4);
++            const int sb1 = (int) (b->nb[1] / 4), sb3 = (int) (b->nb[3] / 4);
++            const float scale = 1.0f / sqrtf((float) S);
++            auto fn = S == 128 ? cpyops_gdn_decode_s128 : cpyops_gdn_decode_s64;
++            CUDA_CHECK(fn(ctx.stream(), (unsigned) H, (unsigned) n_seqs, (unsigned) (S / 32), q->data, k->data, v->data, g->data,
++                          b->data, s0->data, attn, so, (int) H, (int) q->ne[1], (int) (n_seqs / q->ne[3]), sq1, sq3, sv1,
++                          sv3, sb1, sb3, scale));
++        }
++    }
++    st[ok ? ST_GDN : ST_GDN_FALLBACK]++;
++    return ok;
++}
++
+ bool ggml_cuda_cpy_ops_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const unsigned m = cpy_mask();
+     if (m == 0) return false;
+@@ -339,6 +372,7 @@ bool ggml_cuda_cpy_ops_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor
+     return ok;
+ }
+ #else
++bool ggml_cuda_cpy_ops_gdn(ggml_backend_cuda_context &, ggml_tensor *, float *) { return false; }
+ bool ggml_cuda_cpy_ops_gemv_add(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *,
+                                 ggml_tensor *) { return false; }
+ void ggml_cuda_cpy_ops_init() {}
+diff --git a/ggml/src/ggml-cuda/cpy-ops.cuh b/ggml/src/ggml-cuda/cpy-ops.cuh
+index a2a1554a8..383802e98 100644
+--- a/ggml/src/ggml-cuda/cpy-ops.cuh
++++ b/ggml/src/ggml-cuda/cpy-ops.cuh
+@@ -13,5 +13,8 @@ bool ggml_cuda_cpy_ops_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tens
+ // MUL_MAT + ADD (ggml's bias / residual fusion): dst = W x + b; true when CPY computed dst.
+ bool ggml_cuda_cpy_ops_gemv_add(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
+                                 const ggml_tensor * b, ggml_tensor * dst);
++// GATED_DELTA_NET (scalar gate, one token per sequence, K == 1); state_out = fused cache slot 0 or nullptr
++// (then the tail of dst, as ggml). true when CPY computed it.
++bool ggml_cuda_cpy_ops_gdn(ggml_backend_cuda_context & ctx, ggml_tensor * dst, float * state_out);
+ // Load all CPY code objects (call once, outside graph capture). No-op when nothing is enabled.
+ void ggml_cuda_cpy_ops_init();
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index b58257067..32a6c18f5 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -1,5 +1,6 @@
+ #include "gated_delta_net.cuh"
+ #include "ggml-cuda/common.cuh"
++#include "cpy-ops.cuh"
+ 
+ constexpr int gdn_cols_per_warp = 4;
+ 
+@@ -239,6 +240,10 @@ static void launch_gated_delta_net(
+ 
+ static void ggml_cuda_op_gated_delta_net_impl(
+         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
++    // opt-in CPY kernel (GGML_CPY_OPS=gdn): covers the plain and the cache-fused paths
++    if ((cache == nullptr || cache->slot_stride == 0) && ggml_cuda_cpy_ops_gdn(ctx, dst, cache ? cache->data : nullptr)) {
++        return;
++    }
+     ggml_tensor * src_q     = dst->src[0];
+     ggml_tensor * src_k     = dst->src[1];
+     ggml_tensor * src_v     = dst->src[2];
 -- 
 2.53.0
 

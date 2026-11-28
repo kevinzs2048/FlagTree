@@ -86,3 +86,22 @@ This is the counterexample to "CPY ~= C": parity holds where both hit the DRAM c
 ## GEMV Q4_0 / Q8_0 int8 path (same algorithm as ggml mmvq: q8 x, v_dot4, u16-pair word assembly)
 through ggml, op_bench, same binary: Q4_0 98.0-98.9% (f32 v1 was 85-90%), Q8_0 97.9-99.5% (v1 96.5-99%)
 -> with the ggml algorithm all three formats are within 1-2% (remaining: x quantization kernel ~2.4 us + pool alloc)
+
+## GATED_DELTA_NET decode (qwen35 core recurrent op; one token, scalar gate, K = 1)
+- CPY kernel: program = (v head, seq, 32 state columns), [32, 128] f32 state tile, kv / delta / update / out in one pass
+- ggml hook at ggml_cuda_op_gated_delta_net_impl entry -> covers the plain path and the state->cache fused path (K == 1)
+- JIT tests 8/8 (float64 reference, q/k head broadcast, 3 sequences); test-backend-ops GATED_DELTA_NET 36/36 (2 on CPY)
+- op_bench cold (state rotated): Hk16/Hv48/S128 ggml 37.67 us, CPY 32.31 (116.6%); Hv32 120.2%; S64 small 100.2%
+- in model (rocprof, state hot in MALL after get_rows): ggml 14.46 us, CPY 8.25 us (1.75x)
+- ISA: ggml 51 x global_load_b32 + 53 s_waitcnt (one column segment per lane); CPY 8 x buffer_load_b128 + 10 b32,
+  10 s_waitcnt, DPP reductions -> same mechanism as RMS (vector width + loads issued up front)
+- KLD gdn only 0.001026 (floor 0.000861)
+
+## FLASH_ATTN_EXT in the model: masked-tile skipping
+- rocprof in model (tg32, n_kv padded to 256, ~32 valid cells): ggml flash_attn_tile 8.50 + combine 2.13 us;
+  CPY split 13.72 + combine 2.14 us (1.5x slower) although op_bench (mask all zero) showed parity
+- refuted hypothesis: too many splits (min split sweep: fewer splits is slower everywhere on cold cache)
+- cause: ggml computes KV_max from the mask and skips fully masked tiles; CPY processed all 256 cells
+- fix: load the mask row of a tile first, skip K/V loads and math when the whole tile is -inf
+  -> in model CPY split 6.28 + combine 2.08 us (1.27x faster than ggml); op_bench 256: 102.4%, 2048: 117.9%, 32K: 103.6%
+- whole-model device time (32 tok profile): ggml 2196.4 ms, CPY gemv+rms 2203.5, CPY gemv+rms+fa+gdn 2196.2

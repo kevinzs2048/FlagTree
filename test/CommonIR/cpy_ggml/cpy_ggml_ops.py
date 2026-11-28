@@ -422,19 +422,24 @@ def fa_decode_f16_split(q, k, v, mask, out, part_o, part_ml, n_kv, split_tok, ns
     for tb in range(t0, t1, T):
         t = tb + tt
         tm = t < t1
-        kt = tl.load(kb + t.to(tl.int64)[:, None] * k_tok + d[None, :], mask=tm[:, None], other=0.0)
-        sc = tl.dot(qt, tl.trans(kt))
         if HAS_MASK:
-            sc += tl.load(mask + t, mask=tm, other=0.0).to(tl.float32)[None, :] * LOG2E
-        sc = tl.where(tm[None, :], sc, -float("inf"))
-        m_new = tl.maximum(m_i, tl.max(sc, axis=1))
-        m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
-        alpha = tl.exp2(m_i - m_safe)
-        p = tl.exp2(sc - m_safe[:, None])
-        l_i = l_i * alpha + tl.sum(p, axis=1)
-        vt = tl.load(vb + t.to(tl.int64)[:, None] * v_tok + d[None, :], mask=tm[:, None], other=0.0)
-        acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), vt)
-        m_i = m_new
+            mrow = tl.load(mask + t, mask=tm, other=float("-inf")).to(tl.float32)
+            live = tl.max(mrow, axis=0) > float("-inf")  # llama.cpp pads n_kv; skip tiles masked out entirely
+        else:
+            mrow = tl.zeros([T], tl.float32)
+            live = tb < t1
+        if live:
+            kt = tl.load(kb + t.to(tl.int64)[:, None] * k_tok + d[None, :], mask=tm[:, None], other=0.0)
+            sc = tl.dot(qt, tl.trans(kt)) + mrow[None, :] * LOG2E
+            sc = tl.where(tm[None, :], sc, -float("inf"))
+            m_new = tl.maximum(m_i, tl.max(sc, axis=1))
+            m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
+            alpha = tl.exp2(m_i - m_safe)
+            p = tl.exp2(sc - m_safe[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            vt = tl.load(vb + t.to(tl.int64)[:, None] * v_tok + d[None, :], mask=tm[:, None], other=0.0)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), vt)
+            m_i = m_new
     if nsplit == 1:
         tl.store(out + (h * G + g)[:, None] * D + d[None, :], acc / l_i[:, None], mask=gm[:, None])
     else:
@@ -696,3 +701,33 @@ def gemv_q4_0_i8(w, xq32, xd, xs, y, nblk, N, row_u16, BN: tl.constexpr):
     rows = tl.program_id(0) * BN + tl.arange(0, BN)
     rm = rows < N
     tl.store(y + rows, _dot_q4_0_i8(w, xq32, xd, xs, rows, rm, nblk, row_u16, BN), mask=rm)
+
+
+# ---------------------------------------------------------------------------------------------
+# GATED_DELTA_NET, one token per sequence, scalar gate (ggml semantics, state stored transposed:
+# M[col][i] = S[i][col], row `col` contiguous):  kv = S^T k ; delta = (v - g kv) beta ;
+# S' = g S + k delta^T ; out = (S'^T q) * scale, g = exp(gate). One program = (head, seq, BC columns).
+# ---------------------------------------------------------------------------------------------
+@triton.jit
+def gdn_decode(q, k, v, gate, beta, s_in, out, s_out, H, neqk1, rq3, sq1, sq3, sv1, sv3, sb1, sb3, scale,
+               S: tl.constexpr, BC: tl.constexpr):
+    h = tl.program_id(0)
+    seq = tl.program_id(1)
+    cb = tl.program_id(2)
+    cols = cb * BC + tl.arange(0, BC)
+    i = tl.arange(0, S)
+    iq1 = h % neqk1
+    iq3 = seq // rq3
+    kt = tl.load(k + iq3.to(tl.int64) * sq3 + iq1 * sq1 + i)
+    qt = tl.load(q + iq3.to(tl.int64) * sq3 + iq1 * sq1 + i)
+    base = (seq * H + h).to(tl.int64) * S * S
+    st = tl.load(s_in + base + cols[:, None] * S + i[None, :])  # [BC, S]
+    gb = seq.to(tl.int64) * sb3 + h * sb1
+    g = tl.exp(tl.load(gate + gb))
+    b = tl.load(beta + gb)
+    vv = tl.load(v + seq.to(tl.int64) * sv3 + h * sv1 + cols)
+    kv = tl.sum(st * kt[None, :], axis=1)
+    delta = (vv - g * kv) * b
+    st = g * st + kt[None, :] * delta[:, None]
+    tl.store(out + (seq * H + h).to(tl.int64) * S + cols, tl.sum(st * qt[None, :], axis=1) * scale)
+    tl.store(s_out + base + cols[:, None] * S + i[None, :], st)

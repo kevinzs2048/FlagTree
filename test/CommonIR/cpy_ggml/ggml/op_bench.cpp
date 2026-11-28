@@ -63,6 +63,22 @@ int main(int argc, char ** argv) {
             outs.push_back(ggml_mul_mat(ctx, w, x));
         }
         op_bytes = (size_t) (2.0 * N * K * Mt / 1e3);  // reported "GB/s" column = TOPS for gemm
+    } else if (op == "gdn") {  // gdn <Hk> <Hv> <S>: gated delta net, one token, scalar gate
+        int64_t Hk = atoll(argv[2]), Hv = atoll(argv[3]), S = atoll(argv[4]);
+        size_t sb = (size_t) S * S * Hv * 4;
+        R = std::max<int>(1, (int) ((256ull << 20) / (2 * sb) + 1));
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, Hk, 1, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, Hk, 1, 1);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, Hv, 1, 1);
+        ggml_tensor * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, Hv, 1, 1);
+        ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, Hv, 1, 1);
+        for (auto * t : {q, k, v, g, b}) inputs.push_back(t);
+        for (int r = 0; r < R; r++) {
+            ggml_tensor * s0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, Hv, 1);
+            inputs.push_back(s0);
+            outs.push_back(ggml_gated_delta_net(ctx, q, k, v, g, b, s0, 1));
+        }
+        op_bytes = 2 * sb;
     } else if (op == "fa") {  // fa <n_kv> <H> <Hkv> <D>: decode attention, f16 KV cache layout [D*Hkv, n_kv]
         int64_t n_kv = atoll(argv[2]), H = atoll(argv[3]), Hkv = atoll(argv[4]), D = atoll(argv[5]);
         size_t kvb = 2 * (size_t) n_kv * Hkv * D * 2;
@@ -141,7 +157,8 @@ int main(int argc, char ** argv) {
     double cs = 0, mx = 0;
     for (float v : o0) { cs += v; mx = std::max(mx, (double) std::fabs(v)); }
     const char * mode = getenv("GGML_CPY_OPS");
-    std::string desc = op == "gemm" ? (std::string(argv[2]) + " N=" + argv[3] + " K=" + argv[4] + " M=" + argv[5])
+    std::string desc = op == "gdn" ? (std::string("Hk=") + argv[2] + " Hv=" + argv[3] + " S=" + argv[4])
+                     : op == "gemm" ? (std::string(argv[2]) + " N=" + argv[3] + " K=" + argv[4] + " M=" + argv[5])
                      : op == "gemv" ? (std::string(argv[2]) + " N=" + argv[3] + " K=" + argv[4])
                      : op == "fa" ? (std::string("n_kv=") + argv[2] + " H=" + argv[3] + " Hkv=" + argv[4] + " D=" + argv[5])
                      : (std::string("ncols=") + argv[2] + " nrows=" + argv[3] + " mul=" + argv[4]);

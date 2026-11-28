@@ -45,6 +45,11 @@ for G in (1, 2, 4, 6, 8):
             specs.append(A.Spec(K.fa_decode_f16_split, f"fa_split_d{Dh}_g{G}{'_m' if hm else ''}", FAS,
                                 dict(G=G, GP=16, D=Dh, T=16, HAS_MASK=bool(hm), GM=GM), num_warps=4))
         specs.append(A.Spec(K.fa_combine, f"fa_combine_d{Dh}_g{G}", FAC, dict(G=G, GM=GM, D=Dh, CH=16), num_warps=4))
+GD = {"q": "*fp32", "k": "*fp32", "v": "*fp32", "gate": "*fp32", "beta": "*fp32", "s_in": "*fp32", "out": "*fp32",
+      "s_out": "*fp32", "H": "i32", "neqk1": "i32", "rq3": "i32", "sq1": "i32", "sq3": "i32", "sv1": "i32", "sv3": "i32",
+      "sb1": "i32", "sb3": "i32", "scale": "fp32"}
+for Sd in (64, 128):
+    specs.append(A.Spec(K.gdn_decode, f"gdn_decode_s{Sd}", GD, dict(S=Sd, BC=32), num_warps=4))
 R = {"x": "*fp32", "wt": "*fp32", "y": "*fp32", "ncols": "i32", "nrows": "i32", "sx_row": "i32", "sy_row": "i32",
      "sw_row": "i32", "w_rows": "i32", "eps": "fp32"}
 for b in (128, 256, 512, 1024, 2048, 4096, 8192):
