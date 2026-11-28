@@ -60,6 +60,8 @@ struct q8_0_range {
     const unsigned char *base;
     int64_t rows, k;
     bool panels;  // true: panel layout; false: pinned to GGUF rows
+    int64_t bytes;
+    int format;   // 0: Q8_0; else a K-quant panel layout (kquant_hvx.h)
 };
 constexpr unsigned q8_0_max_ranges = 1024;
 inline q8_0_range g_q8_0_ranges[q8_0_max_ranges];
@@ -67,21 +69,29 @@ inline unsigned g_q8_0_range_count = 0;
 
 inline int64_t q8_0_row_bytes(int64_t k) { return k / 32 * 34; }
 
-// The registered range overlapping [base, base + rows * row_bytes), or null.
-inline q8_0_range *q8_0_find(const unsigned char *base, int64_t rows, int64_t k) {
-    const unsigned char *end = base + rows * q8_0_row_bytes(k);
+// The registered range overlapping [base, base + bytes), or null.
+inline q8_0_range *panel_find(const unsigned char *base, int64_t bytes) {
+    const unsigned char *end = base + bytes;
     for (unsigned i = 0; i < g_q8_0_range_count; ++i) {
         q8_0_range &range = g_q8_0_ranges[i];
-        const unsigned char *range_end = range.base + range.rows * q8_0_row_bytes(range.k);
-        if (base < range_end && range.base < end) return &range;
+        if (base < range.base + range.bytes && range.base < end) return &range;
     }
     return nullptr;
 }
 
-inline bool q8_0_register(const unsigned char *base, int64_t rows, int64_t k, bool panels) {
+inline bool panel_register(const unsigned char *base, int64_t rows, int64_t k, int64_t bytes, int format, bool panels) {
     if (g_q8_0_range_count == q8_0_max_ranges) return false;
-    g_q8_0_ranges[g_q8_0_range_count++] = {base, rows, k, panels};
+    g_q8_0_ranges[g_q8_0_range_count++] = {base, rows, k, panels, bytes, format};
     return true;
+}
+
+// The registered range overlapping [base, base + rows * row_bytes), or null.
+inline q8_0_range *q8_0_find(const unsigned char *base, int64_t rows, int64_t k) {
+    return panel_find(base, rows * q8_0_row_bytes(k));
+}
+
+inline bool q8_0_register(const unsigned char *base, int64_t rows, int64_t k, bool panels) {
+    return panel_register(base, rows, k, rows * q8_0_row_bytes(k), 0, panels);
 }
 
 // Keep a matrix in GGUF row layout (a reader without panel support). False
@@ -131,7 +141,7 @@ inline void q8_0_prepare_part(void *opaque, unsigned part, unsigned parts) {
 inline bool prepare_q8_0(const unsigned char *base, int64_t rows, int64_t k) {
     if (rows <= 0 || rows % q8_0_panel_rows || k <= 0 || k % 64) return false;
     if (q8_0_range *range = q8_0_find(base, rows, k))
-        return range->panels && range->base == base && range->rows == rows && range->k == k;
+        return range->panels && !range->format && range->base == base && range->rows == rows && range->k == k;
     q8_0_prepare_job job{const_cast<unsigned char *>(base), rows / q8_0_panel_rows, k, 0};
     parallel_parts(q8_0_prepare_part, &job);
     if (job.failed) __builtin_trap();  // partly rearranged: the matrix is unusable
@@ -485,7 +495,7 @@ inline unsigned long long g_rows_profile[12][2];
 inline bool q8_0_can_prepare(const unsigned char *base, int64_t rows, int64_t k) {
     if (rows <= 0 || rows % q8_0_panel_rows || k <= 0 || k % 64) return false;
     const q8_0_range *range = q8_0_find(base, rows, k);
-    return !range || (range->panels && range->base == base && range->rows == rows && range->k == k);
+    return !range || (range->panels && !range->format && range->base == base && range->rows == rows && range->k == k);
 }
 
 // The row structure (active prefix, row stride) is a function of compile-time
@@ -765,3 +775,6 @@ inline void glu_combine(const float *gate, const float *up, float *out, int64_t 
 
 } // namespace hexagon
 } // namespace ftt
+
+// The K-quant panel layouts share this file's layout table and UDMA streaming.
+#include <ftt/arch/hexagon/kquant_hvx.h>

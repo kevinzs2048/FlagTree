@@ -280,14 +280,29 @@ def build_hexagon_program_library(sources, output: str | Path) -> Path:
         raise CodegenError("A multi-program library needs at least two programs.")
     work = output.parent / (output.name + ".objects")
     work.mkdir(parents=True, exist_ok=True)
-    objects, declarations, cases = [], [], []
-    for index, source in enumerate(sources):
+    for source in sources:
         if not source.is_file():
             raise CodegenError(f"Generated C++ source {source} is missing.")
+    try:
+        return _link_hexagon_programs(toolchain, sources, output, work, ())
+    except CodegenError as error:
+        # Past +-8 MiB of text (mixed K-quant weights: two forms of each layer per program) a
+        # direct call cannot reach every function: rebuild with constant-extended calls, and bind
+        # the library's own symbols locally (the prebuilt HexKL code otherwise calls through PLT
+        # entries at the start of the image).
+        if "Relocation overflow" not in str(error) or "R_HEX_B22_PCREL" not in str(error):
+            raise
+    return _link_hexagon_programs(toolchain, sources, output, work, ("-mlong-calls",), ("-Wl,-Bsymbolic",))
+
+
+def _link_hexagon_programs(toolchain, sources, output, work, extra_flags, extra_link_flags=()) -> Path:
+    objects, declarations, cases = [], [], []
+    for index, source in enumerate(sources):
         obj = work / f"program{index}.o"
         renames = tuple(f"-D{symbol}={symbol}__program{index}" for symbol in _HEXAGON_PROGRAM_SYMBOLS)
-        command = (str(toolchain.compiler), *toolchain.target_flags, "-std=c++20", "-O3", *toolchain.host_flags,
-                   *renames, f"-D{toolchain.arch_define}", f"-I{FTT_INCLUDE_DIR}", "-c", str(source), "-o", str(obj))
+        command = (str(toolchain.compiler), *toolchain.target_flags, *extra_flags, "-std=c++20", "-O3",
+                   *toolchain.host_flags, *renames, f"-D{toolchain.arch_define}", f"-I{FTT_INCLUDE_DIR}", "-c",
+                   str(source), "-o", str(obj))
         _run_build(command, toolchain)
         objects.append(str(obj))
         declarations.append(f"int hexagon_forward_buffers__program{index}(const unsigned char *, int, unsigned char *,"
@@ -296,10 +311,10 @@ def build_hexagon_program_library(sources, output: str | Path) -> Path:
     dispatch = work / "dispatch.cpp"
     dispatch.write_text(_HEXAGON_DISPATCH.format(declarations="\n".join(declarations), cases="\n".join(cases)))
     dispatch_object = work / "dispatch.o"
-    _run_build((str(toolchain.compiler), *toolchain.target_flags, "-std=c++20", "-O2", *toolchain.host_flags, "-c",
-                str(dispatch), "-o", str(dispatch_object)), toolchain)
+    _run_build((str(toolchain.compiler), *toolchain.target_flags, *extra_flags, "-std=c++20", "-O2",
+                *toolchain.host_flags, "-c", str(dispatch), "-o", str(dispatch_object)), toolchain)
     _run_build((str(toolchain.compiler), *toolchain.target_flags, *toolchain.host_flags, "-shared",
-                str(dispatch_object), *objects, "-o", str(output), *toolchain.link_flags), toolchain)
+                str(dispatch_object), *objects, "-o", str(output), *toolchain.link_flags, *extra_link_flags), toolchain)
     return output
 
 

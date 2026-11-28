@@ -167,8 +167,8 @@ def block_scaled_linear(value, weight, weight_scale_inv, *, block_n: int, block_
         # math. A native activation quantization rounds the input first.
         quantized = quantize_native_activation(value, activation_quantization)
         if activation_quantization == "fp16_hmx":
-            from triton.flagmega.ir.ops.math._quantized import decode_native_rows
-            decoded = decode_native_rows(weight, weight_encoding, logical_k=value.shape[-1]).half().float()
+            from triton.flagmega.ir.ops.math._quantized import decode_native_rows_fp16_hmx
+            decoded = decode_native_rows_fp16_hmx(weight, weight_encoding, logical_k=value.shape[-1])
             result = torch.matmul(quantized, decoded.transpose(0, 1)).half().float()
             return result.to(output_dtype or value.dtype)
         return native_linear(quantized, weight, weight_encoding, output_dtype=output_dtype or value.dtype)

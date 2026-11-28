@@ -10,11 +10,15 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
 {% set rows = call.local_m | default(1) %}
-{% set ftt_hvx = call.weight_encoding == "Q8_0" and (call.activation_quantization | default(none)) == "int16_block32" %}
-{% set ftt_hmx = call.weight_encoding == "Q8_0" and (call.activation_quantization | default(none)) == "fp16_hmx" %}
+{% set ftt_kq = {"Q4_K": "q4_k", "Q5_K": "q5_k", "Q6_K": "q6_k"}.get(call.weight_encoding) %}
+{% set ftt_pfx = "kq_" if ftt_kq else "q8_0_" %}
+{% set ftt_targ = ("ftt::quantized::encoding::" ~ ftt_kq ~ ", ") if ftt_kq else "" %}
+{% set ftt_native = call.weight_encoding == "Q8_0" or ftt_kq is not none %}
+{% set ftt_hvx = ftt_native and (call.activation_quantization | default(none)) == "int16_block32" %}
+{% set ftt_hmx = ftt_native and (call.activation_quantization | default(none)) == "fp16_hmx" %}
 {% if rows > 1 %}
-{% set ftt_pair_kernel = "q8_0_hmx_rows_pair" if ftt_hmx else "q8_0_rows_pair_m" %}
-{% set ftt_hvx = ftt_hvx or ftt_hmx %}
+{% set ftt_pair_kernel = (ftt_pfx ~ "hmx_rows_pair") if ftt_hmx else "q8_0_rows_pair_m" %}
+{% set ftt_hvx = ftt_hmx or (ftt_hvx and not ftt_kq) %}
     // Several activation rows (a prefill chunk): native_m is the row.
     auto ftt_source_at = [&](ftt::dim_t native_m) { return {{ call.value | cppexpr }} + ({{ call.source_row_offset | cppexpr }}); };
     auto *const ftt_gate = {{ call.gate_weight | cppexpr }};
@@ -45,7 +49,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% if call.act_handoff_in | default(false) %}
         ftt::hexagon::g_act_handoff.consume = ftt_direct > 0;  // the norm before may have left the rows packed
 {% endif %}
-        if (ftt_direct > 0 && ftt::hexagon::q8_0_hmx_rows_glu<{{ call.k }}, {{ rows }}>(ftt_source_at,
+        if (ftt_direct > 0 && ftt::hexagon::{{ ftt_pfx }}hmx_rows_glu<{{ ftt_targ }}{{ call.k }}, {{ rows }}>(ftt_source_at,
                 [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_gate) + ({{ call.weight_row_offset | cppexpr }}); },
                 [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_up) + ({{ call.up_weight_row_offset | cppexpr }}); },
                 [&](ftt::dim_t local_n_offsets) -> bool { return local_n_offsets < ({{ call.active_n | cppexpr }}); },
@@ -57,7 +61,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     float *const ftt_hvx_gate = ftt::hexagon::row_scratch(0, {{ rows * call.local_n_capacity }}LL);
     float *const ftt_hvx_up = ftt::hexagon::row_scratch(1, {{ rows * call.local_n_capacity }}LL);
     auto ftt_hvx_active = [&](ftt::dim_t local_n_offsets) -> bool { return local_n_offsets < ({{ call.active_n | cppexpr }}); };
-    const bool ftt_hvx = ftt::hexagon::{{ ftt_pair_kernel }}<{{ call.k }}, {{ rows }}>(ftt_source_at,
+    const bool ftt_hvx = ftt::hexagon::{{ ftt_pair_kernel }}<{{ ftt_targ }}{{ call.k }}, {{ rows }}>(ftt_source_at,
         [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_gate) + ({{ call.weight_row_offset | cppexpr }}); },
         [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_up) + ({{ call.up_weight_row_offset | cppexpr }}); },
         ftt_hvx_active, {{ call.local_n_capacity }}LL, ftt_hvx_gate, ftt_hvx_up);
@@ -104,7 +108,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     alignas(128) static float ftt_hvx_up[{{ call.local_n_capacity }}];
     auto ftt_hvx_active = [&](ftt::dim_t local_n_offsets) -> bool { return local_n_offsets < ({{ call.active_n | cppexpr }}); };
     // Gate and up in one HVX job (both take the panel layout, or neither).
-    const bool ftt_hvx = ftt::hexagon::q8_0_rows_pair<{{ call.k }}>(ftt_source,
+    const bool ftt_hvx = ftt::hexagon::{{ ftt_pfx }}rows_pair<{{ ftt_targ }}{{ call.k }}>(ftt_source,
         [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_gate) + ({{ call.weight_row_offset | cppexpr }}); },
         [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_up) + ({{ call.up_weight_row_offset | cppexpr }}); },
         ftt_hvx_active, {{ call.local_n_capacity }}LL, ftt_hvx_gate, ftt_hvx_up);

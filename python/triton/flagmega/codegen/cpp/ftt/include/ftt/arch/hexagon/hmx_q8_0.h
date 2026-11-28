@@ -17,6 +17,7 @@
 // panel buffers; the calling thread holds the HMX lock and multiplies each
 // group's panels for every 32-row activation tile.
 #include <ftt/arch/hexagon/q8_0_hvx.h>
+#include <ftt/arch/hexagon/kquant_hvx.h>
 #if __has_include("hexkl_micro.h")
 #define FTT_HEXAGON_HMX 1
 #include "HAP_compute_res.h"
@@ -189,10 +190,14 @@ struct hmx_call {
     float *glu_gate = nullptr;
     // Per column block (32 columns), the destination of row 0 (null: out + column).
     float *const *panel_out = nullptr;
+    // The weight format (hmx2 pipeline): K tiles and bytes per unit, the panel
+    // bytes, and the dequantizer of whole units (null: Q8_0 tile pairs).
+    int64_t unit_tiles = 2, unit_bytes = q8_0_pair_bytes, panel_bytes = 0;
+    void (*dequantize)(const unsigned char *units, int64_t count, unsigned char *target) = nullptr;
 };
 
 inline const unsigned char *hmx_panel_source(const hmx_call &c, int64_t panel) {
-    const int64_t bytes = int64_t(q8_0_row_bytes(c.k)) * 32;
+    const int64_t bytes = c.panel_bytes ? c.panel_bytes : int64_t(q8_0_row_bytes(c.k)) * 32;
     return c.base_b ? ((panel & 1) ? c.base_b : c.base) + (panel >> 1) * bytes : c.base + panel * bytes;
 }
 
@@ -596,7 +601,13 @@ inline void hmx2_store_row(float *dst, HVX_Vector v) {
 inline void hmx2_spin() { __asm__ __volatile__("pause(#32)" ::: "memory"); }
 
 inline const unsigned char *hmx2_chunk_source(const hmx2_call &h, int64_t g) {
-    return hmx_panel_source(*h.c, g / h.chunks) + (g % h.chunks) * (h.chunk / 2) * q8_0_pair_bytes;
+    return hmx_panel_source(*h.c, g / h.chunks) + (g % h.chunks) * (h.chunk / h.c->unit_tiles) * h.c->unit_bytes;
+}
+
+// `units` weight units at `source` -> FP16 tiles at `target` (Q8_0: tile pairs).
+inline void hmx2_dequantize(const hmx_call &c, const unsigned char *source, int64_t units, unsigned char *target) {
+    if (c.dequantize) c.dequantize(source, units, target);
+    else hmx_dequantize_pairs(source, 0, units, target);
 }
 
 // Ring tile t (panel-major over row tiles) -> outputs.
@@ -699,12 +710,13 @@ inline void hmx2_produce(hmx2_call &h, unsigned w) {
     if (!h.external_act) hmx2_pack(h, w + 1);
     hmx2_producer &self = h.producers[w];
     const uint64_t chunk_bytes = uint64_t(h.chunk) * hmx_tile_bytes;
-    const uint32_t pair_rows = uint32_t(h.chunk / 2);
+    const uint32_t pair_rows = uint32_t(h.chunk / h.c->unit_tiles);  // weight units per chunk
+    const uint64_t pair_bytes = uint64_t(h.c->unit_bytes);
 #if !defined(FTT_HMX2_NO_UDMA)
     if (h.udma) {  // chunks w, w + producers, ... by UDMA into the stage, dequantized from VTCM
         udma_ring &ring = g_udma_rings[w + 1];
         unsigned char *const stage = h.c->vtcm + h.udma_offset[w];
-        const uint32_t unit_bytes = pair_rows * q8_0_pair_bytes;
+        const uint32_t unit_bytes = uint32_t(pair_rows * pair_bytes);
         const int64_t n = w < h.total ? (h.total - w + hmx2_producers - 1) / hmx2_producers : 0;
         udma_descriptor *pending[udma_in_flight];
         for (int64_t i = 0; i < n && i < int64_t(udma_in_flight); ++i)
@@ -716,7 +728,7 @@ inline void hmx2_produce(hmx2_call &h, unsigned w) {
             unsigned char *const buffer = stage + (i % udma_in_flight) * unit_bytes;
             udma_wait(pending[i % udma_in_flight]);
             FTT_ROWS_TICK(_dq_t);
-            hmx_dequantize_pairs(buffer, 0, pair_rows, h.c->vtcm + h.slot_offset[w] + (index % h.buffers) * chunk_bytes);
+            hmx2_dequantize(*h.c, buffer, pair_rows, h.c->vtcm + h.slot_offset[w] + (index % h.buffers) * chunk_bytes);
             FTT_ROWS_ADD(7, _dq_t);
             if (i + udma_in_flight < n)
                 pending[i % udma_in_flight] =
@@ -730,19 +742,18 @@ inline void hmx2_produce(hmx2_call &h, unsigned w) {
     unsigned index = 0;
     if (w < h.total) {
         const unsigned char *first = hmx2_chunk_source(h, w);
-        Q6_l2fetch_AP(const_cast<unsigned char *>(first),
-                      (uint64_t(q8_0_pair_bytes) << 32) | (uint64_t(q8_0_pair_bytes) << 16) | pair_rows);
+        Q6_l2fetch_AP(const_cast<unsigned char *>(first), (pair_bytes << 32) | (pair_bytes << 16) | pair_rows);
     }
     for (int64_t g = w; g < h.total; g += hmx2_producers, ++index) {
         if (g + hmx2_producers < h.total)
             Q6_l2fetch_AP(const_cast<unsigned char *>(hmx2_chunk_source(h, g + hmx2_producers)),
-                          (uint64_t(q8_0_pair_bytes) << 32) | (uint64_t(q8_0_pair_bytes) << 16) | pair_rows);
+                          (pair_bytes << 32) | (pair_bytes << 16) | pair_rows);
         while (index >= __atomic_load_n(&self.consumed, __ATOMIC_ACQUIRE) + h.buffers)
             if (!hmx2_help(h)) hmx2_spin();
 #if !defined(FTT_HMX_ABLATE) || (FTT_HMX_ABLATE != 1 && FTT_HMX_ABLATE != 3)
         FTT_ROWS_TICK(_dq_t);
-        hmx_dequantize_pairs(hmx2_chunk_source(h, g), 0, h.chunk / 2,
-                             h.c->vtcm + h.slot_offset[w] + (index % h.buffers) * chunk_bytes);
+        hmx2_dequantize(*h.c, hmx2_chunk_source(h, g), pair_rows,
+                        h.c->vtcm + h.slot_offset[w] + (index % h.buffers) * chunk_bytes);
         FTT_ROWS_ADD(7, _dq_t);
 #endif
         __atomic_store_n(&self.produced, index + 1, __ATOMIC_RELEASE);
@@ -806,19 +817,23 @@ inline void hmx2_consume(hmx2_call &h) {
     if (hvx_locked) qurt_hvx_unlock();
 }
 
-template <int64_t K, int64_t M, class SourceAt>
+template <int64_t K, int64_t M, int Format = 0, class SourceAt>
 inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const unsigned char *base_b, int64_t rows,
                           float *out, int64_t out_stride, float *const *panel_out) {
-    static_assert(K % 64 == 0, "panel tile pairs");
+    // Format 0: Q8_0 tile pairs; else 1 + a K-quant encoding (kquant_hvx.h units).
+    constexpr kq_encoding kq_f = Format ? static_cast<kq_encoding>(Format - 1) : kq_encoding::q4_k;
+    constexpr int64_t unit_tiles = Format ? kq_format<kq_f>::unit_tiles : 2;
+    constexpr int64_t unit_bytes = Format ? kq_format<kq_f>::unit_bytes : q8_0_pair_bytes;
+    static_assert(K % (32 * unit_tiles) == 0, "panel weight units");
 #if defined(FTT_HEXAGON_ROWS_PROFILE)
     unsigned long long _rows_t = HAP_perf_get_qtimer_count();
 #endif
     constexpr int64_t k_tiles = K / 32, row_tiles = (M + 31) / 32;
     static_assert(row_tiles <= hmx2_max_row_tiles, "row tiles");
-    // K in equal chunks of <= 32 tiles, an even number of tiles each (whole pairs): 80 tiles are 4 x 20.
+    // K in equal chunks of <= 32 tiles, whole weight units each (Q8_0 pairs: 80 tiles are 4 x 20).
     constexpr int64_t chunks = [] {
         int64_t n = (k_tiles + 31) / 32;
-        while (k_tiles % n || (k_tiles / n) % 2) ++n;
+        while (k_tiles % n || (k_tiles / n) % unit_tiles) ++n;
         return n;
     }();
     constexpr int64_t chunk = k_tiles / chunks;
@@ -846,7 +861,7 @@ inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const u
 #define FTT_HMX2_UDMA_ROWS 64
 #endif
     // Small chunks: a UDMA stage per producer at the end of VTCM (when the buffers still fit).
-    const uint64_t udma_unit = uint64_t(chunk / 2) * q8_0_pair_bytes;
+    const uint64_t udma_unit = uint64_t(chunk / unit_tiles) * unit_bytes;
     const uint64_t udma_bytes = (uint64_t(hmx2_producers) * udma_in_flight * udma_unit + 2047) & ~uint64_t(2047);
     bool udma = false;
 #if !defined(FTT_HMX2_NO_UDMA)
@@ -878,12 +893,21 @@ inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const u
     if (buffers * int64_t(hmx2_producers) < chunks + hmx2_producers - 1) return false;
     unsigned char *vtcm = hmx_acquire();
     if (!vtcm) __builtin_trap();
-    if (!prepare_q8_0(base, rows, K) || (base_b && !prepare_q8_0(base_b, rows, K))) { hmx_release(); return false; }
+    bool prepared;
+    if constexpr (Format == 0) prepared = prepare_q8_0(base, rows, K) && (!base_b || prepare_q8_0(base_b, rows, K));
+    else prepared = prepare_kq<kq_f>(base, rows, K) && (!base_b || prepare_kq<kq_f>(base_b, rows, K));
+    if (!prepared) { hmx_release(); return false; }
     FTT_ROWS_MARK(0);
     const float *sources[M];
     for (int64_t m = 0; m < M; ++m) sources[m] = source_at(m);
     hmx_call c{base, (base_b ? 2 : 1) * rows / q8_0_panel_rows, K, k_tiles, M, row_tiles, out_stride, sources, out, vtcm,
                external ? external_offset : config, uint32_t(ring_offset), 0, 0, base_b, nullptr, panel_out};
+    if constexpr (Format != 0) {
+        c.unit_tiles = unit_tiles;
+        c.unit_bytes = unit_bytes;
+        c.panel_bytes = kq_row_bytes<kq_f>(K) * 32;
+        c.dequantize = &kq_dequantize_entry<kq_f>;
+    }
     hmx2_call &h = g_hmx2;  // one call at a time (the pool serializes)
     memset(&h, 0, sizeof(h));
     h.external_act = external;
@@ -972,6 +996,39 @@ inline bool q8_0_hmx_rows_pair(SourceAt source_at, RowAtA a_at, RowAtB b_at, Act
     return true;
 }
 
+// K-quant weights (kquant_hvx.h) on HMX: as q8_0_hmx_rows / _glu / _pair.
+template <kq_encoding F, int64_t K, int64_t M, class SourceAt, class RowAt, class Active>
+inline bool kq_hmx_rows(SourceAt source_at, RowAt row_at, Active active, int64_t capacity, float *out,
+                        int64_t out_stride = -1, float *const *panel_out = nullptr) {
+    int64_t rows;
+    const unsigned char *base = kq_plan<F, K>(row_at, active, capacity, rows);
+    if (!base) return false;
+    return hmx2_rows_run<K, M, kq_format_id<F>()>(source_at, base, nullptr, rows, out,
+                                                  out_stride < 0 ? capacity : out_stride, panel_out);
+}
+
+template <kq_encoding F, int64_t K, int64_t M, class SourceAt, class RowAtA, class RowAtB, class Active>
+inline bool kq_hmx_rows_glu(SourceAt source_at, RowAtA gate_at, RowAtB up_at, Active active, int64_t capacity,
+                            float *out, int64_t out_stride) {
+    int64_t rows_a, rows_b;
+    const unsigned char *a = kq_plan<F, K>(gate_at, active, capacity, rows_a);
+    const unsigned char *b = kq_plan<F, K>(up_at, active, capacity, rows_b);
+    if (!a || !b || a == b || rows_a != rows_b) return false;
+    return hmx2_rows_run<K, M, kq_format_id<F>()>(source_at, a, b, rows_a, out, out_stride, nullptr);
+}
+
+template <kq_encoding F, int64_t K, int64_t M, class SourceAt, class RowAtA, class RowAtB, class Active>
+inline bool kq_hmx_rows_pair(SourceAt source_at, RowAtA a_at, RowAtB b_at, Active active, int64_t capacity,
+                             float *out_a, float *out_b) {
+    int64_t rows_a, rows_b;
+    const unsigned char *a = kq_plan<F, K>(a_at, active, capacity, rows_a);
+    const unsigned char *b = kq_plan<F, K>(b_at, active, capacity, rows_b);
+    if (!a || !b || a == b || rows_a != rows_b) return false;
+    if (!kq_hmx_rows<F, K, M>(source_at, a_at, active, capacity, out_a)) return false;
+    if (!kq_hmx_rows<F, K, M>(source_at, b_at, active, capacity, out_b)) __builtin_trap();
+    return true;
+}
+
 // An HVX producer's rows (rows x n FP32, row r at out + r * n) as packed activation tiles at the top of
 // VTCM for the projections after it (see hmx2_rows_run): the region (null when it does not fit), one
 // row pair (r even) at a time, then the registration.
@@ -1022,6 +1079,12 @@ template <int64_t K, int64_t M, class SourceAt, class RowAtA, class RowAtB, clas
 inline bool q8_0_hmx_rows_glu(SourceAt, RowAtA, RowAtB, Active, int64_t, float *, int64_t) { return false; }
 template <int64_t K, int64_t M, class SourceAt, class RowAtA, class RowAtB, class Active>
 inline bool q8_0_hmx_rows_pair(SourceAt, RowAtA, RowAtB, Active, int64_t, float *, float *) { return false; }
+template <kq_encoding F, int64_t K, int64_t M, class SourceAt, class RowAt, class Active>
+inline bool kq_hmx_rows(SourceAt, RowAt, Active, int64_t, float *, int64_t = -1, float *const * = nullptr) { return false; }
+template <kq_encoding F, int64_t K, int64_t M, class SourceAt, class RowAtA, class RowAtB, class Active>
+inline bool kq_hmx_rows_glu(SourceAt, RowAtA, RowAtB, Active, int64_t, float *, int64_t) { return false; }
+template <kq_encoding F, int64_t K, int64_t M, class SourceAt, class RowAtA, class RowAtB, class Active>
+inline bool kq_hmx_rows_pair(SourceAt, RowAtA, RowAtB, Active, int64_t, float *, float *) { return false; }
 
 #endif
 

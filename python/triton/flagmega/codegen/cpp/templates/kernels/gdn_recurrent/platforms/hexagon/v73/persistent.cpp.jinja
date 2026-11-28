@@ -13,7 +13,7 @@
 {% set encoding = call[weight ~ "_weight_encoding"] %}
 {% if hvx_rows %}
             float {{ weight }}_projection = ftt_hvx_{{ weight }}[value_head];
-{% elif encoding in ("IQ4_XS", "Q4_K", "Q8_0") %}
+{% elif encoding in ("IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0") %}
             const auto *{{ weight }}_row = reinterpret_cast<const unsigned char *>(ftt_gdn_{{ weight }}_weight)
                 + value_head * {{ call[weight ~ "_weight_row_bytes"] }}LL;
             float {{ weight }}_projection = {{ entry.native_dot(encoding, call.projection_activation_quantization | default(none),

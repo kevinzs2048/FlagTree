@@ -10,7 +10,7 @@
 namespace ftt {
 namespace quantized {
 
-enum class encoding { iq4_xs, q4_k, q8_0 };
+enum class encoding { iq4_xs, q4_k, q5_k, q6_k, q8_0 };
 
 FTT_DEVICE_INLINE unsigned int load_u16(const unsigned char *p) {
     return static_cast<unsigned int>(p[0]) |
@@ -45,7 +45,8 @@ FTT_DEVICE_INLINE float load_f16(const unsigned char *p) {
 }
 
 template <encoding Format> FTT_DEVICE_INLINE constexpr int block_bytes() {
-    return Format == encoding::iq4_xs ? 136 : Format == encoding::q4_k ? 144 : 34;
+    return Format == encoding::iq4_xs ? 136 : Format == encoding::q4_k ? 144
+         : Format == encoding::q5_k ? 176 : Format == encoding::q6_k ? 210 : 34;
 }
 
 // Logical features per block: 256-element super-blocks, 32 for Q8_0.
@@ -65,6 +66,14 @@ FTT_DEVICE_INLINE float decode(const unsigned char *row, dim_t feature) {
     const unsigned char *block = row + (feature / 256) * block_bytes<Format>();
     const int group = static_cast<int>((feature % 256) / 32);
     const int lane = static_cast<int>(feature % 32);
+    if constexpr (Format == encoding::q6_k) {
+        // 128 low-nibble bytes, 64 high-pair bytes, 16 int8 scales (one per 16 features), FP16 d last.
+        const unsigned int low = (block[(group / 4) * 64 + (group % 2) * 32 + lane] >> (4 * ((group / 2) % 2))) & 15;
+        const unsigned int high = (block[128 + (group / 4) * 32 + lane] >> (2 * (group % 4))) & 3;
+        const int code = static_cast<int>(low | (high << 4)) - 32;
+        const float scale = static_cast<float>(static_cast<signed char>(block[192 + (feature % 256) / 16]));
+        return (load_f16(block + 208) * scale) * static_cast<float>(code);
+    }
     const float d = load_f16(block);
     if constexpr (Format == encoding::iq4_xs) {
         const unsigned int low = (block[4 + group / 2] >> (4 * (group % 2))) & 15;
@@ -84,8 +93,11 @@ FTT_DEVICE_INLINE float decode(const unsigned char *row, dim_t feature) {
         const unsigned int c = scales[8 + group % 4];
         const unsigned int scale = group < 4 ? (a & 63) : ((c & 15) | ((a >> 2) & 48));
         const unsigned int minimum = group < 4 ? (b & 63) : ((c >> 4) | ((b >> 2) & 48));
-        const unsigned int packed = block[16 + (group / 2) * 32 + lane];
-        const unsigned int code = (packed >> (4 * (group % 2))) & 15;
+        // Q5_K: 32 high-bit bytes (bit `group`) before the nibbles.
+        constexpr int nibbles = Format == encoding::q5_k ? 48 : 16;
+        const unsigned int packed = block[nibbles + (group / 2) * 32 + lane];
+        unsigned int code = (packed >> (4 * (group % 2))) & 15;
+        if constexpr (Format == encoding::q5_k) code |= ((block[16 + lane] >> group) & 1) << 4;
         return (d * static_cast<float>(scale)) * static_cast<float>(code)
              - load_f16(block + 2) * static_cast<float>(minimum);
     }

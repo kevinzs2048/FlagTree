@@ -190,7 +190,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ device_signature(call) }}) {
 {# Native GGUF projection dot product: FTT encoding tag from the IR encoding,
    with the int16_block32 activation quantization when the call declares it. #}
 {% macro native_encoding(encoding) -%}
-ftt::quantized::encoding::{{ {"IQ4_XS": "iq4_xs", "Q4_K": "q4_k", "Q8_0": "q8_0"}[encoding] }}
+ftt::quantized::encoding::{{ {"IQ4_XS": "iq4_xs", "Q4_K": "q4_k", "Q5_K": "q5_k", "Q6_K": "q6_k", "Q8_0": "q8_0"}[encoding] }}
 {%- endmacro %}
 {# Round the activation once for every row of the call (int16_block32), or
    alias the source; the rows then use native_dot without a quantization. #}
