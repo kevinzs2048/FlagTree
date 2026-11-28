@@ -1,0 +1,20 @@
+tile.* variants of the three CPY ops that previously emitted no tile.* (gfx1151, HIP graph device time)
+Run dirs: ~/commonir-amd/cpy-attn/runs_tile, ~/commonir-amd/runs_tile_ops
+
+paged decode attention (K/V global->LDS via tle.gpu.copy, tl.dot from the buffer), speed vs cpy:
+  NS=1 bf16 G4 16 shapes: min 0.975 med 0.997 max 1.007; G8 8 shapes: 0.998 / 1.001 / 1.004
+  NS=2 ring prefetch:  min 0.80 med 0.98-0.99 ; NS=3: min 0.79 med 0.97-0.98
+  mode 0 (native TLE copy) vs mode 1 (CommonIR), NS=1: 601.6 vs 739.6 us (B16 ctx2K), 35744 vs 41083 us (B64 ctx32K)
+    -> CommonIR lowering (plain local_store/local_load) is 13-23% faster than the native TLE copy path
+       (local_pointers + encoding rematerialization + explicit gpu.barrier); cpy itself identical in both modes.
+topk_softmax k=8 (tile [ROWS,E] -> LDS, set_layout: one row on LPR lanes), hot cache:
+  E128 T=2048 7.41 vs cpy 9.67 | T=8192 23.18 vs 32.52 | T=32768 69.29 vs 127.26 | T=131072 (64 MB > MALL) 358.9 vs 509.7
+  E256 T=8192 38.14 vs 43.77 | T=32768 142.60 vs 173.18 ; T<=512 (E128) / T<=2048 (E256): tile slower (84-98%)
+  layout without LDS (stage=0) collapses at large T (E256 T=32768 530 us): the LDS staging is what makes the layout usable
+  ISA identical in both modes.
+cumsum fp32 look-back (chunk parked in LDS during look-back, scan re-read from LDS):
+  1x16M 608 vs cpy_lb 696 us, but cpy_lb with the same 2048 chunk = 627 -> LDS share +2.5%; 64x151936 +1.6..3.4%
+  small sizes unchanged or -1..7%; bigger chunks (4096/8192) no gain; 16384 exceeds 64 KB LDS
+  modes 0/1 within noise
+Correctness: attention tile 436/436 both modes; topk_softmax+cumsum tile sweep 294/294 both modes.
+E256 T=131072: all impls (incl. strong C) differ from torch.topk on 1 row = exact fp32 tie, lower index first (vLLM rule).
