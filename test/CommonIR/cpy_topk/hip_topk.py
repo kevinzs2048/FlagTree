@@ -19,7 +19,7 @@ def _load():
     mod = C.c_void_p()
     assert _rt.hipModuleLoad(C.byref(mod), os.path.join(HERE, "topk_strong.hsaco").encode()) == 0
     _fn = {}
-    for n in ("topk_s1_u32", "topk_s1_u16", "topk_s2_u32", "topk_s2_u16"):
+    for n in ("topk_s1_u32", "topk_s1_u16", "topk_s1w_u32", "topk_s1w_u16", "topk_s2_u32", "topk_s2_u16"):
         f = C.c_void_p()
         assert _rt.hipModuleGetFunction(C.byref(f), mod, n.encode()) == 0, n
         _fn[n] = f
@@ -33,7 +33,7 @@ def _launch(name, gx, gy, block, args):
     assert err == 0, (name, err)
 
 
-def topk_hip_strong(x, k):
+def topk_hip_strong(x, k, wide=False):
     if _rt is None:
         _load()
     rows, n = x.shape
@@ -51,7 +51,12 @@ def topk_hip_strong(x, k):
                           torch.empty(rows, k, dtype=torch.int64, device="cuda"))
     ck, ci, ov, oi = b
     P = lambda t: C.c_void_p(t.data_ptr())
-    _launch(f"topk_s1_{u}", nc, rows, 64, [P(x), P(ck), P(ci), C.c_int32(n), C.c_int32(x.stride(0)), C.c_int32(k),
+    s1, nt = (f"topk_s1w_{u}", 256) if wide else (f"topk_s1_{u}", 64)
+    _launch(s1, nc, rows, nt, [P(x), P(ck), P(ci), C.c_int32(n), C.c_int32(x.stride(0)), C.c_int32(k),
                                            C.c_int32(nc)])
     _launch(f"topk_s2_{u}", rows, 1, 256, [P(ck), P(ci), P(ov), P(oi), C.c_int32(k), C.c_int32(nc)])
     return ov, oi
+
+
+def topk_hip_strong_wide(x, k):
+    return topk_hip_strong(x, k, wide=True)

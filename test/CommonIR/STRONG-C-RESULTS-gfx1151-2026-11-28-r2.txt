@@ -1,0 +1,38 @@
+=== moe_align: strongC = fastest of ('hip_strong', 'hip_strong2', 'hip_strong2_64') per shape
+B=16 T=    1 | base    5.43 strongC    3.59 cpy    3.64 | cpy =  98.7% of strongC
+B=16 T=   16 | base    5.51 strongC    3.85 cpy    3.72 | cpy = 103.3% of strongC
+B=16 T=  128 | base    5.61 strongC    4.46 cpy    4.09 | cpy = 109.0% of strongC
+B=16 T=  256 | base    5.86 strongC    5.37 cpy    5.55 | cpy =  96.9% of strongC
+B=16 T=  512 | base    6.26 strongC    5.54 cpy    5.64 | cpy =  98.3% of strongC
+B=16 T= 1024 | base    7.30 strongC    5.79 cpy    5.83 | cpy =  99.3% of strongC
+B=16 T= 2048 | base    9.25 strongC    6.61 cpy    6.76 | cpy =  97.8% of strongC
+B=16 T= 8192 | base   22.68 strongC   10.49 cpy   11.12 | cpy =  94.4% of strongC
+B=16 T=16384 | base   39.89 strongC   14.57 cpy   15.54 | cpy =  93.8% of strongC
+B=64 T=    1 | base    5.74 strongC    5.08 cpy    5.54 | cpy =  91.8% of strongC
+B=64 T=   16 | base    5.81 strongC    5.74 cpy    5.49 | cpy = 104.7% of strongC
+B=64 T=  128 | base    5.92 strongC    6.82 cpy    5.65 | cpy = 120.7% of strongC
+B=64 T=  256 | base    6.14 strongC    5.45 cpy    5.91 | cpy =  92.3% of strongC
+B=64 T=  512 | base    6.54 strongC    5.57 cpy    5.80 | cpy =  96.1% of strongC
+B=64 T= 1024 | base    7.50 strongC    5.78 cpy    5.89 | cpy =  98.2% of strongC
+B=64 T= 2048 | base    9.46 strongC    6.56 cpy    6.69 | cpy =  98.1% of strongC
+B=64 T= 8192 | base   21.16 strongC   10.04 cpy   10.56 | cpy =  95.1% of strongC
+B=64 T=16384 | base   36.48 strongC   13.88 cpy   14.79 | cpy =  93.8% of strongC
+-- mode 1: incorrect=0  cpy/strongC min 91.8% median 98.1% max 120.7%  shapes>=95%: 13/18
+-- mode 0: incorrect=0  cpy/strongC min 91.9% median 98.0% max 120.1%  shapes>=95%: 13/18
+=== topk: strongC = fastest of ('hip_strong', 'hip_strong_w') per shape
+float32  B= 1 | base  158.36 strongC   18.08 cpy   15.57 | cpy = 116.2% of strongC
+float32  B= 2 | base   90.36 strongC   19.65 cpy   20.12 | cpy =  97.7% of strongC
+float32  B= 4 | base   85.93 strongC   27.23 cpy   26.05 | cpy = 104.5% of strongC
+float32  B= 8 | base  102.57 strongC   36.10 cpy   41.74 | cpy =  86.5% of strongC
+float32  B=16 | base  152.81 strongC   60.41 cpy   60.99 | cpy =  99.0% of strongC
+float32  B=32 | base  259.63 strongC  108.74 cpy  115.60 | cpy =  94.1% of strongC
+float32  B=64 | base  933.75 strongC  298.83 cpy  244.54 | cpy = 122.2% of strongC
+bfloat16 B= 1 | base   40.24 strongC   16.07 cpy   13.20 | cpy = 121.7% of strongC
+bfloat16 B= 2 | base   58.61 strongC   17.65 cpy   16.91 | cpy = 104.4% of strongC
+bfloat16 B= 4 | base   54.29 strongC   22.93 cpy   19.91 | cpy = 115.2% of strongC
+bfloat16 B= 8 | base   69.55 strongC   30.70 cpy   32.96 | cpy =  93.1% of strongC
+bfloat16 B=16 | base  105.13 strongC   50.19 cpy   47.37 | cpy = 106.0% of strongC
+bfloat16 B=32 | base  182.76 strongC   93.77 cpy   90.28 | cpy = 103.9% of strongC
+bfloat16 B=64 | base  355.43 strongC  168.55 cpy  168.20 | cpy = 100.2% of strongC
+-- mode 1: incorrect=0  cpy/strongC min 86.5% median 104.4% max 122.2%  shapes>=95%: 11/14
+-- mode 0: incorrect=0  cpy/strongC min 86.5% median 104.0% max 124.1%  shapes>=95%: 11/14

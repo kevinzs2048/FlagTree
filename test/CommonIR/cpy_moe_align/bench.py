@@ -28,7 +28,8 @@ ap.add_argument("--rounds", type=int, default=5)
 ap.add_argument("--json", default=None)
 a = ap.parse_args()
 
-IMPL = {"hip_strong": impls.moe_align_hip_strong, "hip_strong2": impls.moe_align_hip_strong2, "hip": impls.moe_align_hip, "triton": impls.moe_align_triton, "tle": impls.moe_align_tle}
+IMPL = {"hip_strong": impls.moe_align_hip_strong, "hip_strong2": impls.moe_align_hip_strong2,
+        "hip_strong2_64": impls.moe_align_hip_strong2_64, "hip": impls.moe_align_hip, "triton": impls.moe_align_triton, "tle": impls.moe_align_tle}
 try:
     import cpy_moe_align
     IMPL["cpy"] = cpy_moe_align.moe_align_cpy

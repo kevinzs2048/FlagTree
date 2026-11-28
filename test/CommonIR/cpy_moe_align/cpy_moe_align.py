@@ -192,7 +192,7 @@ def cpy_moe_scatter(args, NWG: tl.constexpr, BLOCK_EXPERT: tl.constexpr, BLOCK_T
 
 _desc = {}
 _hist = {}
-CFG = dict(num_warps=16, BLOCK_T=1024, multi_wg_min_numel=2048, tokens_per_wg=512, max_wg=40,
+CFG = dict(num_warps=16, BLOCK_T=1024, multi_wg_min_numel=2048, tokens_per_wg=512, max_wg=64,
            mw_num_warps=8, mw_block_t=512)  # tuned on gfx1151 (40 CUs), see sweep log
 
 

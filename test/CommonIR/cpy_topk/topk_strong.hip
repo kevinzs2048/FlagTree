@@ -64,10 +64,10 @@ __device__ __forceinline__ void radix_select(const U (&key)[PER], int K, U& thr,
   k_rem_out = k_rem;
 }
 
-template <typename U>
+template <typename U, int NT = 64, int PER = 32>
 __device__ __forceinline__ void stage1(const U* __restrict__ x, U* __restrict__ cand_key, int* __restrict__ cand_idx,
                                        int n_cols, int stride, int K, int n_chunks) {
-  constexpr int NT = 64, PER = 32, CHUNK = NT * PER;
+  constexpr int CHUNK = NT * PER;
   __shared__ int hist[256];
   __shared__ int ctl[4];
   const int tid = threadIdx.x, c = blockIdx.x, row = blockIdx.y;
@@ -149,4 +149,14 @@ extern "C" __global__ void __launch_bounds__(256) topk_s2_u32(const uint32_t* ck
 extern "C" __global__ void __launch_bounds__(256) topk_s2_u16(const uint16_t* ck, const int* ci, uint16_t* ov,
                                                                long long* oi, int K, int nc) {
   stage2<uint16_t>(ck, ci, ov, oi, K, nc);
+}
+
+// 256-thread variant (8 keys per thread) for launches with few workgroups
+extern "C" __global__ void __launch_bounds__(256) topk_s1w_u32(const uint32_t* x, uint32_t* ck, int* ci, int n, int s,
+                                                                int K, int nc) {
+  stage1<uint32_t, 256, 8>(x, ck, ci, n, s, K, nc);
+}
+extern "C" __global__ void __launch_bounds__(256) topk_s1w_u16(const uint16_t* x, uint16_t* ck, int* ci, int n, int s,
+                                                                int K, int nc) {
+  stage1<uint16_t, 256, 8>(x, ck, ci, n, s, K, nc);
 }

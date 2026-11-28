@@ -34,6 +34,7 @@ IMPL = {"torch": lambda x, k: torch.topk(x, k, dim=-1, largest=True, sorted=True
 try:
     import hip_topk
     IMPL["hip_strong"] = hip_topk.topk_hip_strong
+    IMPL["hip_strong_w"] = hip_topk.topk_hip_strong_wide
 except Exception as ex:
     print("hip_strong not available:", ex, file=sys.stderr)
 try:

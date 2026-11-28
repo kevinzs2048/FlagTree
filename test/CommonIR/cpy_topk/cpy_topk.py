@@ -81,8 +81,11 @@ def _radix_select(key, K: tl.constexpr, RADIX_BITS: tl.constexpr, NBITS: tl.cons
             h = tl.histogram(tl.where(match, digit, 0), RADIX)
             cnt = h - tl.where(bins == 0, tl.sum((~match).to(tl.int32), axis=0), 0)
         ge = tl.cumsum(cnt, axis=0, reverse=True)  # elements with digit >= d
-        d_sel = tl.sum((ge >= k_rem).to(tl.int32), axis=0) - 1
-        above = tl.sum(tl.where(bins > d_sel, cnt, 0), axis=0)
+        # one reduction for both: #bins with ge >= k_rem (low 13 bits) and the
+        # elements in higher digits (= sum of cnt where ge < k_rem)
+        packed = tl.sum(tl.where(ge >= k_rem, 1, cnt << 13), axis=0)
+        d_sel = (packed & 8191) - 1
+        above = packed >> 13
         k_rem = k_rem - above
         desired = desired | (d_sel.to(utype) << pos)
         dmask = dmask | (tl.full((), RADIX - 1, utype) << pos)
@@ -129,7 +132,67 @@ def cpy_topk_stage1(args, K: tl.constexpr, CHUNK: tl.constexpr, RADIX_BITS: tl.c
     p, keep = _radix_select(key, K, RADIX_BITS, NBITS, HIST, PLACE)
     base = (row * n_chunks + c) * K
     tl.store(cand_key + base + p, key, mask=keep)
-    tl.store(cand_idx + base + p, offs, mask=keep)
+    tl.store(cand_idx + base + p, c * CHUNK + tl.arange(0, CHUNK), mask=keep)
+
+
+@triton.jit
+def cpy_topk_stage1_stream(args, K: tl.constexpr, CHUNK: tl.constexpr, SUB: tl.constexpr, RADIX_BITS: tl.constexpr):
+    """Stage 1 with the chunk streamed in SUB-element tiles every pass (L2-resident
+    after the first pass) instead of held in registers: small register footprint,
+    higher occupancy. Same radix select; output slots from LDS counters."""
+    x = args.x
+    cand_key = args.cand_key
+    cand_idx = args.cand_idx
+    n_cols = args.n_cols
+    stride = args.stride
+    n_chunks = args.n_chunks
+    c = tl.program_id(0)
+    row = tl.program_id(1)
+    NBITS: tl.constexpr = x.dtype.element_ty.primitive_bitwidth
+    utype = x.dtype.element_ty
+    RADIX: tl.constexpr = 1 << RADIX_BITS
+    xr = x + row.to(tl.int64) * stride
+    lo = c * CHUNK
+    so = tl.arange(0, SUB)
+    one = tl.full([SUB], 1, tl.int32)
+    bins = tl.arange(0, RADIX)
+    hist = tle.gpu.alloc([RADIX], dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    hist_all = tle.gpu.local_ptr(hist, (bins, ))
+    desired = tl.full((), 0, utype)
+    dmask = tl.full((), 0, utype)
+    k_rem = tl.full((), K, tl.int32)
+    for pos in tl.static_range(NBITS - RADIX_BITS, -1, -RADIX_BITS):
+        tl.store(hist_all, tl.zeros([RADIX], tl.int32))
+        for t in tl.static_range(0, CHUNK, SUB):
+            o = lo + t + so
+            v = o < n_cols
+            key = tl.where(v, _to_key(tl.load(xr + o, mask=v, other=0), NBITS), 0).to(utype)
+            match = (key & dmask) == desired
+            digit = ((key >> pos) & (RADIX - 1)).to(tl.int32)
+            tl.atomic_add(tle.gpu.local_ptr(hist, (digit, )), one, mask=match, sem="relaxed", scope="cta")
+        cnt = tl.load(hist_all)
+        ge = tl.cumsum(cnt, axis=0, reverse=True)
+        packed = tl.sum(tl.where(ge >= k_rem, 1, cnt << 13), axis=0)
+        k_rem = k_rem - (packed >> 13)
+        desired = desired | (((packed & 8191) - 1).to(utype) << pos)
+        dmask = dmask | (tl.full((), RADIX - 1, utype) << pos)
+    ctr = tle.gpu.alloc([2], dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    two = tl.arange(0, 2)
+    tl.store(tle.gpu.local_ptr(ctr, (two, )), tl.zeros([2], tl.int32))
+    zero_i = tl.zeros([SUB], tl.int32)
+    base = (row * n_chunks + c) * K
+    for t in tl.static_range(0, CHUNK, SUB):
+        o = lo + t + so
+        v = o < n_cols
+        key = tl.where(v, _to_key(tl.load(xr + o, mask=v, other=0), NBITS), 0).to(utype)
+        gt = key > desired
+        eq = key == desired
+        r_gt = tl.atomic_add(tle.gpu.local_ptr(ctr, (zero_i, )), one, mask=gt, sem="relaxed", scope="cta")
+        r_eq = tl.atomic_add(tle.gpu.local_ptr(ctr, (zero_i + 1, )), one, mask=eq, sem="relaxed", scope="cta")
+        p = tl.where(gt, r_gt, (K - k_rem) + r_eq)
+        keep = gt | (eq & (r_eq < k_rem))
+        tl.store(cand_key + base + p, key, mask=keep)
+        tl.store(cand_idx + base + p, o, mask=keep)
 
 
 @triton.jit
@@ -195,7 +258,11 @@ def topk_cpy(x, k):
         # keep every buffer the descriptor points at alive with it
         st = _cache[key] = (raw.to_device("cuda"), out_v, out_i, n_chunks, cand_key, cand_idx, x)
     view, out_v, out_i, n_chunks = st[:4]
-    cpy_topk_stage1[(n_chunks, rows)](view, K=k, CHUNK=chunk, RADIX_BITS=CFG["radix_bits"], HIST=CFG["hist"],
+    if CFG.get("stream", 0):
+        cpy_topk_stage1_stream[(n_chunks, rows)](view, K=k, CHUNK=chunk, SUB=CFG["sub"], RADIX_BITS=CFG["radix_bits"],
+                                                 num_warps=CFG["nw1s"])
+    else:
+      cpy_topk_stage1[(n_chunks, rows)](view, K=k, CHUNK=chunk, RADIX_BITS=CFG["radix_bits"], HIST=CFG["hist"],
                                       PLACE=CFG.get("place", 0),
                                       num_warps=CFG["nw1_few"] if n_chunks * rows < CFG["few_wg"] else CFG["nw1"])
     if CFG["stage2"]:

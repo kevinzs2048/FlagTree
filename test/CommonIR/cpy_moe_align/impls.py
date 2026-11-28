@@ -226,3 +226,7 @@ def moe_align_hip_strong(topk_ids, num_experts, block_size, sorted_ids, expert_i
 
 def moe_align_hip_strong2(*a, **k):
     moe_align_hip_strong(*a, ver="2", **k)
+
+
+def moe_align_hip_strong2_64(*a, **k):
+    moe_align_hip_strong(*a, ver="2", max_wg=64, **k)
