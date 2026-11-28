@@ -59,6 +59,26 @@ typedef struct {
 static fmh_session g_sessions[FMH_MAX_SESSIONS];
 static int g_heap = -1;
 
+/* Optional CPU PM QoS request held while any session is open (FLAGMEGA_HEXAGON_CPU_LATENCY_US: the
+ * tolerated CPU wake-up latency in microseconds, e.g. 0). A launch sleeps on the DSP for tens of ms; from a
+ * deep idle state the CPU wakes ~1 ms late per launch (QCS9075). Unset: no request. */
+static int g_qos_fd = -1;
+static void qos_hold(void) {
+    const char *value = getenv("FLAGMEGA_HEXAGON_CPU_LATENCY_US");
+    if (g_qos_fd >= 0 || !value || !*value) return;
+    int fd = open("/dev/cpu_dma_latency", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    int32_t us = (int32_t)strtol(value, NULL, 10);
+    if (write(fd, &us, sizeof(us)) != (ssize_t)sizeof(us)) { close(fd); return; }
+    g_qos_fd = fd;
+}
+static void qos_release_if_idle(void) {
+    for (int i = 0; i < FMH_MAX_SESSIONS; ++i)
+        if (g_sessions[i].open) return;
+    if (g_qos_fd >= 0) close(g_qos_fd);
+    g_qos_fd = -1;
+}
+
 static int sync_buffer(int fd, int end) {
     struct dma_buf_sync sync = {.flags = (end ? DMA_BUF_SYNC_END : DMA_BUF_SYNC_START) | DMA_BUF_SYNC_RW};
     for (int attempt = 0; attempt < 8; ++attempt) {
@@ -120,6 +140,7 @@ int fmh_open(int index, const char *library, unsigned int stack_bytes, int *load
     s->domain = domain;
     s->buffer_count = 0;
     s->open = 1;
+    qos_hold();
     return 0;
 }
 
@@ -267,5 +288,6 @@ int fmh_close(int index) {
     hexagon_buffer_runner_unload(s->handle, &loader);
     hexagon_buffer_runner_close(s->handle);
     s->open = 0;
+    qos_release_if_idle();
     return 0;
 }

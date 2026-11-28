@@ -20,6 +20,13 @@ aarch64-linux-gnu-gcc -O2 -Wall -fPIC -shared -I $T -I $SDK/incs -I $SDK/incs/st
     -L $SDK/ipc/fastrpc/remote/ship/UbuntuARM_aarch64 -lcdsprpc -o libflagmega_hexagon_host.so
 ```
 
+`FLAGMEGA_HEXAGON_CPU_LATENCY_US` (optional, unset by default) holds a CPU PM QoS request
+(`/dev/cpu_dma_latency`, the value in microseconds) while any session is open. A decode launch sleeps on
+the DSP for ~20 ms and a CPU in a deep idle state answers its completion ~1 ms late (QCS9075: FastRPC time
+beyond the DSP entry 2.8-4.5 ms per token of three launches, 1.1 ms with `0`; decode 67.1 -> 64.1 ms/token,
+results unchanged). It trades CPU idle power for that latency, hence opt-in. The device needs write access
+for the user (on the QCS9075 image it is `root:radxa 0660`).
+
 On the device, `ADSP_LIBRARY_PATH` must reach `libhexagon_buffer_runner_skel.so`.
 Measured limits on QCS9075 (v73): one mapping must stay below ~1.9 GB, so a
 model whose weights exceed that is split into pipelined parts (importer
