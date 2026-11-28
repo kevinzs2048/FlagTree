@@ -1,0 +1,187 @@
+"""CPY top-k over the vocabulary (sorted, descending), C-layout descriptor.
+
+Stage 1, grid (chunks, rows): each workgroup loads its chunk once into
+registers as order-preserving integer keys and runs an exact radix select in
+LDS (per-digit histogram with LDS atomics, suffix scan picks the digit),
+then writes its local top-K (strict winners + the first ties) at positions
+given by a prefix sum -- deterministic, no output atomics.
+Stage 2, grid (rows,): pack (key, ~idx) into 64 bits, sort the chunk
+candidates once, keep the first K, convert keys back to the input bits.
+"""
+import ctypes as C
+import json as _json
+import os as _os
+
+import torch
+import triton
+import triton.language as tl
+import triton.experimental.tle.language as tle
+
+
+def _args_type(bits_ctype, name):
+    fields = [
+        ("x", C.POINTER(bits_ctype)),  # input bits [rows, stride]
+        ("cand_key", C.POINTER(bits_ctype)),  # [rows, chunks*K] keys
+        ("cand_idx", C.POINTER(C.c_int32)),  # [rows, chunks*K]
+        ("out_v", C.POINTER(bits_ctype)),  # [rows, K] value bits
+        ("out_i", C.POINTER(C.c_int64)),  # [rows, K]
+        ("n_cols", C.c_int32),
+        ("stride", C.c_int32),
+        ("k", C.c_int32),
+        ("n_chunks", C.c_int32),
+    ]
+    return tl.struct_type(type(name, (C.Structure, ), {"_fields_": fields}))
+
+
+TopkArgs32 = _args_type(C.c_uint32, "TopkArgs32")
+TopkArgs16 = _args_type(C.c_uint16, "TopkArgs16")
+
+
+@triton.jit
+def _to_key(b, NBITS: tl.constexpr):
+    top = tl.full(b.shape, 1 << (NBITS - 1), b.dtype)
+    full = tl.full(b.shape, (1 << NBITS) - 1, b.dtype)
+    return b ^ tl.where((b & top) != 0, full, top)
+
+
+@triton.jit
+def _from_key(key, NBITS: tl.constexpr):
+    top = tl.full(key.shape, 1 << (NBITS - 1), key.dtype)
+    full = tl.full(key.shape, (1 << NBITS) - 1, key.dtype)
+    return key ^ tl.where((key & top) != 0, top, full)
+
+
+@triton.jit
+def _radix_select(key, K: tl.constexpr, RADIX_BITS: tl.constexpr, NBITS: tl.constexpr, HIST: tl.constexpr):
+    """Exact top-K selection on integer keys held in registers. Returns the
+    output slot of every element (< K) and the keep mask; ties broken by
+    position (prefix sum), so the result is deterministic."""
+    utype = key.dtype
+    RADIX: tl.constexpr = 1 << RADIX_BITS
+    N: tl.constexpr = key.shape[0]
+    bins = tl.arange(0, RADIX)
+    hist = tle.gpu.alloc([RADIX], dtype=tl.int32, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    hist_all = tle.gpu.local_ptr(hist, (bins, ))
+    one = tl.full([N], 1, tl.int32)
+
+    desired = tl.full((), 0, utype)
+    dmask = tl.full((), 0, utype)
+    k_rem = tl.full((), K, tl.int32)
+    for pos in tl.static_range(NBITS - RADIX_BITS, -1, -RADIX_BITS):
+        match = (key & dmask) == desired
+        digit = ((key >> pos) & (RADIX - 1)).to(tl.int32)
+        if HIST == 0:
+            # LDS histogram with LDS atomics
+            tl.store(hist_all, tl.zeros([RADIX], tl.int32))
+            tl.atomic_add(tle.gpu.local_ptr(hist, (digit, )), one, mask=match, sem="relaxed", scope="cta")
+            cnt = tl.load(hist_all)
+        else:
+            # compiler histogram; non-matching lanes are parked in bin 0 and subtracted
+            h = tl.histogram(tl.where(match, digit, 0), RADIX)
+            cnt = h - tl.where(bins == 0, tl.sum((~match).to(tl.int32), axis=0), 0)
+        ge = tl.cumsum(cnt, axis=0, reverse=True)  # elements with digit >= d
+        d_sel = tl.sum((ge >= k_rem).to(tl.int32), axis=0) - 1
+        above = tl.sum(tl.where(bins > d_sel, cnt, 0), axis=0)
+        k_rem = k_rem - above
+        desired = desired | (d_sel.to(utype) << pos)
+        dmask = dmask | (tl.full((), RADIX - 1, utype) << pos)
+
+    # desired == key of the K-th largest; K - k_rem strict winners, then k_rem ties
+    gt = key > desired
+    eq = key == desired
+    p_gt = tl.cumsum(gt.to(tl.int32), axis=0) - 1
+    p_eq = (K - k_rem) + tl.cumsum(eq.to(tl.int32), axis=0) - 1
+    p = tl.where(gt, p_gt, p_eq)
+    keep = gt | (eq & (p_eq < K))
+    return p, keep
+
+
+@triton.jit
+def cpy_topk_stage1(args, K: tl.constexpr, CHUNK: tl.constexpr, RADIX_BITS: tl.constexpr, HIST: tl.constexpr):
+    x = args.x
+    cand_key = args.cand_key
+    cand_idx = args.cand_idx
+    n_cols = args.n_cols
+    stride = args.stride
+    n_chunks = args.n_chunks
+    c = tl.program_id(0)
+    row = tl.program_id(1)
+    NBITS: tl.constexpr = x.dtype.element_ty.primitive_bitwidth
+    offs = c * CHUNK + tl.arange(0, CHUNK)
+    valid = offs < n_cols
+    bits = tl.load(x + row.to(tl.int64) * stride + offs, mask=valid, other=0)
+    key = tl.where(valid, _to_key(bits, NBITS), tl.zeros_like(bits))  # padding sorts below everything
+
+    p, keep = _radix_select(key, K, RADIX_BITS, NBITS, HIST)
+    base = (row * n_chunks + c) * K
+    tl.store(cand_key + base + p, key, mask=keep)
+    tl.store(cand_idx + base + p, offs, mask=keep)
+
+
+@triton.jit
+def cpy_topk_stage2(args, K: tl.constexpr, P: tl.constexpr, K_PAD: tl.constexpr, RADIX_BITS: tl.constexpr,
+                    HIST: tl.constexpr):
+    cand_key = args.cand_key
+    cand_idx = args.cand_idx
+    out_v = args.out_v
+    out_i = args.out_i
+    n_chunks = args.n_chunks
+    row = tl.program_id(0)
+    NBITS: tl.constexpr = cand_key.dtype.element_ty.primitive_bitwidth
+    n = n_chunks * K
+    o = tl.arange(0, P)
+    m = o < n
+    key = tl.load(cand_key + row * n + o, mask=m, other=0)
+    idx = tl.load(cand_idx + row * n + o, mask=m, other=0)
+    p, keep = _radix_select(key, K, RADIX_BITS, NBITS, HIST)
+    # survivors -> LDS slots [0, K), then one small sort of K_PAD packed keys
+    sel = tle.gpu.alloc([K_PAD], dtype=tl.uint64, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)
+    ko = tl.arange(0, K_PAD)
+    tl.store(tle.gpu.local_ptr(sel, (ko, )), tl.zeros([K_PAD], tl.uint64))
+    packed = (key.to(tl.uint64) << 32) | (0xFFFFFFFF - idx.to(tl.uint32).to(tl.uint64))
+    tl.store(tle.gpu.local_ptr(sel, (p, )), packed, mask=keep)
+    s = tl.sort(tl.load(tle.gpu.local_ptr(sel, (ko, ))), descending=True)
+    kk = (s >> 32).to(cand_key.dtype.element_ty)
+    ii = (0xFFFFFFFF - (s & 0xFFFFFFFF)).to(tl.int64)
+    w = ko < K
+    tl.store(out_v + row * K + ko, _from_key(kk, NBITS), mask=w)
+    tl.store(out_i + row * K + ko, ii, mask=w)
+
+
+CFG = {"chunk32": 2048, "chunk16": 2048, "radix_bits": 8, "nw1": 2, "nw2": 16, "hist": 0, "stage2": 1}  # gfx1151 sweep
+CFG.update(_json.loads(_os.environ.get("CPY_TOPK_CFG", "{}")))
+_cache = {}
+
+
+def _p(t, ct):
+    return C.cast(C.c_void_p(t.data_ptr()), C.POINTER(ct))
+
+
+def topk_cpy(x, k):
+    assert x.ndim == 2 and x.stride(1) == 1
+    rows, n = x.shape
+    nbits = x.element_size() * 8
+    chunk = CFG["chunk32"] if nbits == 32 else CFG["chunk16"]
+    n_chunks = triton.cdiv(n, chunk)
+    key = (x.data_ptr(), rows, n, x.stride(0), k, x.dtype)
+    st = _cache.get(key)
+    if st is None:
+        bct = C.c_uint32 if nbits == 32 else C.c_uint16
+        udt = torch.int32 if nbits == 32 else torch.int16
+        cand_key = torch.empty(rows * n_chunks * k, dtype=udt, device=x.device)
+        cand_idx = torch.empty(rows * n_chunks * k, dtype=torch.int32, device=x.device)
+        out_v = torch.empty(rows, k, dtype=x.dtype, device=x.device)
+        out_i = torch.empty(rows, k, dtype=torch.int64, device=x.device)
+        A = TopkArgs32 if nbits == 32 else TopkArgs16
+        raw = A(
+            _p(x, bct), _p(cand_key, bct), _p(cand_idx, C.c_int32), _p(out_v, bct), _p(out_i, C.c_int64), n,
+            x.stride(0), k, n_chunks)
+        # keep every buffer the descriptor points at alive with it
+        st = _cache[key] = (raw.to_device("cuda"), out_v, out_i, n_chunks, cand_key, cand_idx, x)
+    view, out_v, out_i, n_chunks = st[:4]
+    cpy_topk_stage1[(n_chunks, rows)](view, K=k, CHUNK=chunk, RADIX_BITS=CFG["radix_bits"], HIST=CFG["hist"],
+                                      num_warps=CFG["nw1"])
+    if CFG["stage2"]:
+            cpy_topk_stage2[(rows, )](view, K=k, P=triton.next_power_of_2(n_chunks * k), K_PAD=triton.next_power_of_2(k),
+                                  RADIX_BITS=CFG["radix_bits"], HIST=CFG["hist"], num_warps=CFG["nw2"])
+    return out_v, out_i
