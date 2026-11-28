@@ -290,7 +290,7 @@ def build_hexagon_program_library(sources, output: str | Path) -> Path:
         # direct call cannot reach every function: rebuild with constant-extended calls, and bind
         # the library's own symbols locally (the prebuilt HexKL code otherwise calls through PLT
         # entries at the start of the image).
-        if "Relocation overflow" not in str(error) or "R_HEX_B22_PCREL" not in str(error):
+        if "Relocation overflow" not in str(error) or "B22_PCREL" not in str(error):  # R_HEX_B22_PCREL, R_HEX_PLT_B22_PCREL
             raise
     return _link_hexagon_programs(toolchain, sources, output, work, ("-mlong-calls",), ("-Wl,-Bsymbolic",))
 

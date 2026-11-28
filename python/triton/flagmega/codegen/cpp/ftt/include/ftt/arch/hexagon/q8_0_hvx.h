@@ -419,12 +419,12 @@ inline int32_t hvx_lane0_bits(HVX_Vector value) {
     return lanes[0];
 }
 
-template <int64_t K>
-inline void quantize_int16_block32_hvx(const float *source, int16_t *codes, float *scales) {
-    static_assert(K % 64 == 0, "two blocks per step");
+// Columns [begin, end) (multiples of 64) of quantize_int16_block32_hvx: blocks are independent.
+inline void quantize_int16_block32_hvx_range(const float *source, int16_t *codes, float *scales, int64_t begin,
+                                             int64_t end) {
     const HVX_Vector magnitude = Q6_V_vsplat_R(0x7fffffff), magic = Q6_V_vsplat_R(0x4b400000);
     const HVX_Vector high = Q6_V_vsplat_R(32767), low = Q6_V_vsplat_R(-32767);
-    for (int64_t base = 0; base < K; base += 64) {
+    for (int64_t base = begin; base < end; base += 64) {
         HVX_Vector words[2];
         for (int j = 0; j < 2; ++j) {
             const HVX_Vector x = *reinterpret_cast<const HVX_UVector *>(source + base + 32 * j);
@@ -444,6 +444,37 @@ inline void quantize_int16_block32_hvx(const float *source, int16_t *codes, floa
         }
         // Even halfwords (the low halves of the words): block 0 then block 1.
         *reinterpret_cast<HVX_UVector *>(codes + base) = Q6_Vh_vpacke_VwVw(words[1], words[0]);
+    }
+}
+
+template <int64_t K>
+inline void quantize_int16_block32_hvx(const float *source, int16_t *codes, float *scales) {
+    static_assert(K % 64 == 0, "two blocks per step");
+    quantize_int16_block32_hvx_range(source, codes, scales, 0, K);
+}
+
+// quantize_int16_block32 of a decode activation on the pool (its blocks split over the parts: the same
+// codes and scales) and, with `sums`, scale * sum of codes per block. Called outside pool jobs only (as
+// the matrix-vector products that use it).
+template <int64_t K, class T>
+inline void quantize_int16_block32_pool(const T *source, int16_t *codes, float *scales, float *sums) {
+    auto block_sums = [codes, scales, sums](int64_t first, int64_t last) {
+        if (!sums) return;
+        for (int64_t b = first; b < last; ++b) {
+            int32_t total = 0;
+            for (int i = 0; i < 32; ++i) total += codes[b * 32 + i];
+            sums[b] = scales[b] * static_cast<float>(total);
+        }
+    };
+    if constexpr (std::is_same_v<std::remove_cv_t<T>, float> && K % 64 == 0 && K >= 1024) {
+        const float *x = source;
+        parallel_for(K / 64, [&](int64_t begin, int64_t end) {
+            quantize_int16_block32_hvx_range(x, codes, scales, 64 * begin, 64 * end);
+            block_sums(2 * begin, 2 * end);
+        });
+    } else {
+        quantize_int16_block32<K>(source, codes, scales);
+        block_sums(0, K / 32);
     }
 }
 
@@ -541,7 +572,7 @@ template <int64_t K, class T>
 inline void q8_0_activation(const T *source, const uint32_t *&words, const float *&scales_out) {
     alignas(128) static int16_t codes[K];
     alignas(128) static float scales[K / 32];
-    quantize_int16_block32<K>(source, codes, scales);
+    quantize_int16_block32_pool<K>(source, codes, scales, nullptr);
     words = reinterpret_cast<const uint32_t *>(codes);
     scales_out = scales;
 }

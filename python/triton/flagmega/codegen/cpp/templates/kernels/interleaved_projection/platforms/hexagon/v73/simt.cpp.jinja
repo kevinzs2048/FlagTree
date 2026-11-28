@@ -88,6 +88,42 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         [&](ftt::dim_t interleaved_offsets) { return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); },
         [&](ftt::dim_t interleaved_offsets) -> bool { return {{ call.n_mask | cppexpr }}; },
         {{ call.local_n_capacity }}LL, ftt_hvx_rows);
+{% if call.local_n_capacity % 32 == 0 %}
+    {
+        // Every 32-row block of the product lands contiguously in one of the two FP32 outputs (checked
+        // once): copied block by block instead of value by value.
+        auto ftt_field_at = [&](ftt::dim_t interleaved_offsets) -> int {
+            return ({{ call.field | cppexpr }}) == 0 ? 0 : 1; };
+        auto ftt_offset_at = [&](ftt::dim_t interleaved_offsets) -> ftt::dim_t {
+            return (({{ call.field | cppexpr }}) == 0) ? ({{ call.destination_0_offset | cppexpr }})
+                                                        : ({{ call.destination_1_offset | cppexpr }}); };
+        static int ftt_copy_blocks;  // 0 unchecked, 1 dense blocks, -1 not
+        static unsigned char ftt_copy_field[{{ call.local_n_capacity // 32 }}];
+        static ftt::dim_t ftt_copy_offset[{{ call.local_n_capacity // 32 }}];
+        if (!ftt_copy_blocks) {
+            bool ok = std::is_same_v<std::remove_pointer_t<decltype(ftt_result_0)>, float>
+                && std::is_same_v<std::remove_pointer_t<decltype(ftt_result_1)>, float>;
+            for (ftt::dim_t block = 0; ok && block < {{ call.local_n_capacity // 32 }}LL; ++block) {
+                ftt_copy_field[block] = static_cast<unsigned char>(ftt_field_at(block * 32));
+                ftt_copy_offset[block] = ftt_offset_at(block * 32);
+                for (ftt::dim_t j = 0; ok && j < 32; ++j) {
+                    const ftt::dim_t interleaved_offsets = block * 32 + j;
+                    ok = ({{ call.n_mask | cppexpr }}) && ftt_field_at(interleaved_offsets) == ftt_copy_field[block]
+                        && ftt_offset_at(interleaved_offsets) == ftt_copy_offset[block] + j;
+                }
+            }
+            ftt_copy_blocks = ok ? 1 : -1;
+        }
+        if (ftt_hvx && ftt_copy_blocks > 0) {
+            for (ftt::dim_t block = 0; block < {{ call.local_n_capacity // 32 }}LL; ++block) {
+                float *const ftt_to = (ftt_copy_field[block] ? reinterpret_cast<float *>(ftt_result_1)
+                                                             : reinterpret_cast<float *>(ftt_result_0)) + ftt_copy_offset[block];
+                *reinterpret_cast<HVX_UVector *>(ftt_to) = *reinterpret_cast<const HVX_Vector *>(ftt_hvx_rows + block * 32);
+            }
+            continue;
+        }
+    }
+{% endif %}
 {% endif %}
     {{ entry.native_activation(call.activation_quantization | default(none), "ftt_activation",
         "ftt_source + (" ~ (call.source_row_offset | cppexpr) ~ ")", call.k, "ftt_hvx" if ftt_hvx else ("ftt_hmx" if ftt_hmx else none)) }}

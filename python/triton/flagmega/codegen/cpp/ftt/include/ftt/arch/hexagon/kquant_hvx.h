@@ -440,12 +440,7 @@ inline void kq_activation(const T *source, const uint32_t *&words, const float *
     alignas(128) static int16_t codes[K];
     alignas(128) static float scales[K / 32];
     alignas(128) static float sums[K / 32];
-    quantize_int16_block32<K>(source, codes, scales);
-    for (int64_t b = 0; b < K / 32; ++b) {
-        int32_t total = 0;
-        for (int i = 0; i < 32; ++i) total += codes[b * 32 + i];
-        sums[b] = scales[b] * static_cast<float>(total);
-    }
+    quantize_int16_block32_pool<K>(source, codes, scales, sums);
     words = reinterpret_cast<const uint32_t *>(codes);
     scales_out = scales;
     sums_out = sums;

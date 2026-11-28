@@ -16,6 +16,7 @@
 // of once per value, with FP32 lanes (summation order differs).
 #include <hexagon_types.h>
 #include <hvx_hexagon_protos.h>
+#include <hexagon_protos.h>
 #include <ftt/arch/hexagon/pool.h>
 #include <ftt/arch/hexagon/math_hvx.h>
 #include <ftt/arch/hexagon/hmx_q8_0.h>
@@ -40,33 +41,333 @@ inline HVX_Vector hvx_splat_sf(float value) {
     return Q6_V_vsplat_R(bits);
 }
 
+// R row sums at once: rows[r] reduced lane by lane in hvx_sum_sf's order (pairs 16, 8, 4, 2, 1 lanes
+// apart), the R reductions sharing their vectors. Row r's sum lands in lane bit_reverse(r) * (32 / R)
+// (gdn_row_lane). Each combine step deals two vectors' groups of 2d lanes into halves and adds them: per
+// row the additions of hvx_sum_sf (bitwise the same sums).
+template <int R>
+inline HVX_Vector hvx_sum_rows_sf(HVX_Vector (&rows)[R]) {
+    static_assert(R >= 1 && R <= 32 && (R & (R - 1)) == 0, "R: a power of two up to 32");
+    int lanes = 16;
+    for (int n = R; n > 1; n >>= 1, lanes >>= 1)
+        for (int i = 0; i < n / 2; ++i) {
+            const HVX_VectorPair dealt = Q6_W_vdeal_VVR(rows[2 * i + 1], rows[2 * i], 4 * lanes);
+            rows[i] = Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(dealt), Q6_V_hi_W(dealt));
+        }
+    HVX_Vector sum = rows[0];
+    for (; lanes >= 1; lanes >>= 1) sum = Q6_Vsf_vadd_VsfVsf(sum, Q6_V_vror_VR(sum, 4 * lanes));
+    return sum;
+}
+
+template <int R>
+constexpr int gdn_row_lane(int r) {
+    int reversed = 0;
+    for (int bit = 1, top = R >> 1; bit < R; bit <<= 1, top >>= 1)
+        if (r & bit) reversed |= top;
+    return reversed * (32 / R);
+}
+
+// The GDN output norm and gate of a decode token, done per head by the part that computed the head's
+// core values (gdn_delta_rule's optional last argument): per head h, over its value_dim values
+//   result = ((core * rsqrt(sum(core^2) / value_dim + epsilon)) * weight[v]) * silu(z)
+// with the scalar operations of the template's norm phase in its order (bitwise its results). Dense FP32.
+#if defined(FTT_GDN_PHASES)  // measurement builds only: qtimer ticks and counts of the decode phases
+#include "HAP_perf.h"
+inline unsigned long long *g_gdn_phases;  // [8][2], set by the measurement harness
+#define FTT_GDN_T() HAP_perf_get_qtimer_count()
+#define FTT_GDN_PHASE(i, t0) do { if (g_gdn_phases) { g_gdn_phases[2 * (i)] += FTT_GDN_T() - (t0); g_gdn_phases[2 * (i) + 1] += 1; } } while (0)
+#else
+#define FTT_GDN_T() 0ull
+#define FTT_GDN_PHASE(i, t0) do { (void)(t0); } while (0)
+#endif
+
+struct gdn_output_norm {
+    const float *z, *weight;
+    float *result;
+    float epsilon;
+    bool accurate;  // silu as gate / (1 + expf(-gate)) (else ftt::silu: the same expression here)
+};
+
 struct gdn_delta_job {
     const float *qkv;
     float *state, *core;
     const float *gates;  // beta, decay per value head
-    const float *normalized;  // per key head: kn[key_dim] then qn[key_dim]
     int64_t value_heads, key_heads, repeats, key_dim, value_dim;
-    bool tiled;
+    bool tiled, norm_add;
+    float epsilon, query_scale;
+    const gdn_output_norm *norm;  // null: the norm phase runs after the core
+    unsigned char *vtcm;          // pool_parts slots of q8_0_slot_bytes (the state rows stream through), or null
+    // Optional: head h's beta and decay computed by the part that runs the head (else gates[2h], gates[2h + 1]).
+    void (*gate)(void *context, int64_t head, float *beta, float *decay);
+    void *gate_context;
 };
 
+#if defined(FTT_HEXAGON_HMX) && !defined(FTT_GDN_NO_DMA)
+// The state rows of a part by UDMA through L2 (coherent with the HVX loads and stores of the other GDN
+// kernels): chunks of gdn_dma_rows rows into four VTCM buffers, two reads ahead, written back after use.
+constexpr int64_t gdn_dma_rows = 32;
+constexpr int gdn_dma_buffers = 4;
+struct gdn_dma_ring {
+    udma_descriptor d[8];
+    udma_descriptor *tail;  // null: starts at its last (zero) descriptor
+    unsigned next;
+};
+alignas(128) inline gdn_dma_ring g_gdn_dma_rings[pool_parts];
+inline udma_descriptor *gdn_dma_push(gdn_dma_ring &ring, const void *source, void *target, unsigned row_bytes,
+                                     unsigned rows) {
+    if (!ring.tail) ring.tail = &ring.d[7];
+    udma_descriptor *x = &ring.d[ring.next++ % 8];
+    memset(x, 0, sizeof(*x));
+    x->desc_size = 1;  // 2D through L2
+    x->src = source;
+    x->dst = target;
+    x->row_size = row_bytes;
+    x->nrows = rows;
+    x->src_stride = row_bytes;
+    x->dst_stride = row_bytes;
+    __asm__ __volatile__(" release(%0):at" : : "r"(x));
+    __asm__ __volatile__(" dmlink(%0, %1)" : : "r"(ring.tail), "r"(x));
+    ring.tail = x;
+    return x;
+}
+#endif
+
+// expf of the Hexagon C library (h_expf: the tools and the cDSP fastrpc shell), operation for operation:
+// n = round(x log2 e); r = (x - n c1) - n c2 (fused); a degree-5 polynomial by fused multiply-adds;
+// (r + r^2 p) + 1 with n added to the exponent field. Out of range: 0 below -88.03 (and NaN), the
+// library's constant above +88.03. Inline so that several run interleaved (no call).
+__attribute__((always_inline)) inline float hexagon_libm_expf(float x) {
+    auto f = [](uint32_t b) { float v; memcpy(&v, &b, 4); return v; };
+    if (!(x > f(0xc2b00f34u))) return 0.0f;
+    if (x > f(0x42b00f34u)) return f(0x3fd9c7dcu);
+    const int32_t n = Q6_R_convert_sf2w_R(x * f(0x3fb8aa3bu));
+    const float nf = Q6_R_convert_w2sf_R(n);
+    float r = Q6_R_sfmpynac_RR(x, nf, f(0x3f318000u));  // r -= nf c (fused), as the library
+    r = Q6_R_sfmpynac_RR(r, nf, f(0xb95e8083u));
+    const float r2 = r * r;
+    float p = Q6_R_sfmpyacc_RR(f(0x3ab743ceu), f(0x39506967u), r);  // p += a r (fused)
+    p = Q6_R_sfmpyacc_RR(f(0x3c088908u), p, r);
+    p = Q6_R_sfmpyacc_RR(f(0x3d2aa9c1u), p, r);
+    p = Q6_R_sfmpyacc_RR(f(0x3e2aaaaau), p, r);
+    p = Q6_R_sfmpyacc_RR(0.5f, p, r);
+    const float s = Q6_R_sfmpyacc_RR(r, r2, p) + 1.0f;
+    uint32_t bits;
+    memcpy(&bits, &s, 4);
+    bits += uint32_t(n) << 23;
+    return f(bits);
+}
+
+inline float gdn_norm_silu(float gate, bool accurate) {
+    if (accurate) return gate / (1.0f + expf(-gate));
+    return ftt::silu(gate);
+}
+
+// silu of n values as the norm phase computes it, gate / (1 + expf(-gate)) (both of its forms on this
+// target), eight at a time: the library expf inline (hexagon_libm_expf, the same operations), so the
+// eight evaluations and divisions interleave instead of waiting on one call at a time.
+inline void gdn_silu_values(const float *gate, float *out, int64_t n) {
+    constexpr int U = 8;
+    int64_t i = 0;
+    for (; i + U <= n; i += U) {
+        float d[U];
+#pragma unroll
+        for (int j = 0; j < U; ++j) d[j] = 1.0f + hexagon_libm_expf(-gate[i + j]);
+        float r[U];
+#pragma unroll
+        for (int j = 0; j < U; ++j) r[j] = gate[i + j] / d[j];
+#pragma unroll
+        for (int j = 0; j < U; ++j) out[i + j] = r[j];
+    }
+    for (; i < n; ++i) out[i] = gate[i] / (1.0f + hexagon_libm_expf(-gate[i]));
+}
+
+// kn[KeyDim] then qn[KeyDim] of one key head (the scalar operations of the generic template).
+template <int KeyDim>
+inline void gdn_normalize_head(const gdn_delta_job &job, int64_t key_head, float *kn) {
+    const float *query = job.qkv + key_head * KeyDim;
+    const float *key = job.qkv + job.key_heads * KeyDim + key_head * KeyDim;
+    float query_square_sum = 0.0f, key_square_sum = 0.0f;
+    for (int k = 0; k < KeyDim; ++k) {
+        query_square_sum += query[k] * query[k];
+        key_square_sum += key[k] * key[k];
+    }
+    float query_norm, key_norm;
+    if (job.norm_add) {
+        query_norm = sqrtf(query_square_sum + job.epsilon);
+        key_norm = sqrtf(key_square_sum + job.epsilon);
+    } else {
+        query_norm = sqrtf(query_square_sum);
+        key_norm = sqrtf(key_square_sum);
+        query_norm = query_norm > job.epsilon ? query_norm : job.epsilon;
+        key_norm = key_norm > job.epsilon ? key_norm : job.epsilon;
+    }
+    float *qn = kn + KeyDim;
+    static_assert(KeyDim % 8 == 0, "eight divisions at a time");
+    for (int k = 0; k < KeyDim; k += 8) {  // eight independent divisions per step (they interleave)
+        float a[8], b[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            a[j] = key[k + j] / key_norm;
+            b[j] = (query[k + j] / query_norm) * job.query_scale;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            kn[k + j] = a[j];
+            qn[k + j] = b[j];
+        }
+    }
+}
+
+#ifndef FTT_GDN_DELTA_ROWS
+#define FTT_GDN_DELTA_ROWS 4
+#endif
 template <int KeyDim>
 inline void gdn_delta_part(void *opaque, unsigned part, unsigned parts) {
     const auto &job = *static_cast<const gdn_delta_job *>(opaque);
     constexpr int vectors = KeyDim / 32;
+    constexpr int R = FTT_GDN_DELTA_ROWS;  // rows per step: their two reductions shared (hvx_sum_rows_sf)
+    // Each part normalizes the key heads of its own value heads (no serial pass before the parts).
+    alignas(128) static float normalized[pool_parts][2 * KeyDim];
+    float *const kn_buffer = normalized[part];
+    // The head's silu(z) as its rows go by (scalar work beside the vector work), for the fused norm.
+    constexpr int64_t act_capacity = 512;
+    alignas(128) static float activations[pool_parts][act_capacity];
+    const gdn_output_norm *const norm = job.value_dim <= act_capacity ? job.norm : nullptr;
+    float *const act = activations[part];
+    int64_t normalized_head = -1;
     const int64_t first = job.value_heads * part / parts, last = job.value_heads * (part + 1) / parts;
+#if defined(FTT_HEXAGON_HMX) && !defined(FTT_GDN_NO_DMA)
+    // Chunk c of the part's rows: read into buffer c % 4 two chunks ahead, written back from it after its rows.
+    constexpr unsigned chunk_bytes = unsigned(gdn_dma_rows * KeyDim * 4);
+    static_assert(gdn_dma_buffers * chunk_bytes <= q8_0_slot_bytes, "GDN state chunks in a VTCM slot");
+    const int64_t part_rows = (last - first) * job.value_dim;
+#if defined(FTT_GDN_ABL_NOROWS)
+    const bool dma = false;
+#else
+    const bool dma = job.vtcm && first < last && job.value_dim % gdn_dma_rows == 0 && job.value_dim % R == 0;
+#endif
+    gdn_dma_ring &ring = g_gdn_dma_rings[part];
+    unsigned char *const slots = job.vtcm ? job.vtcm + part * q8_0_slot_bytes : nullptr;
+    float *const part_state = job.state + first * job.value_dim * KeyDim;
+    const int64_t chunks = part_rows / gdn_dma_rows;
+    udma_descriptor *reads[gdn_dma_buffers] = {}, *writes[gdn_dma_buffers] = {};
+    int64_t chunk = -1;  // the chunk being computed
+    float *dma_rows = nullptr;
+    auto buffer_of = [&](int64_t c) { return slots + (c % gdn_dma_buffers) * chunk_bytes; };
+    auto read = [&](int64_t c) {
+        reads[c % gdn_dma_buffers] = gdn_dma_push(ring, part_state + c * gdn_dma_rows * KeyDim, buffer_of(c),
+                                                  unsigned(KeyDim * 4), unsigned(gdn_dma_rows));
+    };
+    auto dma_next_chunk = [&]() {
+        if (chunk >= 0) {  // the computed chunk back to DDR
+            writes[chunk % gdn_dma_buffers] = gdn_dma_push(ring, buffer_of(chunk), part_state + chunk * gdn_dma_rows * KeyDim,
+                                                           unsigned(KeyDim * 4), unsigned(gdn_dma_rows));
+            const int64_t ahead_chunk = chunk + 2;
+            if (ahead_chunk < chunks) {
+                udma_descriptor *&w = writes[ahead_chunk % gdn_dma_buffers];
+                if (w) { udma_wait(w); w = nullptr; }  // its buffer's last chunk is back in DDR
+                read(ahead_chunk);
+            }
+        }
+        ++chunk;
+        udma_wait(reads[chunk % gdn_dma_buffers]);
+        dma_rows = reinterpret_cast<float *>(buffer_of(chunk));
+    };
+    if (dma) {
+        read(0);
+        if (chunks > 1) read(1);
+    }
+#endif
     for (int64_t head = first; head < last; ++head) {
         const int64_t key_head = job.tiled ? head % job.key_heads : head / job.repeats;
-        const auto *kn = reinterpret_cast<const HVX_Vector *>(job.normalized + key_head * 2 * KeyDim);
+        if (key_head != normalized_head) {
+            gdn_normalize_head<KeyDim>(job, key_head, kn_buffer);
+            normalized_head = key_head;
+        }
+        const auto *kn = reinterpret_cast<const HVX_Vector *>(kn_buffer);
         const auto *qn = kn + vectors;
-        const float beta = job.gates[2 * head], decay = job.gates[2 * head + 1];
+        float beta, decay;
+        if (job.gate) {
+            job.gate(job.gate_context, head, &beta, &decay);
+        } else {
+            beta = job.gates[2 * head];
+            decay = job.gates[2 * head + 1];
+        }
         const HVX_Vector decay_v = hvx_splat_sf(decay);
         // The state streams from DDR once per token: prefetch 16 rows ahead.
         constexpr int64_t ahead = 16;
         const uint64_t fetch = (uint64_t(KeyDim * 4) << 32) | (uint64_t(KeyDim * 4) << 16) | uint64_t(ahead);
-        for (int64_t v = 0; v < job.value_dim; ++v) {
+        const float *const targets = job.qkv + 2 * job.key_heads * KeyDim;
+        const bool state_aligned = (reinterpret_cast<uintptr_t>(job.state) & 127) == 0 && KeyDim % 32 == 0;
+        int64_t v = 0;
+#if defined(FTT_GDN_ABL_NOROWS)  // measurement builds only: no state rows
+        v = job.value_dim;
+#endif
+        // One step of R rows (their vectors aligned or not): the recall of every row, its delta, the
+        // update and the core value; the two reductions shared (hvx_sum_rows_sf).
+        auto rows_step = [&](auto vector_tag, float *const (&rows)[R], int64_t value) __attribute__((always_inline)) {
+            using V = decltype(vector_tag);
+            V *row[R];
+            for (int r = 0; r < R; ++r) row[r] = reinterpret_cast<V *>(rows[r]);
+            HVX_Vector recall[R];
+            for (int r = 0; r < R; ++r) {
+                recall[r] = Q6_V_vzero();
+                for (int i = 0; i < vectors; ++i) {
+                    const HVX_Vector decayed = Q6_Vsf_vmpy_VsfVsf(row[r][i], decay_v);
+                    recall[r] = Q6_Vsf_vadd_VsfVsf(recall[r], Q6_Vsf_vmpy_VsfVsf(decayed, kn[i]));
+                }
+            }
+            alignas(128) float lanes[32];
+            *reinterpret_cast<HVX_Vector *>(lanes) = hvx_sum_rows_sf<R>(recall);
+            HVX_Vector core[R];
+            for (int r = 0; r < R; ++r) {
+                const float recalled = lanes[gdn_row_lane<R>(r)];
+                const HVX_Vector delta = hvx_splat_sf((targets[value + r] - recalled) * beta);
+                core[r] = Q6_V_vzero();
+                for (int i = 0; i < vectors; ++i) {
+                    const HVX_Vector decayed = Q6_Vsf_vmpy_VsfVsf(row[r][i], decay_v);
+                    const HVX_Vector updated = Q6_Vsf_vadd_VsfVsf(decayed, Q6_Vsf_vmpy_VsfVsf(kn[i], delta));
+                    row[r][i] = updated;
+                    core[r] = Q6_Vsf_vadd_VsfVsf(core[r], Q6_Vsf_vmpy_VsfVsf(updated, qn[i]));
+                }
+            }
+            *reinterpret_cast<HVX_Vector *>(lanes) = hvx_sum_rows_sf<R>(core);
+            for (int r = 0; r < R; ++r) job.core[value + r] = lanes[gdn_row_lane<R>(r)];
+        };
+        // The head's silu(z) for the fused norm: scalar calls, kept out of the vector steps (HVX registers
+        // do not survive a call).
+        const unsigned long long t_s = FTT_GDN_T();
+        if (norm)
+#if defined(FTT_GDN_ABL_NOSILU)  // measurement builds only
+            for (int64_t i = 0; i < job.value_dim; ++i) act[i] = norm->z[head * job.value_dim + i];
+#else
+            gdn_silu_values(norm->z + head * job.value_dim, act, job.value_dim);
+#endif
+        if (part == 0) FTT_GDN_PHASE(1, t_s);
+        const unsigned long long t_r = FTT_GDN_T();
+        for (; v + R <= job.value_dim; v += R) {
             const int64_t value = head * job.value_dim + v;
-            if (v % ahead == 0 && (head + 1 < last || v + ahead < job.value_dim))
-                Q6_l2fetch_AP(job.state + (value + ahead) * KeyDim, fetch);
+            float *rows[R];
+#if defined(FTT_HEXAGON_HMX) && !defined(FTT_GDN_NO_DMA)
+            if (dma) {  // VTCM buffers: aligned rows
+                const int64_t in_chunk = (value - first * job.value_dim) % gdn_dma_rows;
+                if (in_chunk == 0) dma_next_chunk();
+                for (int r = 0; r < R; ++r) rows[r] = dma_rows + (in_chunk + r) * KeyDim;
+                rows_step(HVX_Vector{}, rows, value);
+                continue;
+            }
+#endif
+            for (int r = 0; r < R; ++r)
+                if ((v + r) % ahead == 0 && (head + 1 < last || v + r + ahead < job.value_dim))
+                    Q6_l2fetch_AP(job.state + (value + r + ahead) * KeyDim, fetch);
+            for (int r = 0; r < R; ++r) rows[r] = job.state + (value + r) * KeyDim;
+            if (state_aligned)
+                rows_step(HVX_Vector{}, rows, value);
+            else
+                rows_step(HVX_UVector{}, rows, value);
+        }
+        for (; v < job.value_dim; ++v) {  // rows past the last whole step: one at a time
+            const int64_t value = head * job.value_dim + v;
             auto *row = reinterpret_cast<HVX_UVector *>(job.state + value * KeyDim);
             HVX_Vector decayed[vectors];
             HVX_Vector recall = Q6_V_vzero();
@@ -75,8 +376,7 @@ inline void gdn_delta_part(void *opaque, unsigned part, unsigned parts) {
                 recall = Q6_Vsf_vadd_VsfVsf(recall, Q6_Vsf_vmpy_VsfVsf(decayed[i], kn[i]));
             }
             const float recalled = hvx_sum_sf(recall);
-            const float target = job.qkv[2 * job.key_heads * KeyDim + value];
-            const HVX_Vector delta = hvx_splat_sf((target - recalled) * beta);
+            const HVX_Vector delta = hvx_splat_sf((targets[value] - recalled) * beta);
             HVX_Vector core = Q6_V_vzero();
             for (int i = 0; i < vectors; ++i) {
                 const HVX_Vector updated = Q6_Vsf_vadd_VsfVsf(decayed[i], Q6_Vsf_vmpy_VsfVsf(kn[i], delta));
@@ -85,7 +385,33 @@ inline void gdn_delta_part(void *opaque, unsigned part, unsigned parts) {
             }
             job.core[value] = hvx_sum_sf(core);
         }
+        if (part == 0) FTT_GDN_PHASE(2, t_r);
+        const unsigned long long t_o = FTT_GDN_T();
+        if (norm) {  // the norm phase's per-head loop (its operations and order)
+            const float *const core = job.core + head * job.value_dim;
+            float square_sum = 0.0f;
+            FTT_NO_UNROLL
+            for (int64_t i = 0; i < job.value_dim; ++i) {
+                const float value = core[i];
+                square_sum += value * value;
+            }
+            const float inverse_rms = ftt::rsqrt(square_sum / float(job.value_dim) + norm->epsilon);
+            float *const out = norm->result + head * job.value_dim;
+            for (int64_t i = 0; i < job.value_dim; ++i)
+                out[i] = ((core[i] * inverse_rms) * norm->weight[i]) * act[i];
+        }
+        if (part == 0) FTT_GDN_PHASE(3, t_o);
     }
+#if defined(FTT_HEXAGON_HMX) && !defined(FTT_GDN_NO_DMA)
+    if (dma && chunk >= 0) {  // the last chunk back, then every write done before the part returns
+        writes[chunk % gdn_dma_buffers] = gdn_dma_push(ring, buffer_of(chunk), part_state + chunk * gdn_dma_rows * KeyDim,
+                                                       unsigned(KeyDim * 4), unsigned(gdn_dma_rows));
+        for (int b = 0; b < gdn_dma_buffers; ++b)
+            if (writes[b]) udma_wait(writes[b]);
+        for (int b = 0; b < gdn_dma_buffers; ++b)
+            if (reads[b] && !reads[b]->done) udma_wait(reads[b]);
+    }
+#endif
 }
 
 // True when the call's q/k/v, state and core buffers are FP32 (the HVX path).
@@ -103,41 +429,21 @@ constexpr bool gdn_hvx_types() {
 template <int KeyDim, class Q, class S, class C>
 inline bool gdn_delta_rule(const Q *qkv_any, S *state_any, C *core_any, const float *gates, int64_t value_heads,
                            int64_t key_heads, int64_t repeats, int64_t value_dim, bool tiled, float epsilon,
-                           bool norm_add, float query_scale) {
+                           bool norm_add, float query_scale, const gdn_output_norm *norm = nullptr,
+                           void (*gate)(void *, int64_t, float *, float *) = nullptr, void *gate_context = nullptr) {
     static_assert(KeyDim % 32 == 0, "key_dim must fill HVX vectors");
     if constexpr (!gdn_hvx_types<const Q *, S *, C *>()) {
         return false;
     } else {
-    const float *qkv = qkv_any;
-    float *state = state_any, *core = core_any;
-    alignas(128) static float normalized[64 * 2 * KeyDim];  // up to 64 key heads
-    if (key_heads > 64) __builtin_trap();
-    for (int64_t key_head = 0; key_head < key_heads; ++key_head) {
-        const float *query = qkv + key_head * KeyDim;
-        const float *key = qkv + key_heads * KeyDim + key_head * KeyDim;
-        float query_square_sum = 0.0f, key_square_sum = 0.0f;
-        for (int k = 0; k < KeyDim; ++k) {
-            query_square_sum += query[k] * query[k];
-            key_square_sum += key[k] * key[k];
-        }
-        float query_norm, key_norm;
-        if (norm_add) {
-            query_norm = sqrtf(query_square_sum + epsilon);
-            key_norm = sqrtf(key_square_sum + epsilon);
-        } else {
-            query_norm = sqrtf(query_square_sum);
-            key_norm = sqrtf(key_square_sum);
-            query_norm = query_norm > epsilon ? query_norm : epsilon;
-            key_norm = key_norm > epsilon ? key_norm : epsilon;
-        }
-        float *kn = normalized + key_head * 2 * KeyDim, *qn = kn + KeyDim;
-        for (int k = 0; k < KeyDim; ++k) {
-            kn[k] = key[k] / key_norm;
-            qn[k] = (query[k] / query_norm) * query_scale;
-        }
-    }
-    gdn_delta_job job{qkv, state, core, gates, normalized, value_heads, key_heads, repeats, KeyDim, value_dim, tiled};
+    unsigned char *vtcm = nullptr;
+#if defined(FTT_HEXAGON_HMX) && !defined(FTT_GDN_NO_DMA)
+    vtcm = q8_0_vtcm();
+#endif
+    gdn_delta_job job{qkv_any, state_any, core_any, gates, value_heads, key_heads, repeats, KeyDim, value_dim,
+                      tiled, norm_add, epsilon, query_scale, norm, vtcm, gate, gate_context};
+    const unsigned long long t_p = FTT_GDN_T();
     parallel_parts(gdn_delta_part<KeyDim>, &job);
+    FTT_GDN_PHASE(4, t_p);
     return true;
     }
 }

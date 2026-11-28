@@ -179,6 +179,41 @@ inline bool gdn_conv_dma(const float *x, float *state, const float *weight, floa
 }
 #endif
 
+// Chunks (8 lanes) 0-3 of the result from a, b, c, d (chunk k from the k-th argument).
+inline HVX_Vector hvx_pick_chunks(HVX_Vector a, HVX_Vector b, HVX_Vector c, HVX_Vector d) {
+    HVX_Vector out = Q6_V_vmux_QVV(Q6_Q_vsetq_R(96), c, d);
+    out = Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), b, out);
+    return Q6_V_vmux_QVV(Q6_Q_vsetq_R(32), a, out);
+}
+// v rotated down by k chunks: chunk j of the result is chunk (j + k) % 4 of v.
+inline HVX_Vector hvx_chunks_down(HVX_Vector v, int k) { return k ? Q6_V_vror_VR(v, 32 * k) : v; }
+
+// History 3, 32 channels: the [c / 8][h][c % 8] state (three vectors x, chunk 3 g + h = group g, slot h)
+// as one vector per slot (h[s], channel order), and back. Data movement only.
+inline void conv_state3_split(const HVX_Vector (&x)[3], HVX_Vector (&h)[3]) {
+    h[0] = hvx_pick_chunks(x[0], hvx_chunks_down(x[0], 2), x[1], hvx_chunks_down(x[2], 2));
+    h[1] = hvx_pick_chunks(hvx_chunks_down(x[0], 1), hvx_chunks_down(x[1], 3), hvx_chunks_down(x[1], 1),
+                           hvx_chunks_down(x[2], 3));
+    h[2] = hvx_pick_chunks(hvx_chunks_down(x[0], 2), x[1], hvx_chunks_down(x[2], 2), x[2]);
+}
+inline void conv_state3_join(const HVX_Vector (&h)[3], HVX_Vector (&x)[3]) {
+    x[0] = hvx_pick_chunks(h[0], hvx_chunks_down(h[1], 3), hvx_chunks_down(h[2], 2), hvx_chunks_down(h[0], 2));
+    x[1] = hvx_pick_chunks(hvx_chunks_down(h[1], 1), h[2], h[0], hvx_chunks_down(h[1], 3));
+    x[2] = hvx_pick_chunks(hvx_chunks_down(h[2], 2), hvx_chunks_down(h[0], 2), hvx_chunks_down(h[1], 1), h[2]);
+}
+// Four taps per channel, contiguous (weight[c][t]), 32 channels: tap t of every channel as one vector
+// (two word deals of the four weight vectors). Data movement only.
+inline void conv_taps4_split(const float *weight, HVX_Vector (&tap)[4]) {
+    const auto *w = reinterpret_cast<const HVX_UVector *>(weight);
+    const HVX_VectorPair low = Q6_W_vdeal_VVR(w[1], w[0], -4), high = Q6_W_vdeal_VVR(w[3], w[2], -4);
+    const HVX_VectorPair even = Q6_W_vdeal_VVR(Q6_V_lo_W(high), Q6_V_lo_W(low), -4);
+    const HVX_VectorPair odd = Q6_W_vdeal_VVR(Q6_V_hi_W(high), Q6_V_hi_W(low), -4);
+    tap[0] = Q6_V_lo_W(even);
+    tap[1] = Q6_V_lo_W(odd);
+    tap[2] = Q6_V_hi_W(even);
+    tap[3] = Q6_V_hi_W(odd);
+}
+
 template <int History, bool CurrentFirst, bool RoundProducts, bool RoundBeforeActivation, class X, class S, class W,
           class R>
 inline bool gdn_conv_decode(const X *x_any, S *state_any, const W *weight_any, R *result_any, int64_t channels,
@@ -206,14 +241,30 @@ inline bool gdn_conv_decode(const X *x_any, S *state_any, const W *weight_any, R
             const float *weight;
             float *result;
             int64_t channel_stride, tap_stride, tokens, x_stride, r_stride;
+            bool packed;  // taps [c][History + 1] contiguous: the permute path (History 3)
         } job{x_any, state_any, weight_any, result_any, channel_stride, tap_stride, tokens, x_token_stride,
-              result_token_stride};
+              result_token_stride, History == 3 && channel_stride == History + 1 && tap_stride == 1};
         // Jobs of V 32-channel vectors (four when the channels allow): per
         // token the V chains are independent and interleave.
         auto run = [&job](auto width, int64_t begin, int64_t end) {
             constexpr int V = decltype(width)::value;
             for (int64_t block = begin; block < end; ++block) {
                 const int64_t base = block * 32 * V;
+                HVX_Vector tap[History + 1][V], past[History][V];
+                if constexpr (History == 3) {
+                    if (job.packed) {  // the state and the [c][4] taps by vector permutes
+                        for (int v = 0; v < V; ++v) {
+                            HVX_Vector x[3], h[3], t[4];
+                            const auto *s = reinterpret_cast<const HVX_UVector *>(job.state + (base + 32 * v) * 3);
+                            for (int i = 0; i < 3; ++i) x[i] = s[i];
+                            conv_state3_split(x, h);
+                            conv_taps4_split(job.weight + (base + 32 * v) * 4, t);
+                            for (int i = 0; i < 3; ++i) past[i][v] = h[i];
+                            for (int i = 0; i < 4; ++i) tap[i][v] = t[i];
+                        }
+                    }
+                }
+                if (!(History == 3 && job.packed)) {
                 alignas(128) float history[History][32 * V];
                 alignas(128) float taps[History + 1][32 * V];
                 for (int g = 0; g < 4 * V; ++g)
@@ -222,10 +273,10 @@ inline bool gdn_conv_decode(const X *x_any, S *state_any, const W *weight_any, R
                 for (int c = 0; c < 32 * V; ++c)
                     for (int t = 0; t <= History; ++t)
                         taps[t][c] = job.weight[(base + c) * job.channel_stride + t * job.tap_stride];
-                HVX_Vector tap[History + 1][V], past[History][V];
                 for (int v = 0; v < V; ++v) {
                     for (int t = 0; t <= History; ++t) tap[t][v] = *reinterpret_cast<const HVX_Vector *>(&taps[t][32 * v]);
                     for (int h = 0; h < History; ++h) past[h][v] = *reinterpret_cast<const HVX_Vector *>(&history[h][32 * v]);
+                }
                 }
                 for (int64_t token = 0; token < job.tokens; ++token) {
                     const float *const x = job.x + token * job.x_stride + base;
@@ -250,6 +301,19 @@ inline bool gdn_conv_decode(const X *x_any, S *state_any, const W *weight_any, R
                         past[History - 1][v] = current[v];
                     }
                 }
+                if constexpr (History == 3) {
+                    if (job.packed) {
+                        for (int v = 0; v < V; ++v) {
+                            HVX_Vector x[3];
+                            const HVX_Vector h[3] = {past[0][v], past[1][v], past[2][v]};
+                            conv_state3_join(h, x);
+                            auto *s = reinterpret_cast<HVX_UVector *>(job.state + (base + 32 * v) * 3);
+                            for (int i = 0; i < 3; ++i) s[i] = x[i];
+                        }
+                        continue;
+                    }
+                }
+                alignas(128) float history[History][32 * V];
                 for (int v = 0; v < V; ++v)
                     for (int h = 0; h < History; ++h) *reinterpret_cast<HVX_Vector *>(&history[h][32 * v]) = past[h][v];
                 for (int g = 0; g < 4 * V; ++g) {
@@ -258,7 +322,7 @@ inline bool gdn_conv_decode(const X *x_any, S *state_any, const W *weight_any, R
                 }
             }
         };
-        if (job.tokens > 1 && channels % 128 == 0)
+        if ((job.tokens > 1 || job.packed) && channels % 128 == 0)
             parallel_for(channels / 128, [&run](int64_t begin, int64_t end) { run(std::integral_constant<int, 4>{}, begin, end); });
         else
             parallel_for(channels / 32, [&run](int64_t begin, int64_t end) { run(std::integral_constant<int, 1>{}, begin, end); });

@@ -1,5 +1,5 @@
 """The multi-program Hexagon library build: a direct link first; constant-extended calls and local binding
-only when the library's text is past the reach of a direct call (R_HEX_B22_PCREL overflow)."""
+only when the library's text is past the reach of a direct call (R_HEX_B22_PCREL / R_HEX_PLT_B22_PCREL overflow)."""
 import pytest
 
 from triton.flagmega.codegen.cpp import build
@@ -35,8 +35,9 @@ def test_direct_link_keeps_the_default_flags(tmp_path, monkeypatch):
     assert not any("-mlong-calls" in c or "-Wl,-Bsymbolic" in c for c in commands)
 
 
-def test_call_overflow_rebuilds_with_long_calls(tmp_path, monkeypatch):
-    commands = _record(monkeypatch, "Error: Relocation overflow when applying relocation `R_HEX_B22_PCREL' for symbol")
+@pytest.mark.parametrize("relocation", ["R_HEX_B22_PCREL", "R_HEX_PLT_B22_PCREL"])  # a call, or a libgcc call via the PLT
+def test_call_overflow_rebuilds_with_long_calls(tmp_path, monkeypatch, relocation):
+    commands = _record(monkeypatch, f"Error: Relocation overflow when applying relocation `{relocation}' for symbol")
     build.build_hexagon_program_library(_sources(tmp_path), tmp_path / "lib.so")
     links = [c for c in commands if "-shared" in c]
     assert len(links) == 2 and "-Wl,-Bsymbolic" in links[1] and "-Wl,-Bsymbolic" not in links[0]
