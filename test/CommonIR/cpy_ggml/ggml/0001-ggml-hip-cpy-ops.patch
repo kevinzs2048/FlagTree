@@ -1,0 +1,465 @@
+From db80b491847bbe7b7544f58c7765ce1ac5127337 Mon Sep 17 00:00:00 2001
+From: kevin <kevinzs2060@gmail.com>
+Date: Sun, 29 Nov 2026 02:23:32 +0900
+Subject: [PATCH] ggml-hip: opt-in CPY operators (AOT-compiled Triton DSL
+ kernels) for decode GEMV and RMS norm
+
+GGML_CPY_OPS=gemv,rms_norm (or all) routes, when shapes/alignment allow:
+- MUL_MAT with one activation column (IQ4_XS int8 dot path, Q4_0, Q8_0)
+- the MUL_MAT+MUL_MAT+GLU(SWIGLU) and MUL_MAT+ADD fusions
+- RMS_NORM and the RMS_NORM+MUL fusion
+to kernels from an AOT-generated plain C++ library (cpyops.{h,cpp}, -DGGML_HIP_CPY_OPS_DIR).
+Code objects are loaded in ggml_cuda_init, before any graph capture.
+GGML_CPY_OPS_STATS=1 prints per-node coverage and fallbacks (counted when graphs are built).
+tests: RMS_NORM_MUL cases (two-op fusion without a trailing ADD).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/cpy-ops.cu    | 271 +++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/cpy-ops.cuh   |  17 ++
+ ggml/src/ggml-cuda/ggml-cuda.cu  |  24 ++-
+ ggml/src/ggml-hip/CMakeLists.txt |  10 ++
+ tests/test-backend-ops.cpp       |  30 ++++
+ 5 files changed, 351 insertions(+), 1 deletion(-)
+ create mode 100644 ggml/src/ggml-cuda/cpy-ops.cu
+ create mode 100644 ggml/src/ggml-cuda/cpy-ops.cuh
+
+diff --git a/ggml/src/ggml-cuda/cpy-ops.cu b/ggml/src/ggml-cuda/cpy-ops.cu
+new file mode 100644
+index 000000000..0b84655e7
+--- /dev/null
++++ b/ggml/src/ggml-cuda/cpy-ops.cu
+@@ -0,0 +1,271 @@
++#include "cpy-ops.cuh"
++
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <atomic>
++#include <cstdio>
++
++#ifdef GGML_HIP_CPY_OPS
++#include "cpyops.h"
++
++enum : unsigned { CPY_GEMV = 1u << 0, CPY_RMS = 1u << 1 };
++
++static unsigned cpy_mask() {
++    static const unsigned m = [] {
++        const char * e = getenv("GGML_CPY_OPS");
++        if (!e || !*e) return 0u;
++        std::string s = std::string(",") + e + ",";
++        unsigned r = 0;
++        if (s.find(",all,") != std::string::npos) return ~0u;
++        if (s.find(",gemv,") != std::string::npos) r |= CPY_GEMV;
++        if (s.find(",rms_norm,") != std::string::npos) r |= CPY_RMS;
++        return r;
++    }();
++    return m;
++}
++
++// GGML_CPY_OPS_STATS=1: count CPY launches and fallbacks to ggml, printed at exit
++enum { ST_GEMV_IQ4, ST_GEMV_Q4_0, ST_GEMV_Q8_0, ST_GEMV_FALLBACK, ST_RMS, ST_RMS_MUL, ST_RMS_FALLBACK, ST_GLU,
++       ST_GLU_FALLBACK, ST_ADD, ST_ADD_FALLBACK, ST_N };
++static const char * st_name[ST_N] = {"gemv_iq4_xs", "gemv_q4_0", "gemv_q8_0", "mul_mat->ggml", "rms_norm", "rms_norm*mul",
++                                     "rms_norm->ggml", "gemv_glu", "gemv_glu->ggml", "gemv_add", "gemv_add->ggml"};
++static std::atomic<long> st[ST_N];
++static void st_dump() {
++    fprintf(stderr, "CPY ops stats:");
++    for (int i = 0; i < ST_N; i++) fprintf(stderr, " %s=%ld", st_name[i], st[i].load());
++    fprintf(stderr, "\n");
++}
++
++void ggml_cuda_cpy_ops_init() {
++    if (cpy_mask() == 0) return;
++    if (getenv("GGML_CPY_OPS_STATS")) atexit(st_dump);
++    const hipError_t e = cpyops_init();
++    if (e != hipSuccess) {
++        GGML_ABORT("CPY ops: loading the code objects failed: %s", hipGetErrorString(e));
++    }
++    GGML_LOG_INFO("%s: CPY ops enabled (mask 0x%x, %d kernels)\n", __func__, cpy_mask(), CPYOPS_NUM_KERNELS);
++}
++
++// The AOT specializations assume (as Triton's JIT does for torch tensors): every pointer is
++// 16-byte aligned ('D') and every buffer is below 2 GiB, so 32-bit buffer offsets are valid ('S').
++static bool ok_ptr(const void * p) { return ((uintptr_t) p & 15) == 0; }
++static bool ok_size(const ggml_tensor * t) { return ggml_nbytes(t) < (size_t(1) << 31); }
++
++static bool use_i8() {
++    static const bool v = !(getenv("GGML_CPY_OPS_GEMV_F32") && atoi(getenv("GGML_CPY_OPS_GEMV_F32")));
++    return v;
++}
++
++// x f32 [K] -> int8 quants + per-32 scales in ggml pool memory (as ggml's q8_1 quantization)
++struct cpy_qx {
++    ggml_cuda_pool_alloc<char> buf;
++    void * xq; void * xd; void * xs;
++    cpy_qx(ggml_backend_cuda_context & ctx, const ggml_tensor * x) : buf(ctx.pool()) {
++        const int64_t K = x->ne[0];
++        const size_t qb = GGML_PAD(K, 64), sb = GGML_PAD(K / 32 * 4, 64);
++        char * p = buf.alloc(qb + 2 * sb);
++        xq = p; xd = p + qb; xs = p + qb + sb;
++        const unsigned g = (unsigned) ((K / 32 + 31) / 32);
++        CUDA_CHECK(cpyops_quantize_x_q8(ctx.stream(), g, 1, 1, x->data, xq, xd, xs, (int) K));
++    }
++};
++
++static bool cpy_gemv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * w = dst->src[0];
++    const ggml_tensor * x = dst->src[1];
++    if (x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
++    if (x->ne[1] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || w->ne[2] != 1 || w->ne[3] != 1) return false;
++    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(dst) || w->nb[0] != ggml_type_size(w->type)) return false;
++    if (!ok_ptr(w->data) || !ok_ptr(x->data) || !ok_ptr(dst->data) || !ok_size(w) || !ok_size(x) || !ok_size(dst)) return false;
++    const int64_t K = w->ne[0], N = w->ne[1];
++    if (N >= INT32_MAX) return false;
++    hipStream_t s = ctx.stream();
++    const auto g = [](int64_t n, int bn) { return (unsigned) ((n + bn - 1) / bn); };
++    hipError_t e;
++    switch (w->type) {
++        case GGML_TYPE_IQ4_XS: {
++            if (K % 256 || w->nb[1] % 4) return false;
++            const int nb = (int) (K / 256), rs = (int) (w->nb[1] / 4), n = (int) N;
++            if (use_i8()) {
++                cpy_qx q(ctx, x);
++                e = N >= 100000 ? cpyops_gemv_iq4_xs_i8_b8_w4(s, g(N, 8), 1, 1, w->data, q.xq, q.xd, dst->data, nb, n, rs)
++                                : cpyops_gemv_iq4_xs_i8_b4_w2(s, g(N, 4), 1, 1, w->data, q.xq, q.xd, dst->data, nb, n, rs);
++                break;
++            }
++            if (K >= 16384 || N >= 100000) e = cpyops_gemv_iq4_xs_b4_k1_w1(s, g(N, 4), 1, 1, w->data, x->data, dst->data, nb, n, rs);
++            else if (N <= 8192)            e = cpyops_gemv_iq4_xs_b2_k2_w2(s, g(N, 2), 1, 1, w->data, x->data, dst->data, nb, n, rs);
++            else                           e = cpyops_gemv_iq4_xs_b2_k1_w1(s, g(N, 2), 1, 1, w->data, x->data, dst->data, nb, n, rs);
++            break;
++        }
++        case GGML_TYPE_Q4_0: {
++            if (K % 32 || w->nb[1] % 2) return false;
++            const int nb = (int) (K / 32), rs = (int) (w->nb[1] / 2), n = (int) N;
++            if (N >= 100000) e = cpyops_gemv_q4_0_b4_k4_w1(s, g(N, 4), 1, 1, w->data, x->data, dst->data, nb, n, rs);
++            else             e = cpyops_gemv_q4_0_b2_k8_w1(s, g(N, 2), 1, 1, w->data, x->data, dst->data, nb, n, rs);
++            break;
++        }
++        case GGML_TYPE_Q8_0: {
++            if (K % 32 || w->nb[1] % 2) return false;
++            const int nb = (int) (K / 32), rs = (int) (w->nb[1] / 2), n = (int) N;
++            if (K >= 16384) e = cpyops_gemv_q8_0_b4_k4_w2(s, g(N, 4), 1, 1, w->data, x->data, dst->data, nb, n, rs);
++            else            e = cpyops_gemv_q8_0_b1_k8_w1(s, g(N, 1), 1, 1, w->data, x->data, dst->data, nb, n, rs);
++            break;
++        }
++        default:
++            return false;
++    }
++    CUDA_CHECK(e);
++    st[w->type == GGML_TYPE_IQ4_XS ? ST_GEMV_IQ4 : w->type == GGML_TYPE_Q4_0 ? ST_GEMV_Q4_0 : ST_GEMV_Q8_0]++;
++    return true;
++}
++
++bool ggml_cuda_cpy_ops_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * wg, const ggml_tensor * wu,
++                                const ggml_tensor * x, ggml_tensor * glu) {
++    if (!(cpy_mask() & CPY_GEMV)) return false;
++    const bool cand = wu->type == GGML_TYPE_IQ4_XS || wu->type == GGML_TYPE_Q4_0 || wu->type == GGML_TYPE_Q8_0;
++    if (!cand) return false;
++    bool ok = ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU && ggml_get_op_params_f32(glu, 3) == 0.0f &&
++              wg->type == wu->type && ggml_are_same_shape(wg, wu) && ggml_are_same_stride(wg, wu) &&
++              x->type == GGML_TYPE_F32 && glu->type == GGML_TYPE_F32 && x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1 &&
++              wu->ne[2] == 1 && wu->ne[3] == 1 && ggml_is_contiguous(x) && ggml_is_contiguous(glu) &&
++              wu->nb[0] == ggml_type_size(wu->type) && glu->ne[0] == wu->ne[1] && ggml_nrows(glu) == 1 &&
++              ok_ptr(wg->data) && ok_ptr(wu->data) && ok_ptr(x->data) && ok_ptr(glu->data) && ok_size(wg) && ok_size(wu) &&
++              ok_size(x) && wu->ne[1] < INT32_MAX;
++    if (ok) {
++        const int64_t K = wu->ne[0], N = wu->ne[1];
++        hipStream_t s = ctx.stream();
++        const unsigned gN2 = (unsigned) ((N + 1) / 2);
++        hipError_t e = hipErrorInvalidValue;
++        if (wu->type == GGML_TYPE_IQ4_XS && K % 256 == 0 && wu->nb[1] % 4 == 0 && use_i8()) {
++            cpy_qx q(ctx, x);
++            e = cpyops_gemv_glu_iq4_xs_i8_b4_w2(s, (unsigned) ((N + 3) / 4), 1, 1, wg->data, wu->data, q.xq, q.xd, glu->data,
++                                                (int) (K / 256), (int) N, (int) (wu->nb[1] / 4));
++        } else if (wu->type == GGML_TYPE_IQ4_XS && K % 256 == 0 && wu->nb[1] % 4 == 0) {
++            e = cpyops_gemv_glu_iq4_xs_b2_k1_w1(s, gN2, 1, 1, wg->data, wu->data, x->data, glu->data, (int) (K / 256), (int) N,
++                                                (int) (wu->nb[1] / 4));
++        } else if (wu->type == GGML_TYPE_Q4_0 && K % 32 == 0 && wu->nb[1] % 2 == 0) {
++            e = cpyops_gemv_glu_q4_0_b2_k8_w1(s, gN2, 1, 1, wg->data, wu->data, x->data, glu->data, (int) (K / 32), (int) N,
++                                              (int) (wu->nb[1] / 2));
++        } else if (wu->type == GGML_TYPE_Q8_0 && K % 32 == 0 && wu->nb[1] % 2 == 0) {
++            e = cpyops_gemv_glu_q8_0_b1_k8_w1(s, (unsigned) N, 1, 1, wg->data, wu->data, x->data, glu->data, (int) (K / 32),
++                                              (int) N, (int) (wu->nb[1] / 2));
++        } else {
++            ok = false;
++        }
++        if (ok) CUDA_CHECK(e);
++    }
++    st[ok ? ST_GLU : ST_GLU_FALLBACK]++;
++    return ok;
++}
++
++bool ggml_cuda_cpy_ops_gemv_add(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
++                                const ggml_tensor * b, ggml_tensor * dst) {
++    if (!(cpy_mask() & CPY_GEMV)) return false;
++    if (w->type != GGML_TYPE_IQ4_XS && w->type != GGML_TYPE_Q4_0 && w->type != GGML_TYPE_Q8_0) return false;
++    const bool ok = w->type == GGML_TYPE_IQ4_XS && use_i8() && b->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 &&
++                    dst->type == GGML_TYPE_F32 && x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 &&
++                    w->ne[3] == 1 && ggml_is_contiguous(x) && ggml_is_contiguous(dst) && ggml_is_contiguous(b) &&
++                    ggml_nelements(b) == w->ne[1] && ggml_nelements(dst) == w->ne[1] && w->nb[0] == ggml_type_size(w->type) &&
++                    w->ne[0] % 256 == 0 && w->nb[1] % 4 == 0 && ok_ptr(w->data) && ok_ptr(x->data) && ok_ptr(b->data) &&
++                    ok_ptr(dst->data) && ok_size(w) && w->ne[1] < INT32_MAX;
++    if (ok) {
++        cpy_qx q(ctx, x);
++        const int64_t N = w->ne[1];
++        const int nb = (int) (w->ne[0] / 256), rs = (int) (w->nb[1] / 4), n = (int) N;
++        hipStream_t s = ctx.stream();
++        CUDA_CHECK(N >= 100000 ? cpyops_gemv_add_iq4_xs_i8_b8_w4(s, (unsigned) ((N + 7) / 8), 1, 1, w->data, q.xq, q.xd, b->data, dst->data, nb, n, rs)
++                               : cpyops_gemv_add_iq4_xs_i8_b4_w2(s, (unsigned) ((N + 3) / 4), 1, 1, w->data, q.xq, q.xd, b->data, dst->data, nb, n, rs));
++    }
++    st[ok ? ST_ADD : ST_ADD_FALLBACK]++;
++    return ok;
++}
++
++// y = rms_norm(x) [* w]; x / y rows may be strided, w broadcast over rows (w rows divide x rows).
++static bool cpy_rms(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * wt, ggml_tensor * out) {
++    const ggml_tensor * x = rms->src[0];
++    if (x->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32 || (wt && wt->type != GGML_TYPE_F32)) return false;
++    const int64_t ncols = x->ne[0];
++    // flatten rows: require dims 1..3 to be collapsible for x and out
++    if (x->nb[0] != 4 || out->nb[0] != 4) return false;
++    if (x->nb[2] != x->nb[1] * x->ne[1] || x->nb[3] != x->nb[2] * x->ne[2]) return false;
++    if (out->nb[2] != out->nb[1] * out->ne[1] || out->nb[3] != out->nb[2] * out->ne[2]) return false;
++    const int64_t nrows = ggml_nrows(x);
++    int64_t w_rows = 1, sw = 0;
++    if (wt) {
++        if (wt->ne[0] != ncols || wt->nb[0] != 4) return false;
++        w_rows = ggml_nrows(wt);
++        if (w_rows != 1 && (wt->nb[2] != wt->nb[1] * wt->ne[1] || wt->nb[3] != wt->nb[2] * wt->ne[2])) return false;
++        // ggml broadcasting repeats w over each dim; with collapsed rows this is r % w_rows only
++        // when w's leading dims match x's (or w is a single row).
++        if (w_rows != 1 && !(wt->ne[1] == x->ne[1] && (wt->ne[2] == 1 || wt->ne[2] == x->ne[2]) && wt->ne[3] == 1)) return false;
++        if (w_rows != 1 && wt->ne[2] == 1 && x->ne[2] != 1) {
++            // rows repeat with period ne1: still r % w_rows since w_rows == ne1
++        }
++        sw = wt->nb[1] / 4;
++        if (!ok_ptr(wt->data) || !ok_size(wt)) return false;
++    }
++    if (!ok_ptr(x->data) || !ok_ptr(out->data) || !ok_size(x) || !ok_size(out)) return false;
++    if (ncols > 8192 || nrows >= INT32_MAX) return false;
++    float eps;
++    memcpy(&eps, rms->op_params, sizeof(float));
++    const int sx = (int) (x->nb[1] / 4), sy = (int) (out->nb[1] / 4);
++    hipStream_t s = ctx.stream();
++    const void * wp = wt ? wt->data : x->data;
++    int blk = 128;
++    while (blk < ncols) blk *= 2;
++    const unsigned g = (unsigned) nrows;
++    const int nc = (int) ncols, nr = (int) nrows, wr = (int) w_rows, swr = (int) sw;
++    hipError_t e;
++#define CPY_RMS_CASE(B) case B: e = wt ? cpyops_rms_norm_b##B##_w(s, g, 1, 1, x->data, (void *) wp, out->data, nc, nr, sx, sy, swr, wr, eps) \
++                                       : cpyops_rms_norm_b##B(s, g, 1, 1, x->data, (void *) wp, out->data, nc, nr, sx, sy, swr, wr, eps); break;
++    switch (blk) {
++        CPY_RMS_CASE(128) CPY_RMS_CASE(256) CPY_RMS_CASE(512) CPY_RMS_CASE(1024)
++        CPY_RMS_CASE(2048) CPY_RMS_CASE(4096) CPY_RMS_CASE(8192)
++        default: return false;
++    }
++#undef CPY_RMS_CASE
++    CUDA_CHECK(e);
++    st[wt ? ST_RMS_MUL : ST_RMS]++;
++    return true;
++}
++
++bool ggml_cuda_cpy_ops_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const unsigned m = cpy_mask();
++    if (m == 0) return false;
++    switch (dst->op) {
++        case GGML_OP_MUL_MAT: {
++            if (!(m & CPY_GEMV)) return false;
++            const ggml_type t = dst->src[0]->type;
++            const bool cand = t == GGML_TYPE_IQ4_XS || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0;
++            const bool ok = cpy_gemv(ctx, dst);
++            if (!ok && cand) st[ST_GEMV_FALLBACK]++;
++            return ok;
++        }
++        case GGML_OP_RMS_NORM: {
++            if (!(m & CPY_RMS)) return false;
++            const bool ok = cpy_rms(ctx, dst, nullptr, dst);
++            if (!ok) st[ST_RMS_FALLBACK]++;
++            return ok;
++        }
++        default: return false;
++    }
++}
++
++bool ggml_cuda_cpy_ops_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor * rms, ggml_tensor * mul_tensor) {
++    if (!(cpy_mask() & CPY_RMS)) return false;
++    const ggml_tensor * wt = mul_tensor->src[0] == rms ? mul_tensor->src[1] : mul_tensor->src[0];
++    // the weight must have the norm's row length and broadcast over rows only
++    const bool ok = ggml_are_same_shape(mul_tensor, rms) && cpy_rms(ctx, rms, wt, mul_tensor);
++    if (!ok) st[ST_RMS_FALLBACK]++;
++    return ok;
++}
++#else
++bool ggml_cuda_cpy_ops_gemv_add(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *,
++                                ggml_tensor *) { return false; }
++void ggml_cuda_cpy_ops_init() {}
++bool ggml_cuda_cpy_ops_gemv_glu(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *,
++                                ggml_tensor *) { return false; }
++bool ggml_cuda_cpy_ops_forward(ggml_backend_cuda_context &, ggml_tensor *) { return false; }
++bool ggml_cuda_cpy_ops_rms_norm_mul(ggml_backend_cuda_context &, ggml_tensor *, ggml_tensor *) { return false; }
++#endif
+diff --git a/ggml/src/ggml-cuda/cpy-ops.cuh b/ggml/src/ggml-cuda/cpy-ops.cuh
+new file mode 100644
+index 000000000..a2a1554a8
+--- /dev/null
++++ b/ggml/src/ggml-cuda/cpy-ops.cuh
+@@ -0,0 +1,17 @@
++#pragma once
++// CPY operators (Triton DSL + C struct, AOT-compiled to a plain C++ library) plugged into ggml-hip.
++// Opt-in per operator at run time: GGML_CPY_OPS=gemv,rms_norm (or "all"); unset = ggml kernels.
++#include "common.cuh"
++
++// Returns true when a CPY kernel computed dst; false = let ggml handle it.
++bool ggml_cuda_cpy_ops_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++// RMS_NORM followed by MUL (ggml's fusion pattern); true when CPY computed mul_tensor.
++bool ggml_cuda_cpy_ops_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor * rms, ggml_tensor * mul_tensor);
++// MUL_MAT(gate) + MUL_MAT(up) + GLU(SWIGLU) on one activation vector; true when CPY computed glu.
++bool ggml_cuda_cpy_ops_gemv_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * w_gate, const ggml_tensor * w_up,
++                                const ggml_tensor * x, ggml_tensor * glu);
++// MUL_MAT + ADD (ggml's bias / residual fusion): dst = W x + b; true when CPY computed dst.
++bool ggml_cuda_cpy_ops_gemv_add(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
++                                const ggml_tensor * b, ggml_tensor * dst);
++// Load all CPY code objects (call once, outside graph capture). No-op when nothing is enabled.
++void ggml_cuda_cpy_ops_init();
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 957908f65..91a575b7d 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -35,6 +35,7 @@
+ #include "ggml-cuda/mmvq.cuh"
+ #include "ggml-cuda/moe-weighted-reduction.cuh"
+ #include "ggml-cuda/norm.cuh"
++#include "ggml-cuda/cpy-ops.cuh"
+ #include "ggml-cuda/opt-step-adamw.cuh"
+ #include "ggml-cuda/opt-step-sgd.cuh"
+ #include "ggml-cuda/out-prod.cuh"
+@@ -399,6 +400,8 @@ static ggml_cuda_device_info ggml_cuda_init() {
+         }
+     }
+ 
++    ggml_cuda_cpy_ops_init();  // CPY ops: load the AOT code objects before any graph capture
++
+     return info;
+ }
+ 
+@@ -2148,6 +2151,9 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+ }
+ 
+ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
++    if (ggml_cuda_cpy_ops_forward(ctx, dst)) {  // opt-in: GGML_CPY_OPS
++        return true;
++    }
+     switch (dst->op) {
+         case GGML_OP_ARGMAX:
+             ggml_cuda_argmax(ctx, dst);
+@@ -4159,6 +4165,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+             const ggml_tensor * src1 = up->src[1];
+             const ggml_tensor * ids  = up->src[2];
+ 
++            if (op == GGML_OP_MUL_MAT && ids == nullptr && gate->src[1] == src1 &&
++                ggml_cuda_cpy_ops_gemv_glu(*cuda_ctx, gate->src[0], src0, src1, glu)) {  // opt-in: GGML_CPY_OPS
++                fused_mul_mat_vec = true;
++                fused_node_count  = 3;
++                break;
++            }
++
+             if (ggml_cuda_should_fuse_mul_mat_vec_f(up)) {
+                 ggml_cuda_mm_fusion_args_host fusion_data{};
+                 fusion_data.gate      = gate->src[0];
+@@ -4322,6 +4335,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+         ggml_cuda_mm_fusion_args_host fusion_data{};
+         fusion_data.x_bias = bias_tensor;
+ 
++        if (op == GGML_OP_MUL_MAT && ids == nullptr &&
++            ggml_cuda_cpy_ops_gemv_add(*cuda_ctx, src0, src1, bias_tensor, bias_node)) {  // opt-in: GGML_CPY_OPS
++            fused_mul_mat_vec = true;
++            fused_node_count  = 2;
++            break;
++        }
++
+         if (ggml_cuda_should_fuse_mul_mat_vec_f(mm_node)) {
+             ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
+             fused_mul_mat_vec = true;
+@@ -4357,7 +4377,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+     }
+ 
+     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+-        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
++        if (!ggml_cuda_cpy_ops_rms_norm_mul(*cuda_ctx, node, cgraph->nodes[i + 1])) {
++            ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
++        }
+         return 1;
+     }
+ 
+diff --git a/ggml/src/ggml-hip/CMakeLists.txt b/ggml/src/ggml-hip/CMakeLists.txt
+index 75d4d60e8..7c374e0af 100644
+--- a/ggml/src/ggml-hip/CMakeLists.txt
++++ b/ggml/src/ggml-hip/CMakeLists.txt
+@@ -142,3 +142,13 @@ if (GGML_HIP_RCCL)
+ endif()
+ 
+ target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
++
++# CPY operators: AOT-generated plain C++ library (cpyops.h / cpyops.cpp) from cpy_aot.py
++set(GGML_HIP_CPY_OPS_DIR "" CACHE PATH "directory with the AOT-generated cpyops.{h,cpp}")
++if (GGML_HIP_CPY_OPS_DIR)
++    target_sources(ggml-hip PRIVATE ${GGML_HIP_CPY_OPS_DIR}/cpyops.cpp)
++    set_source_files_properties(${GGML_HIP_CPY_OPS_DIR}/cpyops.cpp PROPERTIES LANGUAGE CXX
++                                COMPILE_DEFINITIONS __HIP_PLATFORM_AMD__)
++    target_include_directories(ggml-hip PRIVATE ${GGML_HIP_CPY_OPS_DIR})
++    target_compile_definitions(ggml-hip PRIVATE GGML_HIP_CPY_OPS)
++endif()
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index b54abbea8..80713c3c0 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -3803,6 +3803,27 @@ struct test_rms_norm_back : public test_case {
+ };
+ 
+ // GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_ADD (+ GGML_OP_MUL)
++// RMS_NORM followed by MUL (the 2-op fusion pattern of a pre-matmul norm), no trailing ADD.
++struct test_rms_norm_mul : public test_case {
++    const std::array<int64_t, 4> ne;
++    const std::array<int64_t, 4> ne_w;
++    const float eps;
++    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "RMS_NORM_MUL"; }
++    bool run_whole_graph() override { return true; }
++    std::string vars() override { return VARS_TO_STR3(ne, ne_w, eps); }
++    test_rms_norm_mul(std::array<int64_t, 4> ne = {64, 5, 4, 3}, std::array<int64_t, 4> ne_w = {64, 1, 1, 1}, float eps = 1e-6f)
++        : ne(ne), ne_w(ne_w), eps(eps) {}
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
++        ggml_tensor * w = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_w.data());
++        ggml_set_name(a, "a");
++        ggml_set_name(w, "w");
++        ggml_tensor * out = ggml_mul(ctx, ggml_rms_norm(ctx, a, eps), w);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ struct test_rms_norm_mul_add : public test_case {
+     const ggml_type type;
+     const std::array<int64_t, 4> ne;
+@@ -10512,6 +10533,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 1536, 1, 1, 1 }, 1e-6f, false, false, true));
+     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 256, 4, 1, 1 }, 1e-6f, false, false, true));
+     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 256, 4, 3, 2 }, 1e-6f, false, false, true));
++    test_cases.emplace_back(new test_rms_norm_mul({5120, 1, 1, 1}, {5120, 1, 1, 1}, 1e-6f));
++    test_cases.emplace_back(new test_rms_norm_mul({256, 24, 1, 1}, {256, 1, 1, 1}, 1e-6f));
++    test_cases.emplace_back(new test_rms_norm_mul({256, 24, 1, 1}, {256, 24, 1, 1}, 1e-6f));
++    test_cases.emplace_back(new test_rms_norm_mul({256, 4, 7, 1}, {256, 4, 1, 1}, 1e-5f));
++    test_cases.emplace_back(new test_rms_norm_mul({4096, 5, 4, 3}, {4096, 1, 1, 1}, 1e-6f));
++    test_cases.emplace_back(new test_rms_norm_mul({100, 3, 1, 1}, {100, 1, 1, 1}, 1e-6f));
++    test_cases.emplace_back(new test_rms_norm_mul({8192, 2, 1, 1}, {8192, 1, 1, 1}, 1e-6f));
++    test_cases.emplace_back(new test_rms_norm_mul({8200, 1, 1, 1}, {8200, 1, 1, 1}, 1e-6f));
++    test_cases.emplace_back(new test_rms_norm_mul({128, 64, 2, 1}, {128, 64, 2, 1}, 1e-6f));
+     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 256, 4, 3, 2 }, 1e-6f, false, false, true, false, true));
+     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 1536, 1, 1, 1 }, 1e-6f, false, false, false, true));
+     test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { 256, 4, 1, 1 }, 1e-6f, false, false, false, true));
+-- 
+2.53.0
+
