@@ -33,6 +33,8 @@ class DenseDecodeNumerics:
     gate_activation_quantization: str | None = None
     #: Rounding of the logits (head) projection input; None: as the projections.
     head_activation_quantization: str | None = None
+    #: Rounding of the routed experts' projection inputs (MoE); None: as the GDN gate projections.
+    moe_activation_quantization: str | None = None
     #: KV cache element; K and V round to it when stored (decode Q keeps its type).
     kv_cache: str = "bfloat16"
     #: GDN convolution state and activations.
@@ -52,13 +54,17 @@ class DenseDecodeNumerics:
         if self.attention_probability not in {"normalized", "online_bf16", "online_fp16"}:
             raise ValueError(f"Unknown attention probability rounding {self.attention_probability!r}.")
         for quantization in (self.activation_quantization, self.gate_activation_quantization,
-                             self.head_activation_quantization):
+                             self.head_activation_quantization, self.moe_activation_quantization):
             if quantization is not None and quantization not in NATIVE_ACTIVATION_QUANTIZATIONS:
                 raise ValueError(f"Unknown activation quantization {quantization!r}.")
 
     @property
     def gate_quantization(self) -> str | None:
         return self.gate_activation_quantization or self.activation_quantization
+
+    @property
+    def moe_quantization(self) -> str | None:
+        return self.moe_activation_quantization or self.gate_quantization
 
     @property
     def head_quantization(self) -> str | None:
@@ -76,6 +82,7 @@ HEXAGON_V73_DECODE = DenseDecodeNumerics(
     normalized="float32",
     projection_output="float32",
     activation_quantization="int16_block32",
+    moe_activation_quantization="int8_block32",
     kv_cache="float16",
     convolution_state="float32",
 )
@@ -91,6 +98,7 @@ HEXAGON_V73_PREFILL = DenseDecodeNumerics(
     activation_quantization="fp16_hmx",
     gate_activation_quantization="int16_block32",
     head_activation_quantization="int16_block32",
+    moe_activation_quantization="int8_block32",
     kv_cache="float16",
     convolution_state="float32",
 )

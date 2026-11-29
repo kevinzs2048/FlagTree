@@ -39,7 +39,8 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         }
         ftt::hexagon::routed_experts_rows<ftt::hexagon::kq_encoding::{{ enc[call.encodings.gate] }},
                                           ftt::hexagon::kq_encoding::{{ enc[call.encodings.up] }},
-                                          ftt::hexagon::kq_encoding::{{ enc[call.encodings.down] }}>(
+                                          ftt::hexagon::kq_encoding::{{ enc[call.encodings.down] }},
+                                          {{ "true" if call.int8 else "false" }}>(
             {{ call.tokens }}LL, reinterpret_cast<const float *>(ftt_router), reinterpret_cast<const unsigned char *>(ftt_gate),
             reinterpret_cast<const unsigned char *>(ftt_up), reinterpret_cast<const unsigned char *>(ftt_down),
             reinterpret_cast<const float *>(ftt_shared_gate), ftt_out_rows, {{ call.hidden }}LL, {{ call.experts }}LL,
@@ -57,7 +58,8 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         }
         ftt::hexagon::routed_experts_token<ftt::hexagon::kq_encoding::{{ enc[call.encodings.gate] }},
                                            ftt::hexagon::kq_encoding::{{ enc[call.encodings.up] }},
-                                           ftt::hexagon::kq_encoding::{{ enc[call.encodings.down] }}>(
+                                           ftt::hexagon::kq_encoding::{{ enc[call.encodings.down] }},
+                                           {{ "true" if call.int8 else "false" }}>(
             ftt_x, reinterpret_cast<const float *>(ftt_router), reinterpret_cast<const unsigned char *>(ftt_gate),
             reinterpret_cast<const unsigned char *>(ftt_up), reinterpret_cast<const unsigned char *>(ftt_down), ftt_s,
             reinterpret_cast<const float *>(ftt_shared_gate), ftt_result + ({{ call.result_row | cppexpr }}),

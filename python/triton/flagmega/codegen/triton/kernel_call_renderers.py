@@ -7499,6 +7499,7 @@ def _routed_experts_call(raw) -> dict[str, object]:
         "intermediate": int(attrs["intermediate_size"]),
         "encodings": {name: attrs[name + "_encoding"] for name in ("gate", "up", "down")},
         "normalize": bool(attrs["normalize"]),
+        "int8": attrs.get("activation_quantization") == "int8_block32",
         "value_row": emit_local_scalar_offset(value_abi, ("ftt_token", "0")),
         "shared_row": emit_local_scalar_offset(bindings["shared"]["abi"], ("ftt_token", "0")),
         "result_row": emit_local_scalar_offset(result["abi"], ("ftt_token", "0")),

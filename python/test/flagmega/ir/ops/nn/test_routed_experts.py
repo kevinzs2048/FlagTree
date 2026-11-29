@@ -84,6 +84,43 @@ def test_routed_experts_evaluator_matches_reference():
     torch.testing.assert_close(got.double(), expected, rtol=1e-3, atol=1e-5 * float(expected.abs().max()))
 
 
+def _int8_block32(v):
+    """The evaluator's int8_block32 rounding: per 32 values scale = amax / 127, codes rounded to nearest even."""
+    blocks = v.float().reshape(-1, 32)
+    scale = blocks.abs().amax(-1, keepdim=True) / 127.0
+    inverse = torch.where(scale > 0, 1.0 / scale, torch.zeros_like(scale))
+    return (torch.clamp(torch.round(blocks * inverse), -127, 127) * scale).reshape(v.shape).double()
+
+
+def test_routed_experts_int8_block32_evaluator():
+    # llama.cpp Hexagon style int8 activations per 32: each projection input rounded before its product.
+    experts, hidden, inter, top_k = 6, 256, 256, 2
+    generator = torch.Generator().manual_seed(5)
+    x = torch.randn(2, hidden, generator=generator)
+    router = torch.randn(experts, hidden, generator=generator) * 0.2
+    shared = torch.randn(2, hidden, generator=generator)
+    shared_gate = torch.randn(hidden, generator=generator) * 0.1
+    gate, up, down = _stacks(experts, hidden, inter, seed=7)
+    common = dict(top_k=top_k, intermediate_size=inter, gate_encoding="Q4_K", up_encoding="Q4_K", down_encoding="Q6_K")
+    got = evaluate(RoutedExperts, (x, router, gate, up, down, shared, shared_gate), activation_quantization="int8_block32",
+                   **common)
+    expected = torch.zeros(x.shape, dtype=torch.float64)
+    p = (x.double() @ router.double().T).softmax(-1)
+    for t in range(x.shape[0]):
+        w, ids = p[t].topk(top_k)
+        w = w / w.sum()
+        xq = _int8_block32(x[t])
+        for weight, e in zip(w.tolist(), ids.tolist()):
+            g = decode_native_rows(gate[e], "Q4_K").double() @ xq
+            u = decode_native_rows(up[e], "Q4_K").double() @ xq
+            a = g * torch.sigmoid(g) * u
+            expected[t] += weight * (decode_native_rows(down[e], "Q6_K").double() @ _int8_block32(a))
+        expected[t] += torch.sigmoid(x[t].double() @ shared_gate.double()) * shared[t].double()
+    torch.testing.assert_close(got.double(), expected, rtol=1e-3, atol=1e-4 * float(expected.abs().max()))
+    plain = evaluate(RoutedExperts, (x, router, gate, up, down, shared, shared_gate), **common)
+    assert not torch.equal(got, plain)  # the rounding is applied
+
+
 def test_routed_experts_rejects_bad_attributes():
     experts, hidden, inter = 4, 256, 256
     x, shared = torch.zeros(1, hidden), torch.zeros(1, hidden)

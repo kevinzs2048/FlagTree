@@ -14,7 +14,7 @@ from triton.flagmega.ir.types import DType, VectorType
 # fp16_hmx: the FP16 matrix-unit form (Hexagon HMX prefill): the activation
 # rounded to FP16, each decoded weight rounded to FP16, products summed in
 # FP32 and the sum rounded to FP16.
-NATIVE_ACTIVATION_QUANTIZATIONS = frozenset({"int16_block32", "fp16_hmx"})
+NATIVE_ACTIVATION_QUANTIZATIONS = frozenset({"int16_block32", "int8_block32", "fp16_hmx"})
 
 
 def quantize_native_activation(value, quantization):
@@ -26,11 +26,13 @@ def quantize_native_activation(value, quantization):
     torch = _torch()
     shape = value.shape
     if shape[-1] % 32:
-        raise EvaluationError("int16_block32 activation quantization requires K divisible by 32.")
+        raise EvaluationError(f"{quantization} activation quantization requires K divisible by 32.")
+    # int16_block32: codes in [-32767, 32767]; int8_block32 (llama.cpp's Hexagon q8 activations): [-127, 127].
+    limit = 127.0 if quantization == "int8_block32" else 32767.0
     blocks = value.float().reshape(*shape[:-1], shape[-1] // 32, 32)
-    scale = blocks.abs().amax(-1, keepdim=True) / 32767.0
+    scale = blocks.abs().amax(-1, keepdim=True) / limit
     inverse = torch.where(scale > 0, 1.0 / scale, torch.zeros_like(scale))
-    codes = torch.clamp(torch.round(blocks * inverse), -32767.0, 32767.0)
+    codes = torch.clamp(torch.round(blocks * inverse), -limit, limit)
     return (codes * scale).reshape(shape)
 
 

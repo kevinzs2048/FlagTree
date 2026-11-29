@@ -19,9 +19,8 @@
 namespace ftt {
 namespace hexagon {
 
-#if defined(FTT_MOE_INT8)
 
-// ---- int8_block32 activations on vrmpy for Q4_K expert stacks (FTT_MOE_INT8) --------------------------------
+// ---- int8_block32 activations on vrmpy for Q4_K expert stacks (activation_quantization int8_block32) --------------------------------
 // The prepared Q4_K units of an expert stack get their code bytes rearranged once (moe_i8_relayout) so word lane i
 // of a code vector holds row i's four k values (the bytes 2i, 2i + 1, 64 + 2i, 65 + 2i of the int16 layout, which
 // that path pairs with activation codes 4v .. 4v + 3): a vector's low/high nibbles then multiply four int8
@@ -133,24 +132,19 @@ inline void moe_i8_prepare(const unsigned char *stack, int64_t rows, int64_t k) 
         if (!p) { p = stack; break; }
     moe_i8_relayout_units(const_cast<unsigned char *>(stack), rows / 32 * (k / 256));
 }
-#endif
 
-// The experts' unit product: int16_block32 codes on vdmpy, or (FTT_MOE_INT8 measurement builds) Q4_K
-// stacks with int8_block32 codes on vrmpy.
-template <kq_encoding F>
+// The experts' unit product: int16_block32 codes on vdmpy, or (I8: activation_quantization int8_block32) Q4_K
+// stacks with int8_block32 codes on vrmpy (other encodings keep int16_block32).
+template <kq_encoding F, bool I8>
 __attribute__((always_inline)) inline HVX_Vector moe_dot(const kq_matvec_job &mj, const unsigned char *unit, int64_t u,
                                                          HVX_Vector acc) {
-#if defined(FTT_MOE_INT8)
-    if constexpr (F == kq_encoding::q4_k)
+    if constexpr (I8 && F == kq_encoding::q4_k)
         return kq_unit_dot_q4k_i8<true>(kq_matvec_job8{mj.words, mj.scales, mj.sums}, unit, u, acc);
-#endif
     return kq_unit_dot<F, true>(mj, unit, u, acc);
 }
-template <kq_encoding F> inline bool moe_prepare(const unsigned char *stack, int64_t rows, int64_t k) {
+template <kq_encoding F, bool I8> inline bool moe_prepare(const unsigned char *stack, int64_t rows, int64_t k) {
     if (!prepare_kq<F>(stack, rows, k)) return false;
-#if defined(FTT_MOE_INT8)
-    if constexpr (F == kq_encoding::q4_k) moe_i8_prepare(stack, rows, k);
-#endif
+    if constexpr (I8 && F == kq_encoding::q4_k) moe_i8_prepare(stack, rows, k);
     return true;
 }
 
@@ -164,7 +158,7 @@ struct moe_panel_task {
     float *out;
 };
 
-template <kq_encoding F> struct moe_gather_job {
+template <kq_encoding F, bool I8> struct moe_gather_job {
     const moe_panel_task *tasks;
     int64_t n, units;
     unsigned char *vtcm;
@@ -172,8 +166,8 @@ template <kq_encoding F> struct moe_gather_job {
 
 // Panels [first, last) of the list per part, each one DMA'd whole into the part's VTCM slot (up to three in
 // flight) and reduced as in kq_matvec_part.
-template <kq_encoding F> inline void moe_gather_part(void *opaque, unsigned part, unsigned parts) {
-    const auto &job = *static_cast<const moe_gather_job<F> *>(opaque);
+template <kq_encoding F, bool I8> inline void moe_gather_part(void *opaque, unsigned part, unsigned parts) {
+    const auto &job = *static_cast<const moe_gather_job<F, I8> *>(opaque);
     using fmt = kq_format<F>;
     const int64_t first = job.n * part / parts, last = job.n * (part + 1) / parts;
     if (first >= last) return;
@@ -193,17 +187,17 @@ template <kq_encoding F> inline void moe_gather_part(void *opaque, unsigned part
         const kq_matvec_job mj{nullptr, 0, 0, task.words, task.scales, task.sums, nullptr, nullptr};
         HVX_Vector acc = Q6_V_vzero();
         for (int64_t u = 0; u < job.units; ++u)
-            acc = moe_dot<F>(mj, slots + b * panel_bytes + u * fmt::unit_bytes, u, acc);
+            acc = moe_dot<F, I8>(mj, slots + b * panel_bytes + u * fmt::unit_bytes, u, acc);
         *reinterpret_cast<HVX_UVector *>(task.out) = acc;
         if (t + in_flight < last)
             pending[b] = udma_push(ring, job.tasks[t + in_flight].w, slots + b * panel_bytes, panel_bytes);
     }
 }
 
-template <kq_encoding F> inline void moe_run_gather(const moe_panel_task *tasks, int64_t n, int64_t k) {
-    moe_gather_job<F> job{tasks, n, k / kq_unit_k<F>(), q8_0_vtcm()};
+template <kq_encoding F, bool I8> inline void moe_run_gather(const moe_panel_task *tasks, int64_t n, int64_t k) {
+    moe_gather_job<F, I8> job{tasks, n, k / kq_unit_k<F>(), q8_0_vtcm()};
     if (!job.vtcm) __builtin_trap();
-    parallel_parts(moe_gather_part<F>, &job);
+    parallel_parts(moe_gather_part<F, I8>, &job);
 }
 
 // int16_block32 codes, scales and scale * sum(codes) of n values (n % 64 == 0).
@@ -216,14 +210,12 @@ inline void moe_quantize(const float *x, int64_t n, int16_t *codes, float *scale
     }
 }
 
-// The codes a stack of encoding F reduces against: int8 for Q4_K in FTT_MOE_INT8 builds, else int16_block32.
-template <kq_encoding F> inline void moe_quantize_for(const float *x, int64_t n, int16_t *codes, float *scales, float *sums) {
-#if defined(FTT_MOE_INT8)
-    if constexpr (F == kq_encoding::q4_k) {
+// The codes a stack of encoding F reduces against: int8 for Q4_K when I8, else int16_block32.
+template <kq_encoding F, bool I8> inline void moe_quantize_for(const float *x, int64_t n, int16_t *codes, float *scales, float *sums) {
+    if constexpr (I8 && F == kq_encoding::q4_k) {
         quantize_int8_block32(x, n, reinterpret_cast<int8_t *>(codes), scales, sums);
         return;
     }
-#endif
     moe_quantize(x, n, codes, scales, sums);
 }
 
@@ -283,7 +275,7 @@ struct moe_scratch {
 inline moe_scratch g_moe;
 
 // One token row. x, shared and out: hidden floats; router: [E][H] FP32; *_stack: native K-quant stacks.
-template <kq_encoding Fg, kq_encoding Fu, kq_encoding Fd>
+template <kq_encoding Fg, kq_encoding Fu, kq_encoding Fd, bool I8 = false>
 inline void routed_experts_token(const float *x_in, const float *router, const unsigned char *gate_stack,
                                  const unsigned char *up_stack, const unsigned char *down_stack, const float *shared,
                                  const float *shared_gate, float *out, int64_t H, int64_t E, int64_t F, int K,
@@ -298,7 +290,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
     moe_scratch &s = g_moe;
     memcpy(s.x, x_in, size_t(H) * 4);  // aligned for the vector loads
     const int64_t gu_row = kq_row_bytes<Fg>(H), down_row = kq_row_bytes<Fd>(F);
-    if (!moe_prepare<Fg>(gate_stack, E * F, H) || !moe_prepare<Fu>(up_stack, E * F, H) || !moe_prepare<Fd>(down_stack, E * H, F))
+    if (!moe_prepare<Fg, I8>(gate_stack, E * F, H) || !moe_prepare<Fu, I8>(up_stack, E * F, H) || !moe_prepare<Fd, I8>(down_stack, E * H, F))
         __builtin_trap();
     // Router logits, softmax, top-k and renormalized weights.
     moe_router_job rj{router, s.x, s.logits, E, H, q8_0_vtcm()};
@@ -324,7 +316,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
     if (normalize)
         for (int k = 0; k < K; ++k) weights[k] /= wsum;
     // Gate and up of every selected expert: one gathered panel list.
-    moe_quantize_for<Fg>(s.x, H, s.x_codes, s.x_scales, s.x_sums);
+    moe_quantize_for<Fg, I8>(s.x, H, s.x_codes, s.x_scales, s.x_sums);
     int64_t n = 0;
     auto add = [&](const unsigned char *w, float *o, const int16_t *codes, const float *scales, const float *sums) {
         s.tasks[n++] = moe_panel_task{w, reinterpret_cast<const uint32_t *>(codes), scales, sums, o};
@@ -335,7 +327,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
             add(gate_stack + row * gu_row, s.gate[k] + p * 32, s.x_codes, s.x_scales, s.x_sums);
             add(up_stack + row * gu_row, s.up[k] + p * 32, s.x_codes, s.x_scales, s.x_sums);
         }
-    moe_run_gather<Fg>(s.tasks, n, H);
+    moe_run_gather<Fg, I8>(s.tasks, n, H);
     // silu(gate) * up on HVX, quantized per expert, the experts split over the pool.
     struct act_job { int k; int64_t f; } aj{K, F};
     parallel_parts([](void *opaque, unsigned part, unsigned parts) {
@@ -352,7 +344,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
                 for (int q = 0; q < 4; ++q)
                     *reinterpret_cast<HVX_Vector *>(s.act[k] + i + 32 * q) = Q6_Vsf_vmpy_VsfVsf(v[q], u[q]);
             }
-            moe_quantize_for<Fd>(s.act[k], j.f, s.act_codes[k], s.act_scales[k], s.act_sums[k]);
+            moe_quantize_for<Fd, I8>(s.act[k], j.f, s.act_codes[k], s.act_scales[k], s.act_sums[k]);
         }
     }, &aj);
     // Down of every selected expert against its own activation.
@@ -361,7 +353,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
         for (int64_t p = 0; p < H / 32; ++p)
             add(down_stack + (int64_t(ids[k]) * H + p * 32) * down_row, s.down[k] + p * 32, s.act_codes[k],
                 s.act_scales[k], s.act_sums[k]);
-    moe_run_gather<Fd>(s.tasks, n, F);
+    moe_run_gather<Fd, I8>(s.tasks, n, F);
     // Weighted sum plus the sigmoid-gated shared expert, on HVX.
     const HVX_Vector *xv = reinterpret_cast<const HVX_Vector *>(s.x);
     HVX_Vector g = Q6_V_vzero();
@@ -484,7 +476,7 @@ inline void moe_rows_router_part(void *opaque, unsigned part, unsigned parts) {
 }
 
 
-template <kq_encoding Fg, kq_encoding Fd> struct moe_rows_job {
+template <kq_encoding Fg, kq_encoding Fd, bool I8> struct moe_rows_job {
     const moe_rows_task *tasks;
     const int64_t *bounds;  // part p takes tasks [bounds[p], bounds[p + 1])
     int64_t h, f, k;
@@ -496,8 +488,8 @@ template <kq_encoding Fg, kq_encoding Fd> struct moe_rows_job {
 // Panels of this part: each DMA'd whole into the part's VTCM slot (up to three in flight). A gate panel's
 // values wait in the part's gate_tmp for the up panel that follows it, which writes silu(gate) * up; a down
 // panel adds weight * value into the rows' outputs (the part owns those 32 columns of every row).
-template <kq_encoding Fg, kq_encoding Fd> inline void moe_rows_part(void *opaque, unsigned part, unsigned parts) {
-    const auto &job = *static_cast<const moe_rows_job<Fg, Fd> *>(opaque);
+template <kq_encoding Fg, kq_encoding Fd, bool I8> inline void moe_rows_part(void *opaque, unsigned part, unsigned parts) {
+    const auto &job = *static_cast<const moe_rows_job<Fg, Fd, I8> *>(opaque);
     moe_rows_scratch &s = g_moe_rows;
     const int64_t first = job.bounds[part], last = job.bounds[part + 1];
     if (first >= last) return;
@@ -528,14 +520,14 @@ template <kq_encoding Fg, kq_encoding Fd> inline void moe_rows_part(void *opaque
                 const kq_matvec_job mj{nullptr, 0, 0, reinterpret_cast<const uint32_t *>(s.act_codes + sl * job.f),
                                        s.act_scales + sl * (job.f / 32), s.act_sums + sl * (job.f / 32), nullptr, nullptr};
                 for (int64_t u = 0; u < units; ++u)
-                    acc = moe_dot<Fd>(mj, panel + u * kq_format<Fd>::unit_bytes, u, acc);
+                    acc = moe_dot<Fd, I8>(mj, panel + u * kq_format<Fd>::unit_bytes, u, acc);
                 HVX_UVector *o = reinterpret_cast<HVX_UVector *>(job.out_rows[row] + int64_t(task.panel) * 32);
                 *o = Q6_Vsf_vadd_VsfVsf(*o, Q6_Vsf_vmpy_VsfVsf(hvx_splat_sf(s.slot_weight[sl]), acc));
             } else {
                 const kq_matvec_job mj{nullptr, 0, 0, reinterpret_cast<const uint32_t *>(s.x_codes + row * job.h),
                                        s.x_scales + row * (job.h / 32), s.x_sums + row * (job.h / 32), nullptr, nullptr};
                 for (int64_t u = 0; u < units; ++u)
-                    acc = moe_dot<Fg>(mj, panel + u * kq_format<Fg>::unit_bytes, u, acc);
+                    acc = moe_dot<Fg, I8>(mj, panel + u * kq_format<Fg>::unit_bytes, u, acc);
                 if (!is_up) {
                     reinterpret_cast<HVX_Vector *>(gate_tmp)[i] = acc;
                 } else {
@@ -574,7 +566,7 @@ inline void moe_select(const float *logits, int64_t E, int K, bool normalize, in
 
 // T token rows, after moe_rows_reserve: the caller has written the rows' FP32 values to g_moe_rows.x and their
 // shared-expert outputs to g_moe_rows.shared (T x H each); out_rows: the T result rows.
-template <kq_encoding Fg, kq_encoding Fu, kq_encoding Fd>
+template <kq_encoding Fg, kq_encoding Fu, kq_encoding Fd, bool I8 = false>
 inline void routed_experts_rows(int64_t T, const float *router, const unsigned char *gate_stack,
                                 const unsigned char *up_stack, const unsigned char *down_stack,
                                 const float *shared_gate, float *const *out_rows, int64_t H, int64_t E, int64_t F,
@@ -588,7 +580,7 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
     if (H > moe_max_hidden || H % 128 || F > moe_max_ff || F % 64 || K > moe_max_top_k || E > moe_max_experts || T > s.rows)
         __builtin_trap();
     const int64_t gu_row = kq_row_bytes<Fg>(H), down_row = kq_row_bytes<Fd>(F);
-    if (!moe_prepare<Fg>(gate_stack, E * F, H) || !moe_prepare<Fu>(up_stack, E * F, H) || !moe_prepare<Fd>(down_stack, E * H, F))
+    if (!moe_prepare<Fg, I8>(gate_stack, E * F, H) || !moe_prepare<Fu, I8>(up_stack, E * F, H) || !moe_prepare<Fd, I8>(down_stack, E * H, F))
         __builtin_trap();
     unsigned char *const vtcm = q8_0_vtcm();
     if (!vtcm) __builtin_trap();
@@ -600,7 +592,7 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
         const auto &j = *static_cast<const rows_job *>(opaque);
         moe_rows_scratch &s = g_moe_rows;
         for (int64_t t = j.t * part / parts; t < j.t * (part + 1) / parts; ++t) {
-            moe_quantize_for<Fg>(s.x + t * j.h, j.h, s.x_codes + t * j.h, s.x_scales + t * (j.h / 32), s.x_sums + t * (j.h / 32));
+            moe_quantize_for<Fg, I8>(s.x + t * j.h, j.h, s.x_codes + t * j.h, s.x_scales + t * (j.h / 32), s.x_sums + t * (j.h / 32));
             const HVX_Vector *xv = reinterpret_cast<const HVX_Vector *>(s.x + t * j.h);
             HVX_Vector g = Q6_V_vzero();
             for (int64_t i = 0; i < j.h / 32; ++i)
@@ -653,15 +645,15 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
         }
         bounds[pool_parts] = n;
     }
-    moe_rows_job<Fg, Fd> gj{tasks, bounds, H, F, K, vtcm, false, out_rows};
-    parallel_parts(moe_rows_part<Fg, Fd>, &gj);
+    moe_rows_job<Fg, Fd, I8> gj{tasks, bounds, H, F, K, vtcm, false, out_rows};
+    parallel_parts(moe_rows_part<Fg, Fd, I8>, &gj);
     // Quantized activations per slot; each row's output starts as its gated shared expert.
     struct act_job { int64_t slots, f, t, h; float *const *out; } aj{T * K, F, T, H, out_rows};
     parallel_parts([](void *opaque, unsigned part, unsigned parts) {
         const auto &j = *static_cast<const act_job *>(opaque);
         moe_rows_scratch &s = g_moe_rows;
         for (int64_t sl = j.slots * part / parts; sl < j.slots * (part + 1) / parts; ++sl)
-            moe_quantize_for<Fd>(s.act + sl * j.f, j.f, s.act_codes + sl * j.f, s.act_scales + sl * (j.f / 32), s.act_sums + sl * (j.f / 32));
+            moe_quantize_for<Fd, I8>(s.act + sl * j.f, j.f, s.act_codes + sl * j.f, s.act_scales + sl * (j.f / 32), s.act_sums + sl * (j.f / 32));
         for (int64_t t = j.t * part / parts; t < j.t * (part + 1) / parts; ++t) {
             const HVX_Vector ws = hvx_splat_sf(s.shared_weight[t]);
             for (int64_t i = 0; i < j.h; i += 32)
@@ -679,8 +671,8 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
                     tasks[n++] = moe_rows_task{down_stack + (e * H + p * 32) * down_row, int32_t(e), int32_t(p)};
         bounds[part + 1] = n;
     }
-    moe_rows_job<Fg, Fd> dj{tasks, bounds, H, F, K, vtcm, true, out_rows};
-    parallel_parts(moe_rows_part<Fg, Fd>, &dj);
+    moe_rows_job<Fg, Fd, I8> dj{tasks, bounds, H, F, K, vtcm, true, out_rows};
+    parallel_parts(moe_rows_part<Fg, Fd, I8>, &dj);
 }
 
 }  // namespace hexagon

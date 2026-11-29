@@ -50,8 +50,8 @@ class RoutedExperts(OpDefinition):
         for name in ("gate_encoding", "up_encoding", "down_encoding"):
             if attrs[name] not in _ENCODINGS:
                 raise IRSchemaError(f"RoutedExperts {name} must be one of {_ENCODINGS}.")
-        if attrs["activation_quantization"] not in (None, "int16_block32"):
-            raise IRSchemaError("RoutedExperts activation_quantization must be None or int16_block32.")
+        if attrs["activation_quantization"] not in (None, "int16_block32", "int8_block32"):
+            raise IRSchemaError("RoutedExperts activation_quantization must be None, int16_block32 or int8_block32.")
         attrs["normalize"] = bool(attrs["normalize"])
         return attrs
 

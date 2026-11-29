@@ -310,7 +310,7 @@ class Qwen35DenseImporter:
                         gate_encoding=infos['mlp.experts.gate_proj'].quant_type,
                         up_encoding=infos['mlp.experts.up_proj'].quant_type,
                         down_encoding=infos['mlp.experts.down_proj'].quant_type,
-                        activation_quantization=numerics.gate_quantization, name=name + "_routed_experts")
+                        activation_quantization=numerics.moe_quantization, name=name + "_routed_experts")
                 elif infos[gate_key].quant_type is not None and infos[up_key].quant_type is not None:
                     scale = F.builtin.splat_const(
                         tensor_type('float32', ((c.intermediate_size + 127) // 128, (c.hidden_size + 127) // 128)), 1.0)
