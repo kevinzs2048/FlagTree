@@ -392,3 +392,136 @@ def test_gemm_iq4_xs_v4(N, Kdim, M, BN, BT, GROUP):
                            num_stages=1 if BN * BT >= 8192 else 2)
     err = (np.abs(Y.cpu().double().numpy() - ref) / (np.abs(Xd) @ np.abs(wf).T + 1e-30)).max()
     assert err < 2e-3, err
+
+
+@pytest.mark.parametrize("ncols,ne01,ne02", [(1, 3, 2), (100, 7, 4), (256, 33, 24), (4096, 4, 8), (16384, 2, 2)])
+@pytest.mark.parametrize("mask_kind", [None, "f16", "f32"])
+@pytest.mark.parametrize("max_bias,sink", [(0.0, False), (8.0, False), (0.0, True)])
+def test_soft_max(ncols, ne01, ne02, mask_kind, max_bias, sink):
+    ne03 = 2
+    x = torch.randn(ne03, ne02, ne01, ncols, device="cuda") * 3
+    scale = 0.37
+    ne12, ne13 = (1 if ne02 % 2 else 2), 1
+    mask = None
+    if mask_kind:
+        mask = torch.randn(ne13, ne12, ne01, ncols, device="cuda") * 2
+        mask[..., ::5] = float("-inf") if ncols > 1 else 0.0
+        mask = mask.half() if mask_kind == "f16" else mask
+    sinks = torch.randn(ne02, device="cuda") if sink else None
+    n_head_log2 = 1 << (ne02.bit_length() - 1) if ne02 & (ne02 - 1) else ne02
+    n_head_log2 = 1 << int(np.floor(np.log2(ne02)))
+    m0 = 2.0 ** (-max_bias / n_head_log2)
+    m1 = 2.0 ** (-(max_bias / 2.0) / n_head_log2)
+    y = torch.full_like(x, float("nan"))
+    BLOCK = max(32, 1 << (ncols - 1).bit_length())
+    mk = mask if mask is not None else x
+    K.soft_max_f32[(ne01 * ne02 * ne03, )](x, mk, sinks if sink else x, y, ncols, ne01, ne02, ne12, ne13, ncols,
+                                           ne01 * ncols, ne12 * ne01 * ncols, scale, max_bias, m0, m1, n_head_log2,
+                                           BLOCK=BLOCK, HAS_MASK=mask is not None, MASK_F16=mask_kind == "f16",
+                                           HAS_SINK=sink, num_warps=min(8, max(1, BLOCK // 256)))
+    xd = x.double() * scale
+    if mask is not None:
+        h = torch.arange(ne02, device="cuda", dtype=torch.float64)
+        slope = torch.where(h < n_head_log2, m0 ** (h + 1), m1 ** (2 * (h - n_head_log2) + 1)) if max_bias > 0 else torch.ones_like(h)
+        mm = mask.double()[torch.arange(ne03, device="cuda") % ne13][:, torch.arange(ne02, device="cuda") % ne12]
+        xd = xd + slope[None, :, None, None] * mm
+    if sink:
+        s = sinks.double()[None, :, None, None].expand(ne03, ne02, ne01, 1)
+        ref = torch.softmax(torch.cat([xd, s], -1), -1)[..., :ncols]
+    else:
+        ref = torch.softmax(xd, -1)
+    assert (y.double() - ref).abs().max().item() < 1e-6
+
+
+@pytest.mark.parametrize("qt", ["f32", "f16", QT.Q8_0, QT.Q4_0, QT.IQ4_XS])
+@pytest.mark.parametrize("ne00,nrows,ne10,ne11", [(256, 50, 1, 1), (5120, 300, 7, 1), (1024, 20, 5, 3)])
+def test_get_rows(qt, ne00, nrows, ne10, ne11):
+    BLOCK = 1024
+    ids = torch.randint(0, nrows, (ne11, ne10), device="cuda", dtype=torch.int32)
+    dst = torch.full((ne11, ne10, ne00), float("nan"), device="cuda")
+    grid = (ne10 * ne11, triton_cdiv(ne00, BLOCK))
+    if qt in ("f32", "f16"):
+        src = torch.randn(ne11, nrows, ne00, device="cuda")
+        src = src.half() if qt == "f16" else src
+        K.get_rows_f32[grid](src, ids, dst, ne00, ne10, ne11, ne00, nrows * ne00, ne11 * nrows * ne00, 1, ne10, ne10 * ne11,
+                             ne00, ne10 * ne00, ne11 * ne10 * ne00, BLOCK=BLOCK, F16=qt == "f16", num_warps=4)
+        ref = src.double()[torch.arange(ne11, device="cuda")[:, None], ids.long()]
+    else:
+        raws = [rand_q(qt, nrows, ne00, seed=s) for s in range(ne11)]
+        raw = np.stack(raws)  # [ne11, nrows, bytes]
+        rb = raw.shape[2]
+        if qt == QT.IQ4_XS:
+            srcv = torch.from_numpy(raw).cuda().view(torch.int32)
+            u = rb // 4
+            K.get_rows_iq4_xs[grid](srcv, ids, dst, ne00, ne10, ne11, u, nrows * u, ne11 * nrows * u, 1, ne10, ne10 * ne11,
+                                    ne00, ne10 * ne00, ne11 * ne10 * ne00, BLOCK=BLOCK, KV_LO=K.KV_LO, KV_HI=K.KV_HI,
+                                    num_warps=4)
+        else:
+            srcv = torch.from_numpy(raw).cuda().view(torch.uint16)
+            u = rb // 2
+            f = K.get_rows_q8_0 if qt == QT.Q8_0 else K.get_rows_q4_0
+            f[grid](srcv, ids, dst, ne00, ne10, ne11, u, nrows * u, ne11 * nrows * u, 1, ne10, ne10 * ne11, ne00, ne10 * ne00,
+                    ne11 * ne10 * ne00, BLOCK=BLOCK, num_warps=4)
+        deq = torch.from_numpy(np.stack([dequantize(r, qt).reshape(nrows, ne00) for r in raws])).cuda().double()
+        ref = deq[torch.arange(ne11, device="cuda")[:, None], ids.long()]
+    assert (dst.double() - ref).abs().max().item() < 1e-6 * max(1.0, ref.abs().max().item())
+
+
+@pytest.mark.parametrize("Hk,Hv,S,nseq,ntok", [(16, 48, 128, 1, 1), (16, 48, 128, 2, 5), (4, 8, 64, 1, 17), (8, 8, 128, 3, 3)])
+@pytest.mark.parametrize("kda", [False, True])
+@pytest.mark.parametrize("KS", [1, 3])
+def test_gdn_seq(Hk, Hv, S, nseq, ntok, kda, KS):
+    q = torch.randn(nseq, ntok, Hk, S, device="cuda") * 0.3
+    k = torch.nn.functional.normalize(torch.randn(nseq, ntok, Hk, S, device="cuda"), dim=-1)
+    v = torch.randn(nseq, ntok, Hv, S, device="cuda")
+    gate = -torch.rand(nseq, ntok, Hv, S if kda else 1, device="cuda")
+    beta = torch.rand(nseq, ntok, Hv, 1, device="cuda")
+    s0 = torch.randn(nseq, Hv, S, S, device="cuda") * 0.1
+    out = torch.full((nseq, ntok, Hv, S), float("nan"), device="cuda")
+    slot_stride = nseq * Hv * S * S
+    s1 = torch.full((KS, nseq, Hv, S, S), float("nan"), device="cuda")
+    BC = 32
+    K.gdn_seq[(Hv, nseq, S // BC)](q, k, v, gate, beta, s0, out, s1, Hv, ntok, Hk, 1, S, Hk * S, ntok * Hk * S, S, Hv * S,
+                                   ntok * Hv * S, 1, Hv, ntok * Hv, S ** -0.5, slot_stride, KS, S=S, BC=BC, KDA=kda,
+                                   num_warps=4)
+    Sm = s0.double().transpose(-1, -2)  # [seq, h, i, col]
+    hk = torch.arange(Hv, device="cuda") % Hk
+    snaps = []
+    for t in range(ntok):
+        kk = k.double()[:, t][:, hk]; qq = q.double()[:, t][:, hk]
+        g = torch.exp(gate.double()[:, t])  # [seq, h, 1 or S]
+        if kda:
+            Sm = Sm * g[..., :, None]
+            kv = torch.einsum("shic,shi->shc", Sm, kk)
+            delta = (v.double()[:, t] - kv) * beta.double()[:, t]
+        else:
+            kv = torch.einsum("shic,shi->shc", Sm, kk)
+            delta = (v.double()[:, t] - g * kv) * beta.double()[:, t]
+            Sm = g[..., None] * Sm
+        Sm = Sm + kk[..., :, None] * delta[..., None, :]
+        ref = torch.einsum("shic,shi->shc", Sm, qq) * S ** -0.5
+        assert (out[:, t].double() - ref).abs().max().item() < 1e-4, t
+        snaps.append(Sm.transpose(-1, -2))
+    for sl in range(min(KS, ntok)):
+        assert (s1[sl].double() - snaps[ntok - 1 - sl]).abs().max().item() < 1e-4, sl
+
+
+@pytest.mark.parametrize("H,Hkv,D", [(24, 4, 256), (32, 8, 128)])
+@pytest.mark.parametrize("n_q,n_kv,past", [(17, 17, 0), (128, 128, 0), (300, 812, 512), (64, 1000, 900)])
+@pytest.mark.parametrize("BM,BN", [(16, 16), (64, 32)])
+def test_fa_prefill(H, Hkv, D, n_q, n_kv, past, BM, BN):
+    G = H // Hkv
+    q = torch.randn(n_q, H, D, device="cuda")
+    kc = (torch.randn(n_kv, Hkv, D, device="cuda") * .5).half(); vc = torch.randn(n_kv, Hkv, D, device="cuda").half()
+    # causal mask with `past` cached tokens: query i sees kv j <= past + i; extra padding columns masked
+    qi = torch.arange(n_q, device="cuda")[:, None]; kj = torch.arange(n_kv, device="cuda")[None, :]
+    mask = torch.where(kj <= past + qi, 0.0, float("-inf")).half()
+    out = torch.full((n_q, H, D), float("nan"), device="cuda")
+    K.fa_prefill_f16[(H, triton_cdiv(n_q, BM))](q, kc, vc, mask, out, n_q, n_kv, H, G, H * D, D, Hkv * D, D, Hkv * D, D, n_kv,
+                                                1.4426950408889634 / D**0.5, D=D, BM=BM, BN=BN, HAS_MASK=True, num_warps=4)
+    kd, vd, qd = kc.double(), vc.double(), q.double()
+    ref = torch.empty_like(qd)
+    for h in range(H):
+        s = qd[:, h] @ kd[:, h // G].T / D**0.5 + mask.double()
+        ref[:, h] = torch.softmax(s, -1) @ vd[:, h // G]
+    assert (out.double() - ref).abs().max().item() < 3e-3

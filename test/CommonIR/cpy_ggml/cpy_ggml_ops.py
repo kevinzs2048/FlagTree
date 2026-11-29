@@ -882,3 +882,292 @@ def dequant_iq4_xs_f16_v2(w, out, nblk, N, row_u32, BN: tl.constexpr, NB: tl.con
         wq += 34
         wh += 34
         op += 256
+
+
+# =============================================================================================
+# SOFT_MAX (ggml_soft_max_ext): y = softmax(x * scale + slope * mask) per row, optional sinks.
+# x / y contiguous rows; mask indexed by (i01, i02 % ne12, i03 % ne13) with element strides;
+# ALiBi slope: h < n_head_log2 ? m0^(h+1) : m1^(2(h - n_head_log2) + 1)  (max_bias = 0 -> 1).
+# Single pass with the whole row in registers (BLOCK >= ncols).
+# =============================================================================================
+@triton.jit
+def soft_max_f32(x, mask, sinks, y, ncols, ne01, ne02, ne12, ne13, sm1, sm2, sm3, scale, max_bias, m0, m1,
+                 n_head_log2, BLOCK: tl.constexpr, HAS_MASK: tl.constexpr, MASK_F16: tl.constexpr,
+                 HAS_SINK: tl.constexpr):
+    r = tl.program_id(0)
+    i01 = r % ne01
+    i02 = (r // ne01) % ne02
+    i03 = r // (ne01 * ne02)
+    c = tl.arange(0, BLOCK)
+    cm = c < ncols
+    v = tl.load(x + r.to(tl.int64) * ncols + c, mask=cm, other=-float("inf")) * scale
+    if HAS_MASK:
+        slope = 1.0
+        if max_bias > 0.0:
+            hf = i02.to(tl.float32)
+            slope = tl.where(i02 < n_head_log2, tl.math.exp2(tl.math.log2(m0) * (hf + 1.0)),
+                             tl.math.exp2(tl.math.log2(m1) * (2.0 * (hf - n_head_log2) + 1.0)))
+        mo = i01.to(tl.int64) * sm1 + (i02 % ne12).to(tl.int64) * sm2 + (i03 % ne13).to(tl.int64) * sm3
+        mv = tl.load(mask + mo + c, mask=cm, other=0.0).to(tl.float32)
+        v = tl.where(cm, v + slope * mv, -float("inf"))
+    mx = tl.max(v, axis=0)
+    if HAS_SINK:
+        sk = tl.load(sinks + i02)
+        mx = tl.maximum(mx, sk)
+    e = tl.exp(v - mx)
+    s = tl.sum(e, axis=0)
+    if HAS_SINK:
+        s += tl.exp(sk - mx)
+    tl.store(y + r.to(tl.int64) * ncols + c, e * (1.0 / s), mask=cm)
+
+
+# =============================================================================================
+# GET_ROWS: dst[:, i10, i11, i12] = dequant(src0[:, ids[i10, i11, i12], i11, i12]) -> f32
+# (row strides in bytes for src0 as a byte pointer view, element strides for ids / dst)
+# =============================================================================================
+@triton.jit
+def get_rows_f32(src, ids, dst, ne00, ne10, ne11, s01, s02, s03, si0, si1, si2, sd1, sd2, sd3, BLOCK: tl.constexpr,
+                 F16: tl.constexpr):
+    """float rows: src element type f32 (F16=False) or f16; strides in elements."""
+    r = tl.program_id(0)
+    cb = tl.program_id(1)
+    i10 = r % ne10
+    i11 = (r // ne10) % ne11
+    i12 = r // (ne10 * ne11)
+    row = tl.load(ids + i10.to(tl.int64) * si0 + i11.to(tl.int64) * si1 + i12.to(tl.int64) * si2).to(tl.int64)
+    c = cb * BLOCK + tl.arange(0, BLOCK)
+    cm = c < ne00
+    v = tl.load(src + row * s01 + i11.to(tl.int64) * s02 + i12.to(tl.int64) * s03 + c, mask=cm, other=0.0)
+    tl.store(dst + i10.to(tl.int64) * sd1 + i11.to(tl.int64) * sd2 + i12.to(tl.int64) * sd3 + c, v.to(tl.float32),
+             mask=cm)
+
+
+@triton.jit
+def get_rows_q8_0(src, ids, dst, ne00, ne10, ne11, s01, s02, s03, si0, si1, si2, sd1, sd2, sd3, BLOCK: tl.constexpr):
+    """src: u16 view of block_q8_0 rows (strides in u16); BLOCK values (multiple of 32) per program."""
+    r = tl.program_id(0)
+    cb = tl.program_id(1)
+    i10 = r % ne10
+    i11 = (r // ne10) % ne11
+    i12 = r // (ne10 * ne11)
+    row = tl.load(ids + i10.to(tl.int64) * si0 + i11.to(tl.int64) * si1 + i12.to(tl.int64) * si2).to(tl.int64)
+    base = src + row * s01 + i11.to(tl.int64) * s02 + i12.to(tl.int64) * s03
+    c = cb * BLOCK + tl.arange(0, BLOCK)
+    cm = c < ne00
+    b = c // 32
+    j = c % 32
+    w = tl.load(base + b * 17 + 1 + j // 2, mask=cm, other=0).to(tl.int32)
+    q = tl.where(j % 2 == 0, (w << 24) >> 24, (w << 16) >> 24)
+    d = _f16bits_to_f32(tl.load(base + b * 17, mask=cm, other=0))
+    tl.store(dst + i10.to(tl.int64) * sd1 + i11.to(tl.int64) * sd2 + i12.to(tl.int64) * sd3 + c, d * q.to(tl.float32),
+             mask=cm)
+
+
+@triton.jit
+def get_rows_q4_0(src, ids, dst, ne00, ne10, ne11, s01, s02, s03, si0, si1, si2, sd1, sd2, sd3, BLOCK: tl.constexpr):
+    """src: u16 view of block_q4_0 rows; element j of a block: byte j % 16, low nibble if j < 16."""
+    r = tl.program_id(0)
+    cb = tl.program_id(1)
+    i10 = r % ne10
+    i11 = (r // ne10) % ne11
+    i12 = r // (ne10 * ne11)
+    row = tl.load(ids + i10.to(tl.int64) * si0 + i11.to(tl.int64) * si1 + i12.to(tl.int64) * si2).to(tl.int64)
+    base = src + row * s01 + i11.to(tl.int64) * s02 + i12.to(tl.int64) * s03
+    c = cb * BLOCK + tl.arange(0, BLOCK)
+    cm = c < ne00
+    b = c // 32
+    j = c % 32
+    by = j % 16
+    w = tl.load(base + b * 9 + 1 + by // 2, mask=cm, other=0).to(tl.int32)
+    byte = (w >> ((by % 2) * 8)) & 0xFF
+    nib = tl.where(j < 16, byte & 0xF, byte >> 4)
+    d = _f16bits_to_f32(tl.load(base + b * 9, mask=cm, other=0))
+    tl.store(dst + i10.to(tl.int64) * sd1 + i11.to(tl.int64) * sd2 + i12.to(tl.int64) * sd3 + c,
+             d * (nib - 8).to(tl.float32), mask=cm)
+
+
+@triton.jit
+def get_rows_iq4_xs(src, ids, dst, ne00, ne10, ne11, s01, s02, s03, si0, si1, si2, sd1, sd2, sd3, BLOCK: tl.constexpr,
+                    KV_LO: tl.constexpr, KV_HI: tl.constexpr):
+    """src: u32 view of block_iq4_xs rows (strides in u32); BLOCK values (multiple of 256) per program."""
+    r = tl.program_id(0)
+    cb = tl.program_id(1)
+    i10 = r % ne10
+    i11 = (r // ne10) % ne11
+    i12 = r // (ne10 * ne11)
+    row = tl.load(ids + i10.to(tl.int64) * si0 + i11.to(tl.int64) * si1 + i12.to(tl.int64) * si2).to(tl.int64)
+    base = src + row * s01 + i11.to(tl.int64) * s02 + i12.to(tl.int64) * s03
+    c = cb * BLOCK + tl.arange(0, BLOCK)
+    cm = c < ne00
+    b = c // 256
+    e = c % 256
+    ib = e // 32
+    j = e % 32
+    by = j % 16  # byte within the sub-block's 16 qs bytes
+    w = tl.load(base + b * 34 + 2 + ib * 4 + by // 4, mask=cm, other=0).to(tl.uint32)
+    byte = ((w >> ((by % 4) * 8).to(tl.uint32)) & 0xFF).to(tl.int32)
+    nib = tl.where(j < 16, byte & 0xF, byte >> 4)
+    h0 = tl.load(base + b * 34, mask=cm, other=0)
+    h1 = tl.load(base + b * 34 + 1, mask=cm, other=0).to(tl.uint32)
+    d = _f16bits_to_f32(h0 & 0xFFFF)
+    sh = (h0 >> 16).to(tl.uint32)
+    ls = (((h1 >> ((ib // 2) * 8 + (ib % 2) * 4).to(tl.uint32)) & 0xF) | (((sh >> (2 * ib).to(tl.uint32)) & 3) << 4)).to(tl.int32) - 32
+    tl.store(dst + i10.to(tl.int64) * sd1 + i11.to(tl.int64) * sd2 + i12.to(tl.int64) * sd3 + c,
+             d * ls.to(tl.float32) * _iq4_lut(nib, KV_LO, KV_HI), mask=cm)
+
+
+# =============================================================================================
+# ROPE (forward, f32): MODE 0 = NORM (pairs i0, i0+1), 2 = NEOX (pairs a, a + n_dims/2), 8 = MROPE, 40 = IMROPE
+# (NEOX pairing, per-section positions). Channels outside [n_offs, n_offs + n_dims) are copied.
+# theta = pos * theta_scale^(iw/2) / freq_factor, YaRN as ggml rope_yarn; precise pow / cos / sin.
+# One program = one (row = head, token) of ne00 channels; rows ordered (i1 fastest, i2 = token, i3).
+# =============================================================================================
+@triton.jit
+def _rope_yarn(theta_extrap, freq_scale, c0, c1, iw, ext_factor, mscale):
+    theta_interp = freq_scale * theta_extrap
+    theta = theta_interp
+    if ext_factor != 0.0:
+        y = ((iw // 2).to(tl.float32) - c0) / tl.maximum(0.001, c1 - c0)
+        ramp = (1.0 - tl.minimum(1.0, tl.maximum(0.0, y))) * ext_factor
+        theta = theta_interp * (1.0 - ramp) + theta_extrap * ramp
+        mscale = mscale * (1.0 + 0.1 * tl.log(1.0 / freq_scale))
+    return tl.extra.hip.libdevice.cos(theta) * mscale, tl.extra.hip.libdevice.sin(theta) * mscale
+
+
+@triton.jit
+def rope_f32(x, pos, ff, y, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, n_dims, n_offs, freq_scale, ext_factor,
+             attn_factor, c0, c1, theta_scale, sec0, sec1, sec2, sec3, MODE: tl.constexpr, HAS_FF: tl.constexpr,
+             P: tl.constexpr):
+    r = tl.program_id(0)
+    i1 = r % ne01
+    i2 = (r // ne01) % ne02
+    i3 = r // (ne01 * ne02)
+    xb = x + i1.to(tl.int64) * s01 + i2.to(tl.int64) * s02 + i3.to(tl.int64) * s03
+    yb = y + i1.to(tl.int64) * s1 + i2.to(tl.int64) * s2 + i3.to(tl.int64) * s3
+    p = tl.arange(0, P)  # pair index
+    i0 = 2 * p
+    valid = i0 < ne00
+    rot = valid & (i0 >= n_offs) & (i0 < n_offs + n_dims)
+    iw = tl.where(rot, i0 - n_offs, 0)
+    if MODE == 0 or MODE == 2:
+        pv = tl.load(pos + i2).to(tl.float32)
+        th = pv * tl.extra.hip.libdevice.pow(theta_scale, (iw // 2).to(tl.float32))
+    else:
+        sect_dims = sec0 + sec1 + sec2 + sec3
+        sector = (iw // 2) % sect_dims
+        if MODE == 40:  # IMROPE: interleaved t, h, w
+            sel = tl.where((sector % 3 == 1) & (sector < 3 * sec1), 1,
+                           tl.where((sector % 3 == 2) & (sector < 3 * sec2), 2,
+                                    tl.where((sector % 3 == 0) & (sector < 3 * sec0), 0, 3)))
+        else:
+            sec_w = sec0 + sec1
+            sel = tl.where(sector < sec0, 0, tl.where(sector < sec_w, 1, tl.where(sector < sec_w + sec2, 2, 3)))
+        pv = tl.load(pos + i2 + ne02 * sel).to(tl.float32)
+        th = pv * tl.extra.hip.libdevice.pow(theta_scale, (iw // 2).to(tl.float32))
+    if HAS_FF:
+        th = th / tl.load(ff + iw // 2, mask=rot, other=1.0)
+    cs, sn = _rope_yarn(th, freq_scale, c0, c1, iw, ext_factor, attn_factor)
+    if MODE == 0:
+        a = i0
+        b = i0 + 1
+    else:
+        a = tl.where(rot, n_offs + iw // 2, i0)
+        b = tl.where(rot, a + n_dims // 2, i0 + 1)
+    x0 = tl.load(xb + a, mask=valid, other=0.0)
+    x1 = tl.load(xb + b, mask=valid, other=0.0)
+    o0 = tl.where(rot, x0 * cs - x1 * sn, x0)
+    o1 = tl.where(rot, x0 * sn + x1 * cs, x1)
+    tl.store(yb + a, o0, mask=valid)
+    tl.store(yb + b, o1, mask=valid)
+
+
+# GATED_DELTA_NET, general: n_tokens >= 1 (state tile kept in registers across tokens), scalar gate or KDA
+# (per-row gate g[i]), K snapshot slots (slot s = state s tokens back; only slots < n_tokens written).
+@triton.jit
+def gdn_seq(q, k, v, gate, beta, s_in, out, s_out, H, n_tokens, neqk1, rq3, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+            scale, slot_stride, KS, S: tl.constexpr, BC: tl.constexpr, KDA: tl.constexpr):
+    h = tl.program_id(0)
+    seq = tl.program_id(1)
+    cb = tl.program_id(2)
+    cols = cb * BC + tl.arange(0, BC)
+    i = tl.arange(0, S)
+    iq1 = h % neqk1
+    iq3 = seq // rq3
+    base = (seq * H + h).to(tl.int64) * S * S
+    st = tl.load(s_in + base + cols[:, None] * S + i[None, :])
+    for t in range(0, n_tokens):
+        qk_off = iq3.to(tl.int64) * sq3 + t.to(tl.int64) * sq2 + iq1 * sq1
+        kt = tl.load(k + qk_off + i)
+        qt = tl.load(q + qk_off + i)
+        vv = tl.load(v + seq.to(tl.int64) * sv3 + t.to(tl.int64) * sv2 + h * sv1 + cols)
+        gb = seq.to(tl.int64) * sb3 + t.to(tl.int64) * sb2 + h * sb1
+        b = tl.load(beta + gb)
+        if KDA:
+            gi = tl.exp(tl.load(gate + gb * S + i))  # [S] per row i
+            gs = st * gi[None, :]
+            kv = tl.sum(gs * kt[None, :], axis=1)
+            delta = (vv - kv) * b
+            st = gs + kt[None, :] * delta[:, None]
+        else:
+            g = tl.exp(tl.load(gate + gb))
+            kv = tl.sum(st * kt[None, :], axis=1)
+            delta = (vv - g * kv) * b
+            st = g * st + kt[None, :] * delta[:, None]
+        tl.store(out + ((seq.to(tl.int64) * n_tokens + t) * H + h) * S + cols, tl.sum(st * qt[None, :], axis=1) * scale)
+        slot = n_tokens - 1 - t
+        if slot < KS:
+            tl.store(s_out + slot.to(tl.int64) * slot_stride + base + cols[:, None] * S + i[None, :], st)
+
+
+# =============================================================================================
+# FLASH_ATTN_EXT prefill (n_q > 1): program = (query head h, BM queries). Q f32 -> f16 scaled by
+# scale*log2e; KV tiles of BN tokens, tl.dot for QK^T and PV, online softmax; a [BM, BN] mask tile that is
+# entirely -inf (causal upper triangle, padding) is skipped. Heads fastest in the grid: the G query heads
+# of one KV head run together and share K/V in L2. out[(q * H + h) * D + d] (ggml dst [D, H, n_q]).
+# =============================================================================================
+@triton.jit
+def fa_prefill_f16(q, k, v, mask, out, n_q, n_kv, H, G, q_tok, q_head, k_tok, k_head, v_tok, v_head, m_row, scale_log2,
+                   D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, HAS_MASK: tl.constexpr):
+    LOG2E: tl.constexpr = 1.4426950408889634
+    h = tl.program_id(0)
+    mb = tl.program_id(1)
+    hk = h // G
+    qi = mb * BM + tl.arange(0, BM)
+    qm = qi < n_q
+    d = tl.arange(0, D)
+    qt = tl.load(q + qi.to(tl.int64)[:, None] * q_tok + h.to(tl.int64) * q_head + d[None, :], mask=qm[:, None], other=0.0)
+    qt = (qt * scale_log2).to(tl.float16)
+    m_i = tl.full([BM], -float("inf"), tl.float32)
+    l_i = tl.zeros([BM], tl.float32)
+    acc = tl.zeros([BM, D], tl.float32)
+    tn = tl.arange(0, BN)
+    # pointers advance by increments (no per-iteration 64-bit address recomputation)
+    kp = k + hk.to(tl.int64) * k_head + tn.to(tl.int64)[:, None] * k_tok + d[None, :]
+    vp = v + hk.to(tl.int64) * v_head + tn.to(tl.int64)[:, None] * v_tok + d[None, :]
+    mp = mask + tl.where(qm, qi, 0).to(tl.int64)[:, None] * m_row + tn[None, :]
+    for t0 in range(0, n_kv, BN):
+        t = t0 + tn
+        tm = t < n_kv
+        if HAS_MASK:
+            mt = tl.load(mp, mask=qm[:, None] & tm[None, :], other=float("-inf")).to(tl.float32)
+            live = tl.max(tl.max(mt, axis=1), axis=0) > float("-inf")
+        else:
+            mt = tl.zeros([BM, BN], tl.float32)
+            live = t0 < n_kv
+        if live:
+            kt = tl.load(kp, mask=tm[:, None], other=0.0)
+            sc = tl.dot(qt, tl.trans(kt)) + mt * LOG2E
+            sc = tl.where(tm[None, :], sc, -float("inf"))
+            m_new = tl.maximum(m_i, tl.max(sc, axis=1))
+            m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
+            alpha = tl.exp2(m_i - m_safe)
+            p = tl.exp2(sc - m_safe[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            vt = tl.load(vp, mask=tm[:, None], other=0.0)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), vt)
+            m_i = m_new
+        kp += BN * k_tok
+        vp += BN * v_tok
+        mp += BN
+    o = acc / tl.where(l_i == 0.0, 1.0, l_i)[:, None]
+    tl.store(out + (qi.to(tl.int64)[:, None] * H + h) * D + d[None, :], o, mask=qm[:, None])

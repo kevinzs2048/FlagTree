@@ -50,6 +50,13 @@ GD = {"q": "*fp32", "k": "*fp32", "v": "*fp32", "gate": "*fp32", "beta": "*fp32"
       "sb1": "i32", "sb3": "i32", "scale": "fp32"}
 for Sd in (64, 128):
     specs.append(A.Spec(K.gdn_decode, f"gdn_decode_s{Sd}", GD, dict(S=Sd, BC=32), num_warps=4))
+GS = {"q": "*fp32", "k": "*fp32", "v": "*fp32", "gate": "*fp32", "beta": "*fp32", "s_in": "*fp32", "out": "*fp32",
+      "s_out": "*fp32", "H": "i32", "n_tokens": "i32", "neqk1": "i32", "rq3": "i32", "sq1": "i32", "sq2": "i32", "sq3": "i32",
+      "sv1": "i32", "sv2": "i32", "sv3": "i32", "sb1": "i32", "sb2": "i32", "sb3": "i32", "scale": "fp32",
+      "slot_stride": "i64", "KS": "i32"}
+for Sd in (64, 128):
+    for kda in (0, 1):
+        specs.append(A.Spec(K.gdn_seq, f"gdn_seq_s{Sd}{'_kda' if kda else ''}", GS, dict(S=Sd, BC=32, KDA=bool(kda)), num_warps=4))
 # prefill GEMM, two passes: x -> f16 (IQ4 nibble order), W IQ4_XS -> f16 (once), f16 GEMM
 specs.append(A.Spec(K.x_to_f16_iq4order, "x_to_f16_iq4order", {"x": "*fp32", "xp": "*fp16", "K": "i32:16", "x_row": "i32"},
                     dict(BK=1024), num_warps=4))
@@ -59,6 +66,46 @@ specs.append(A.Spec(K.dequant_iq4_xs_f16_v2, "dequant_iq4_xs_f16",
 specs.append(A.Spec(K.gemm_f16_tn, "gemm_f16_tn_128x64",
                     {"w": "*fp16", "x": "*fp16", "y": "*fp32", "N": "i32", "M": "i32", "K": "i32:16", "y_row": "i32:16"},
                     dict(BN=128, BT=64, BK=64, GROUP=1), num_warps=8, num_stages=2, options=dict(waves_per_eu=1)))
+# FLASH_ATTN_EXT prefill
+FAP = {"q": "*fp32", "k": "*fp16", "v": "*fp16", "mask": "*fp16", "out": "*fp32", "n_q": "i32", "n_kv": "i32", "H": "i32",
+       "G": "i32", "q_tok": "i32:16", "q_head": "i32:16", "k_tok": "i32:16", "k_head": "i32:16", "v_tok": "i32:16",
+       "v_head": "i32:16", "m_row": "i32", "scale_log2": "fp32"}
+for Dh, BM, BN in ((256, 32, 16), (128, 64, 32)):
+    for hm in (0, 1):
+        specs.append(A.Spec(K.fa_prefill_f16, f"fa_prefill_d{Dh}{'_m' if hm else ''}", FAP,
+                            dict(D=Dh, BM=BM, BN=BN, HAS_MASK=bool(hm)), num_warps=4, num_stages=1))
+# SOFT_MAX
+SM = {"x": "*fp32", "mask": "*fp32", "sinks": "*fp32", "y": "*fp32", "ncols": "i32", "ne01": "i32", "ne02": "i32",
+      "ne12": "i32", "ne13": "i32", "sm1": "i32", "sm2": "i32", "sm3": "i32", "scale": "fp32", "max_bias": "fp32",
+      "m0": "fp32", "m1": "fp32", "n_head_log2": "i32"}
+for b in (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384):
+    for mk in ("n", "h", "f"):
+        for sk in (0, 1):
+            sig = dict(SM)
+            if mk == "h":
+                sig["mask"] = "*fp16"
+            specs.append(A.Spec(K.soft_max_f32, f"soft_max_b{b}_{mk}{'_s' if sk else ''}", sig,
+                                dict(BLOCK=b, HAS_MASK=mk != "n", MASK_F16=mk == "h", HAS_SINK=bool(sk)),
+                                num_warps=min(8, max(1, b // 256))))
+# GET_ROWS
+GR = {"src": "*fp32", "ids": "*i32", "dst": "*fp32", "ne00": "i32", "ne10": "i32", "ne11": "i32", "s01": "i32", "s02": "i32",
+      "s03": "i32", "si0": "i32", "si1": "i32", "si2": "i32", "sd1": "i32", "sd2": "i32", "sd3": "i32"}
+specs.append(A.Spec(K.get_rows_f32, "get_rows_f32", GR, dict(BLOCK=1024, F16=False), num_warps=4))
+specs.append(A.Spec(K.get_rows_f32, "get_rows_f16", dict(GR, src="*fp16"), dict(BLOCK=1024, F16=True), num_warps=4))
+specs.append(A.Spec(K.get_rows_q8_0, "get_rows_q8_0", dict(GR, src="*u16"), dict(BLOCK=1024), num_warps=4))
+specs.append(A.Spec(K.get_rows_q4_0, "get_rows_q4_0", dict(GR, src="*u16"), dict(BLOCK=1024), num_warps=4))
+specs.append(A.Spec(K.get_rows_iq4_xs, "get_rows_iq4_xs", dict(GR, src="*i32"), dict(BLOCK=1024, KV_LO=K.KV_LO, KV_HI=K.KV_HI),
+                    num_warps=4))
+# ROPE
+RO = {"x": "*fp32", "pos": "*i32", "ff": "*fp32", "y": "*fp32", "ne00": "i32", "ne01": "i32", "ne02": "i32", "s01": "i32",
+      "s02": "i32", "s03": "i32", "s1": "i32", "s2": "i32", "s3": "i32", "n_dims": "i32", "n_offs": "i32",
+      "freq_scale": "fp32", "ext_factor": "fp32", "attn_factor": "fp32", "c0": "fp32", "c1": "fp32", "theta_scale": "fp32",
+      "sec0": "i32", "sec1": "i32", "sec2": "i32", "sec3": "i32"}
+for mode in (0, 2, 8, 40):
+    for hf in (0, 1):
+        for P in (32, 64, 128, 256):
+            specs.append(A.Spec(K.rope_f32, f"rope_m{mode}_p{P}{'_ff' if hf else ''}", RO, dict(MODE=mode, HAS_FF=bool(hf), P=P),
+                                num_warps=max(1, P // 64)))
 R = {"x": "*fp32", "wt": "*fp32", "y": "*fp32", "ncols": "i32", "nrows": "i32", "sx_row": "i32", "sy_row": "i32",
      "sw_row": "i32", "w_rows": "i32", "eps": "fp32"}
 for b in (128, 256, 512, 1024, 2048, 4096, 8192):
