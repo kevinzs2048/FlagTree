@@ -73,6 +73,12 @@ def _host_library(path: str | None):
                                             ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_double))
         host.fmh_set_host_access.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
         host.fmh_import.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t)
+        if hasattr(host, "fmh_launch_chain_reply"):
+            host.fmh_launch_chain_reply.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_uint),
+                                                    ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                                                    ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_int),
+                                                    ctypes.POINTER(ctypes.c_ulonglong), ctypes.POINTER(ctypes.c_double),
+                                                    ctypes.c_char_p, ctypes.c_int)
         if hasattr(host, "fmh_launch_chain"):  # host libraries with chained launches
             host.fmh_launch_chain.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_uint),
                                               ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
@@ -160,6 +166,23 @@ class HexagonSession:
         if status:
             raise RuntimeContractError(f"Hexagon launch failed with transport status {status}.")
         return entry.value, int(dsp_us.value), float(host_us.value)
+
+    def launch_chain_reply(self, segments, reply_bytes: int) -> tuple[int, int, float, bytes]:
+        """launch_chain returning the whole reply (reply_bytes long, e.g. 16 + a kernel profile table)."""
+        segments = list(segments)
+        flat = [argument for arguments, _ in segments for argument in arguments]
+        programs = (ctypes.c_uint * len(segments))(*(int(word) for _, word in segments))
+        counts = (ctypes.c_int * len(segments))(*(len(arguments) for arguments, _ in segments))
+        fds = (ctypes.c_int * len(flat))(*(-1 if buffer is None else buffer.fd for buffer, _ in flat))
+        offsets = (ctypes.c_ulonglong * len(flat))(*(int(offset) for _, offset in flat))
+        entry, dsp_us, host_us = ctypes.c_int(-1), ctypes.c_ulonglong(0), ctypes.c_double(0)
+        reply = ctypes.create_string_buffer(reply_bytes)
+        status = self._host.fmh_launch_chain_reply(self.index, len(segments), programs, counts, fds, offsets,
+                                                   ctypes.byref(entry), ctypes.byref(dsp_us), ctypes.byref(host_us),
+                                                   reply, reply_bytes)
+        if status:
+            raise RuntimeContractError(f"Hexagon chained launch failed with transport status {status}.")
+        return entry.value, int(dsp_us.value), float(host_us.value), reply.raw
 
     def launch_chain(self, segments) -> tuple[int, int, float]:
         """Run several programs of a multi-program library in one call: ``segments``

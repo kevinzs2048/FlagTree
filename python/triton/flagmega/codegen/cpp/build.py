@@ -251,6 +251,13 @@ int ftt_hexagon_launch_flags = 0;
 int main(int argc, char **argv) {{ (void)argc; (void)argv; return 0; }}
 static int ftt_dispatch_one(const unsigned char *in, int in_len, unsigned char *out, int out_len,
                             unsigned long long *us);
+// Kernel profiling builds (FTT_KERNEL_PROFILE) define this table; a reply longer than 16 bytes carries it.
+__attribute__((weak)) unsigned long long ftt_kernel_profile[1024];
+static void ftt_profile_reply(unsigned char *out, int out_len) {{
+    if (out_len < 16 + int(sizeof(ftt_kernel_profile))) return;
+    memcpy(out + 16, ftt_kernel_profile, sizeof(ftt_kernel_profile));
+    memset(ftt_kernel_profile, 0, sizeof(ftt_kernel_profile));
+}}
 // A chained request runs several programs of this library in one call, in order: u32 magic 0xC4A1C4A1, u32
 // segments, then per segment u32 program word, u32 argument count and its argument descriptors. The reply is
 // the first failing segment's (or the last one's) with the summed entry microseconds.
@@ -284,6 +291,7 @@ int hexagon_forward_buffers(const unsigned char *in, int in_len, unsigned char *
     }}
     memcpy(out + 8, &total, 8);
     *us = total;
+    ftt_profile_reply(out, out_len);
     return 0;
 }}
 static int ftt_dispatch_one(const unsigned char *in, int in_len, unsigned char *out, int out_len,

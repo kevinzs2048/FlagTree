@@ -289,12 +289,26 @@ int fmh_launch_program(int index, unsigned program, int count, const int *fds, c
  * arguments, taken in order from fds/offsets. One cache sync of the host
  * buffers around the whole chain; the reply is the first failing segment's
  * or the last one's, with the summed entry microseconds. */
+int fmh_launch_chain_reply(int index, int segments, const unsigned *programs, const int *counts, const int *fds,
+                           const unsigned long long *offsets, int *entry_status, unsigned long long *dsp_us,
+                           double *host_us, unsigned char *reply_out, int reply_len);
 int fmh_launch_chain(int index, int segments, const unsigned *programs, const int *counts, const int *fds,
                      const unsigned long long *offsets, int *entry_status, unsigned long long *dsp_us,
                      double *host_us) {
+    return fmh_launch_chain_reply(index, segments, programs, counts, fds, offsets, entry_status, dsp_us, host_us,
+                                  NULL, 0);
+}
+
+/* fmh_launch_chain with the whole reply (status, entry microseconds, then what the library appends, e.g. a
+ * kernel profile) copied to reply_out when reply_len > 16. */
+int fmh_launch_chain_reply(int index, int segments, const unsigned *programs, const int *counts, const int *fds,
+                           const unsigned long long *offsets, int *entry_status, unsigned long long *dsp_us,
+                           double *host_us, unsigned char *reply_out, int reply_len) {
     fmh_session *s = session_at(index);
-    if (!s || segments <= 0 || segments > 16) return -1;
-    unsigned char request[8 + 16 * (8 + FMH_MAX_ARGUMENTS * 16)], reply[16];
+    if (!s || segments <= 0 || segments > 16 || reply_len > 16384) return -1;
+    unsigned char request[8 + 16 * (8 + FMH_MAX_ARGUMENTS * 16)], reply_buf[16384];
+    unsigned char *reply = reply_buf;
+    const int reply_size = reply_len > 16 ? reply_len : 16;
     uint32_t magic = 0xC4A1C4A1u, n = (uint32_t)segments;
     memcpy(request, &magic, 4);
     memcpy(request + 4, &n, 4);
@@ -321,8 +335,9 @@ int fmh_launch_chain(int index, int segments, const unsigned *programs, const in
     uint64 kernel_us = 0, a = 0, b = 0, c = 0;
     unsigned int x = 0, y = 0;
     int entry = -1;
-    int rc = hexagon_buffer_runner_invoke_buffers(s->handle, request, at, reply, sizeof(reply),
+    int rc = hexagon_buffer_runner_invoke_buffers(s->handle, request, at, reply, reply_size,
                                                   &kernel_us, &entry, &x, &y, &a, &b, &c);
+    if (reply_out && reply_len > 16) memcpy(reply_out, reply, (size_t)reply_len);
     double t1 = now_us();
     for (int i = 0; i < s->buffer_count; ++i)
         if (s->buffers[i].host) sync_buffer(s->buffers[i].fd, 0);

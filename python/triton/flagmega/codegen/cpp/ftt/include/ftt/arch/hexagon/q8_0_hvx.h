@@ -219,6 +219,7 @@ struct alignas(128) udma_ring {
 inline udma_ring g_udma_rings[pool_parts];
 
 inline udma_descriptor *udma_push(udma_ring &ring, const void *source, void *target, unsigned bytes) {
+    if (bytes > 0xffff) __builtin_trap();  // row_size is 16 bits: a 64 KiB transfer would move nothing
     if (!ring.tail) ring.tail = &ring.descriptors[udma_ring_size - 1];
     udma_descriptor *descriptor = &ring.descriptors[ring.next++ % udma_ring_size];
     memset(descriptor, 0, sizeof(*descriptor));

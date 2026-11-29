@@ -150,8 +150,8 @@ class Qwen35DenseImporter:
         self.revision = revision
         c = self.config
         self.layers = tuple(range(c.num_hidden_layers)) if layers is None else tuple(layers)
-        # A suffix part may hold no decoder layer (the final norm and the head alone).
-        if (not self.layers and part != "suffix") or len(set(self.layers)) != len(self.layers) or any(
+        # A prefix or suffix part may hold no decoder layer (the embedding alone; the final norm and the head).
+        if (not self.layers and part not in ("prefix", "suffix")) or len(set(self.layers)) != len(self.layers) or any(
                 type(i) is not int or not 0 <= i < c.num_hidden_layers for i in self.layers):
             raise ImporterError('Dense Qwen3.5 requested layer indices are invalid.')
         prefixes = [p for p in ('model.language_model.', 'model.') if p + 'embed_tokens.weight' in self.checkpoint.keys]
