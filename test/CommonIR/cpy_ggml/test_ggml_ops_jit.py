@@ -372,3 +372,23 @@ def test_fa_v2_masked(n_kv, valid, target):
     kd, vd = kc.double()[:valid], vc.double()[:valid]
     ref = torch.stack([torch.softmax(kd[:, h // G] @ q[h].double() / D**0.5, 0) @ vd[:, h // G] for h in range(H)])
     assert (out.double() - ref).abs().max().item() < 2e-3
+
+
+@pytest.mark.parametrize("N,Kdim,M", [(16, 256, 1), (64, 512, 17), (130, 1024, 64), (512, 5120, 128), (300, 2048, 200)])
+@pytest.mark.parametrize("BN,BT,GROUP", [(16, 16, 1), (64, 64, 8), (128, 64, 4)])
+def test_gemm_iq4_xs_v4(N, Kdim, M, BN, BT, GROUP):
+    qt = QT.IQ4_XS
+    X = torch.randn(M, Kdim, device="cuda")
+    Xp = torch.empty(M, Kdim, device="cuda", dtype=torch.float16)
+    K.x_to_f16_iq4order[(triton_cdiv(Kdim, 1024), M)](X, Xp, Kdim, Kdim, BK=1024, num_warps=4)
+    raw = rand_q(qt, N, Kdim, seed=N + M + 11)
+    wf = dequantize(raw, qt).astype(np.float64).reshape(N, Kdim)
+    Xd = X.half().double().cpu().numpy()
+    ref = Xd @ wf.T
+    Y = torch.full((M, N), float("nan"), device="cuda")
+    grid = (triton_cdiv(N, BN) * triton_cdiv(M, BT), )
+    K.gemm_iq4_xs_v4[grid](torch.from_numpy(raw).cuda().view(torch.int32), Xp, Y, Kdim // 256, N, M, raw.shape[1] // 4, N,
+                           BN=BN, BT=BT, GROUP=GROUP, T0=K.KVW[0], T1=K.KVW[1], T2=K.KVW[2], T3=K.KVW[3], num_warps=4,
+                           num_stages=1 if BN * BT >= 8192 else 2)
+    err = (np.abs(Y.cpu().double().numpy() - ref) / (np.abs(Xd) @ np.abs(wf).T + 1e-30)).max()
+    assert err < 2e-3, err

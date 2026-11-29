@@ -105,3 +105,18 @@ through ggml, op_bench, same binary: Q4_0 98.0-98.9% (f32 v1 was 85-90%), Q8_0 9
 - fix: load the mask row of a tile first, skip K/V loads and math when the whole tile is -inf
   -> in model CPY split 6.28 + combine 2.08 us (1.27x faster than ggml); op_bench 256: 102.4%, 2048: 117.9%, 32K: 103.6%
 - whole-model device time (32 tok profile): ggml 2196.4 ms, CPY gemv+rms 2203.5, CPY gemv+rms+fa+gdn 2196.2
+
+## CORRECTION: prefill GEMM -- the "compiler ceiling" attribution was wrong
+- plain Triton f16 GEMM written properly (incremental pointers, 408 configs: grouped grid, BK, stages,
+  waves_per_eu): 30.4 TFLOPS = 93% of hipBLAS (32.6). The earlier 16.1 TFLOPS / 49% came from my naive kernel
+  recomputing int64 addresses every iteration (same 128x64x64 tile: 10.7 TFLOPS).
+- CPY IQ4_XS GEMM v4 (fused, incremental pointers, X pre-permuted into IQ4 nibble order so the W tile needs no
+  permute, grouped grid): 15.7 TOPS (v3 was 9.6) = 65% of ggml mmq; limit: W re-dequantized per token tile
+- CPY two-pass (dequant IQ4_XS -> f16 once, 183 GB/s after tuning; + f16 GEMM 128x64x64): bit-identical to v4
+  op_bench through ggml, same binary: M=512 80%; M=2048 121% (12130 vs 14704 us) and 106% (14651 vs 15486 us)
+- llama.cpp prefill, GGML_CPY_OPS=gemm (M >= 1024, f16 W copy < 2 GiB, else ggml):
+  ggml best (ub 512) pp2048 421.7/414.8, pp4096 403.2/400.3; ggml ub 2048 396.6/395.0, 397.2/395.5
+  CPY ub 2048 pp2048 445.9/446.1 (+6-8%), pp4096 444.3/442.8 (+10-11%); 2958 GEMM nodes on CPY, 0 fallback
+- prefill KLD (ub 1024, 4 x 1024 tok, base ggml -fa on): ggml -fa off (floor) 0.002241; CPY gemm 0.001717;
+  PPL 3.4156 vs 3.4119 (+-0.28); ggml ub512 vs ub1024 = 0 (exact integer mmq, not a perturbation floor)
+- test-backend-ops MUL_MAT 2444/2444 with GGML_CPY_GEMM_MIN_M=2 (17 cases on CPY gemm)

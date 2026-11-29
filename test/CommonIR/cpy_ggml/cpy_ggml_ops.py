@@ -731,3 +731,154 @@ def gdn_decode(q, k, v, gate, beta, s_in, out, s_out, H, neqk1, rq3, sq1, sq3, s
     st = g * st + kt[None, :] * delta[:, None]
     tl.store(out + (seq * H + h).to(tl.int64) * S + cols, tl.sum(st * qt[None, :], axis=1) * scale)
     tl.store(s_out + base + cols[:, None] * S + i[None, :], st)
+
+
+# ---------------------------------------------------------------------------------------------
+# Prefill GEMM v4. Lessons from the plain f16 GEMM ceiling (30.4 TFLOPS = 93% of hipBLAS when written
+# right, 10.7 when the addresses were recomputed with int64 multiplies every iteration):
+#  * pointers advance by increments (W += 34 words, X += 256 per block), grouped 1-D grid;
+#  * X is converted to f16 once and stored in the IQ4 nibble order (pair (lo_i, hi_i) of a sub-block
+#    adjacent), so the dequantized W tile is join(lo, hi) -> reshape, no permute, and X loads stay
+#    contiguous; the dot over the permuted K axis gives the same result.
+# ---------------------------------------------------------------------------------------------
+@triton.jit
+def x_to_f16_iq4order(x, xp, K, x_row, BK: tl.constexpr):
+    """x f32 [M, x_row] -> xp f16 [M, K]: within every 32 values, position 2i + c holds element 16c + i."""
+    r = tl.program_id(1)
+    p = tl.program_id(0) * BK + tl.arange(0, BK)
+    src = (p // 32) * 32 + (p % 2) * 16 + (p % 32) // 2
+    v = tl.load(x + r.to(tl.int64) * x_row + src, mask=p < K, other=0.0)
+    tl.store(xp + r.to(tl.int64) * K + p, v.to(tl.float16), mask=p < K)
+
+
+@triton.jit
+def gemm_iq4_xs_v4(w, xp, y, nblk, N, M, row_u32, y_row, BN: tl.constexpr, BT: tl.constexpr, GROUP: tl.constexpr,
+                   T0: tl.constexpr, T1: tl.constexpr, T2: tl.constexpr, T3: tl.constexpr):
+    pid = tl.program_id(0)
+    nn = tl.cdiv(N, BN)
+    nt = tl.cdiv(M, BT)
+    per = GROUP * nt
+    first = (pid // per) * GROUP
+    gs = tl.minimum(nn - first, GROUP)
+    pn = first + (pid % per) % gs
+    pt = (pid % per) // gs
+    rows = pn * BN + tl.arange(0, BN)
+    rm = rows < N
+    rows_c = tl.where(rm, rows, 0)  # clamp instead of masking the loads (cheaper addressing)
+    toks = pt * BT + tl.arange(0, BT)
+    tm = toks < M
+    toks_c = tl.where(tm, toks, 0)
+    wi = tl.arange(0, 32)
+    ib = wi // 4
+    kk = tl.arange(0, 256)
+    wq = w + rows_c.to(tl.int64)[:, None] * row_u32 + 2 + wi[None, :]  # qs words of block 0
+    wh = w + rows_c.to(tl.int64) * row_u32  # header words of block 0
+    xq = xp + toks_c.to(tl.int64)[None, :] * (nblk * 256) + kk[:, None]
+    sh_lo = ((ib // 2) * 8 + (ib % 2) * 4).to(tl.uint32)
+    sh_hi = (2 * ib).to(tl.uint32)
+    acc = tl.zeros([BN, BT], tl.float32)
+    for blk in range(0, nblk):
+        q = tl.load(wq).to(tl.uint32)  # [BN, 32]
+        h0 = tl.load(wh)
+        h1 = tl.load(wh + 1).to(tl.uint32)
+        xt = tl.load(xq)  # [256, BT] f16
+        d = _f16bits_to_f32(h0 & 0xFFFF)
+        sh = (h0 >> 16).to(tl.uint32)
+        ls = (((h1[:, None] >> sh_lo[None, :]) & 0xF) | (((sh[:, None] >> sh_hi[None, :]) & 3) << 4)).to(tl.int32) - 32
+        dl = (d[:, None] * ls.to(tl.float32)).to(tl.float16)  # [BN, 32]
+        ve, vo = _lut16(q, T0, T1, T2, T3)
+        lo = tl.reshape(_bytes4(ve).to(tl.float16), [BN, 32, 4]) * dl[:, :, None]
+        hi = tl.reshape(_bytes4(vo).to(tl.float16), [BN, 32, 4]) * dl[:, :, None]
+        wt = tl.reshape(tl.join(tl.reshape(lo, [BN, 128]), tl.reshape(hi, [BN, 128])), [BN, 256])
+        acc = tl.dot(wt, xt, acc)
+        wq += 34
+        wh += 34
+        xq += 256
+    tl.store(y + toks.to(tl.int64)[None, :] * y_row + rows[:, None], acc, mask=rm[:, None] & tm[None, :])
+
+
+@triton.jit
+def dequant_iq4_xs_f16(w, out, nblk, N, row_u32, BN: tl.constexpr, T0: tl.constexpr, T1: tl.constexpr,
+                       T2: tl.constexpr, T3: tl.constexpr):
+    """IQ4_XS rows -> f16 [N, K] in the IQ4 nibble order of x_to_f16_iq4order (dequant once, then a plain GEMM)."""
+    rows = tl.program_id(0) * BN + tl.arange(0, BN)
+    blk = tl.program_id(1)
+    rm = rows < N
+    wi = tl.arange(0, 32)
+    ib = wi // 4
+    base = rows.to(tl.int64) * row_u32 + blk * 34
+    q = tl.load(w + base[:, None] + 2 + wi[None, :], mask=rm[:, None], other=0).to(tl.uint32)
+    h0 = tl.load(w + base, mask=rm, other=0)
+    h1 = tl.load(w + base + 1, mask=rm, other=0).to(tl.uint32)
+    d = _f16bits_to_f32(h0 & 0xFFFF)
+    sh = (h0 >> 16).to(tl.uint32)
+    ls = (((h1[:, None] >> ((ib // 2) * 8 + (ib % 2) * 4)[None, :].to(tl.uint32)) & 0xF) |
+          (((sh[:, None] >> (2 * ib)[None, :].to(tl.uint32)) & 3) << 4)).to(tl.int32) - 32
+    dl = (d[:, None] * ls.to(tl.float32)).to(tl.float16)
+    ve, vo = _lut16(q, T0, T1, T2, T3)
+    lo = tl.reshape(_bytes4(ve).to(tl.float16), [BN, 32, 4]) * dl[:, :, None]
+    hi = tl.reshape(_bytes4(vo).to(tl.float16), [BN, 32, 4]) * dl[:, :, None]
+    wt = tl.reshape(tl.join(tl.reshape(lo, [BN, 128]), tl.reshape(hi, [BN, 128])), [BN, 256])
+    kk = tl.arange(0, 256)
+    tl.store(out + rows.to(tl.int64)[:, None] * (nblk * 256) + blk * 256 + kk[None, :], wt, mask=rm[:, None])
+
+
+@triton.jit
+def gemm_f16_tn(w, x, y, N, M, K, y_row, BN: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr, GROUP: tl.constexpr):
+    """Y[t, n] = sum_k W[n, k] X[t, k] (both f16, K contiguous), incremental pointers, grouped grid."""
+    pid = tl.program_id(0)
+    nn = tl.cdiv(N, BN)
+    nt = tl.cdiv(M, BT)
+    per = GROUP * nt
+    first = (pid // per) * GROUP
+    gs = tl.minimum(nn - first, GROUP)
+    pn = first + (pid % per) % gs
+    pt = (pid % per) // gs
+    rows = pn * BN + tl.arange(0, BN)
+    toks = pt * BT + tl.arange(0, BT)
+    rows_c = tl.where(rows < N, rows, 0)
+    toks_c = tl.where(toks < M, toks, 0)
+    kk = tl.arange(0, BK)
+    wp = w + rows_c.to(tl.int64)[:, None] * K + kk[None, :]
+    xp = x + toks_c.to(tl.int64)[None, :] * K + kk[:, None]
+    acc = tl.zeros([BN, BT], tl.float32)
+    for k0 in range(0, K, BK):
+        acc = tl.dot(tl.load(wp), tl.load(xp), acc)
+        wp += BK
+        xp += BK
+    tl.store(y + toks.to(tl.int64)[None, :] * y_row + rows[:, None], acc, mask=(rows < N)[:, None] & (toks < M)[None, :])
+
+
+@triton.jit
+def dequant_iq4_xs_f16_v2(w, out, nblk, N, row_u32, BN: tl.constexpr, NB: tl.constexpr, T0: tl.constexpr,
+                          T1: tl.constexpr, T2: tl.constexpr, T3: tl.constexpr):
+    """as dequant_iq4_xs_f16, NB blocks per program, incremental pointers (pure streaming kernel)."""
+    rows = tl.program_id(0) * BN + tl.arange(0, BN)
+    rm = rows < N
+    rows_c = tl.where(rm, rows, 0)
+    b0 = tl.program_id(1) * NB
+    wi = tl.arange(0, 32)
+    ib = wi // 4
+    kk = tl.arange(0, 256)
+    sh_lo = ((ib // 2) * 8 + (ib % 2) * 4).to(tl.uint32)
+    sh_hi = (2 * ib).to(tl.uint32)
+    wq = w + rows_c.to(tl.int64)[:, None] * row_u32 + b0 * 34 + 2 + wi[None, :]
+    wh = w + rows_c.to(tl.int64) * row_u32 + b0 * 34
+    op = out + rows_c.to(tl.int64)[:, None] * (nblk * 256) + b0 * 256 + kk[None, :]
+    for j in range(0, NB):
+        if b0 + j < nblk:
+            q = tl.load(wq).to(tl.uint32)
+            h0 = tl.load(wh)
+            h1 = tl.load(wh + 1).to(tl.uint32)
+            d = _f16bits_to_f32(h0 & 0xFFFF)
+            sh = (h0 >> 16).to(tl.uint32)
+            ls = (((h1[:, None] >> sh_lo[None, :]) & 0xF) | (((sh[:, None] >> sh_hi[None, :]) & 3) << 4)).to(tl.int32) - 32
+            dl = (d[:, None] * ls.to(tl.float32)).to(tl.float16)
+            ve, vo = _lut16(q, T0, T1, T2, T3)
+            lo = tl.reshape(_bytes4(ve).to(tl.float16), [BN, 32, 4]) * dl[:, :, None]
+            hi = tl.reshape(_bytes4(vo).to(tl.float16), [BN, 32, 4]) * dl[:, :, None]
+            wt = tl.reshape(tl.join(tl.reshape(lo, [BN, 128]), tl.reshape(hi, [BN, 128])), [BN, 256])
+            tl.store(op, wt, mask=rm[:, None])
+        wq += 34
+        wh += 34
+        op += 256

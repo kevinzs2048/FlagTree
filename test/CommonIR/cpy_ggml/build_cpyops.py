@@ -50,6 +50,15 @@ GD = {"q": "*fp32", "k": "*fp32", "v": "*fp32", "gate": "*fp32", "beta": "*fp32"
       "sb1": "i32", "sb3": "i32", "scale": "fp32"}
 for Sd in (64, 128):
     specs.append(A.Spec(K.gdn_decode, f"gdn_decode_s{Sd}", GD, dict(S=Sd, BC=32), num_warps=4))
+# prefill GEMM, two passes: x -> f16 (IQ4 nibble order), W IQ4_XS -> f16 (once), f16 GEMM
+specs.append(A.Spec(K.x_to_f16_iq4order, "x_to_f16_iq4order", {"x": "*fp32", "xp": "*fp16", "K": "i32:16", "x_row": "i32"},
+                    dict(BK=1024), num_warps=4))
+specs.append(A.Spec(K.dequant_iq4_xs_f16_v2, "dequant_iq4_xs_f16",
+                    {"w": "*i32", "out": "*fp16", "nblk": "i32", "N": "i32", "row_u32": "i32"},
+                    dict(BN=8, NB=20, **TT), num_warps=8))
+specs.append(A.Spec(K.gemm_f16_tn, "gemm_f16_tn_128x64",
+                    {"w": "*fp16", "x": "*fp16", "y": "*fp32", "N": "i32", "M": "i32", "K": "i32:16", "y_row": "i32:16"},
+                    dict(BN=128, BT=64, BK=64, GROUP=1), num_warps=8, num_stages=2, options=dict(waves_per_eu=1)))
 R = {"x": "*fp32", "wt": "*fp32", "y": "*fp32", "ncols": "i32", "nrows": "i32", "sx_row": "i32", "sy_row": "i32",
      "sw_row": "i32", "w_rows": "i32", "eps": "fp32"}
 for b in (128, 256, 512, 1024, 2048, 4096, 8192):

@@ -1,7 +1,7 @@
 From db80b491847bbe7b7544f58c7765ce1ac5127337 Mon Sep 17 00:00:00 2001
 From: kevin <kevinzs2060@gmail.com>
 Date: Sun, 29 Nov 2026 02:23:32 +0900
-Subject: [PATCH 1/3] ggml-hip: opt-in CPY operators (AOT-compiled Triton DSL
+Subject: [PATCH 1/4] ggml-hip: opt-in CPY operators (AOT-compiled Triton DSL
  kernels) for decode GEMV and RMS norm
 
 GGML_CPY_OPS=gemv,rms_norm (or all) routes, when shapes/alignment allow:
@@ -467,7 +467,7 @@ index b54abbea8..80713c3c0 100644
 From 59edeededf0c3576f79ae511ad91a7d5fa594c61 Mon Sep 17 00:00:00 2001
 From: kevin <kevinzs2060@gmail.com>
 Date: Sun, 29 Nov 2026 03:19:53 +0900
-Subject: [PATCH 2/3] ggml-hip CPY ops: int8 GEMV for all formats, MUL_MAT+ADD
+Subject: [PATCH 2/4] ggml-hip CPY ops: int8 GEMV for all formats, MUL_MAT+ADD
  fusion, decode FLASH_ATTN_EXT
 
 - IQ4_XS / Q4_0 / Q8_0 GEMV on the int8 path (x quantized like q8_1, dot4) by default;
@@ -633,7 +633,7 @@ index 0b84655e7..d2c126aba 100644
 From 29a3dcc733ae7bbef1aacb362fadbe7cfa371b09 Mon Sep 17 00:00:00 2001
 From: kevin <kevinzs2060@gmail.com>
 Date: Sun, 29 Nov 2026 04:00:52 +0900
-Subject: [PATCH 3/3] ggml-hip CPY ops: GATED_DELTA_NET decode, FA skips fully
+Subject: [PATCH 3/4] ggml-hip CPY ops: GATED_DELTA_NET decode, FA skips fully
  masked KV tiles
 
 - GGML_CPY_OPS=gdn: one-token scalar-gate GATED_DELTA_NET (S 64/128, K == 1), hooked at the
@@ -774,6 +774,103 @@ index b58257067..32a6c18f5 100644
      ggml_tensor * src_q     = dst->src[0];
      ggml_tensor * src_k     = dst->src[1];
      ggml_tensor * src_v     = dst->src[2];
+-- 
+2.53.0
+
+
+From 13840a77b8c83f3d163254b3c1452dc92cb52f6d Mon Sep 17 00:00:00 2001
+From: kevin <kevinzs2060@gmail.com>
+Date: Sun, 29 Nov 2026 15:30:06 +0900
+Subject: [PATCH 4/4] ggml-hip CPY ops: prefill GEMM for IQ4_XS
+ (GGML_CPY_OPS=gemm)
+
+M >= GGML_CPY_GEMM_MIN_M tokens (default 1024): x -> f16 in IQ4 nibble order, W dequantized to f16 once
+(pool), f16 GEMM (incremental pointers, 128x64x64). The f16 W copy must stay below 2 GiB, else ggml mmq.
+pp2048 +6-8%, pp4096 +10-11% vs the best ggml ubatch on gfx1151 (qwen35 27B IQ4_XS).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ggml/src/ggml-cuda/cpy-ops.cu | 38 ++++++++++++++++++++++++++++++++---
+ 1 file changed, 35 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/cpy-ops.cu b/ggml/src/ggml-cuda/cpy-ops.cu
+index 06b557b1a..f7a1828d9 100644
+--- a/ggml/src/ggml-cuda/cpy-ops.cu
++++ b/ggml/src/ggml-cuda/cpy-ops.cu
+@@ -10,7 +10,7 @@
+ #ifdef GGML_HIP_CPY_OPS
+ #include "cpyops.h"
+ 
+-enum : unsigned { CPY_GEMV = 1u << 0, CPY_RMS = 1u << 1, CPY_FA = 1u << 2, CPY_GDN = 1u << 3 };
++enum : unsigned { CPY_GEMV = 1u << 0, CPY_RMS = 1u << 1, CPY_FA = 1u << 2, CPY_GDN = 1u << 3, CPY_GEMM = 1u << 4 };
+ 
+ static unsigned cpy_mask() {
+     static const unsigned m = [] {
+@@ -23,6 +23,7 @@ static unsigned cpy_mask() {
+         if (s.find(",rms_norm,") != std::string::npos) r |= CPY_RMS;
+         if (s.find(",fa,") != std::string::npos) r |= CPY_FA;
+         if (s.find(",gdn,") != std::string::npos) r |= CPY_GDN;
++        if (s.find(",gemm,") != std::string::npos) r |= CPY_GEMM;
+         return r;
+     }();
+     return m;
+@@ -30,9 +31,9 @@ static unsigned cpy_mask() {
+ 
+ // GGML_CPY_OPS_STATS=1: count CPY launches and fallbacks to ggml, printed at exit
+ enum { ST_GEMV_IQ4, ST_GEMV_Q4_0, ST_GEMV_Q8_0, ST_GEMV_FALLBACK, ST_RMS, ST_RMS_MUL, ST_RMS_FALLBACK, ST_GLU,
+-       ST_GLU_FALLBACK, ST_ADD, ST_ADD_FALLBACK, ST_FA, ST_FA_FALLBACK, ST_GDN, ST_GDN_FALLBACK, ST_N };
++       ST_GLU_FALLBACK, ST_ADD, ST_ADD_FALLBACK, ST_FA, ST_FA_FALLBACK, ST_GDN, ST_GDN_FALLBACK, ST_GEMM, ST_GEMM_FALLBACK, ST_N };
+ static const char * st_name[ST_N] = {"gemv_iq4_xs", "gemv_q4_0", "gemv_q8_0", "mul_mat->ggml", "rms_norm", "rms_norm*mul",
+-                                     "rms_norm->ggml", "gemv_glu", "gemv_glu->ggml", "gemv_add", "gemv_add->ggml", "fa", "fa->ggml", "gdn", "gdn->ggml"};
++                                     "rms_norm->ggml", "gemv_glu", "gemv_glu->ggml", "gemv_add", "gemv_add->ggml", "fa", "fa->ggml", "gdn", "gdn->ggml", "gemm", "gemm->ggml"};
+ static std::atomic<long> st[ST_N];
+ static void st_dump() {
+     fprintf(stderr, "CPY ops stats:");
+@@ -74,6 +75,32 @@ struct cpy_qx {
+     }
+ };
+ 
++// prefill MUL_MAT, IQ4_XS weights, M >= GGML_CPY_GEMM_MIN_M tokens (default 1024): dequantize W to f16 once
++// (pool), x to f16 in IQ4 nibble order, f16 GEMM. The f16 copy of W must stay below 2 GiB (buffer-op contract).
++static bool cpy_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    static const int64_t min_m = getenv("GGML_CPY_GEMM_MIN_M") ? atoll(getenv("GGML_CPY_GEMM_MIN_M")) : 1024;
++    const ggml_tensor * w = dst->src[0];
++    const ggml_tensor * x = dst->src[1];
++    if (w->type != GGML_TYPE_IQ4_XS || x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
++    const int64_t K = w->ne[0], N = w->ne[1], M = x->ne[1];
++    if (M < min_m || M < 2 || x->ne[2] != 1 || x->ne[3] != 1 || w->ne[2] != 1 || w->ne[3] != 1) return false;
++    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(dst) || w->nb[0] != ggml_type_size(w->type)) return false;
++    if (K % 256 || N % 16 || w->nb[1] % 4 || (size_t) N * K * 2 >= (size_t(1) << 31) || (size_t) M * K * 2 >= (size_t(1) << 31)) return false;
++    if (!ok_ptr(w->data) || !ok_ptr(x->data) || !ok_ptr(dst->data) || !ok_size(w) || !ok_size(x) || !ok_size(dst)) return false;
++    if (N >= INT32_MAX || M >= INT32_MAX) return false;
++    hipStream_t s = ctx.stream();
++    ggml_cuda_pool_alloc<char> wf(ctx.pool(), (size_t) N * K * 2);
++    ggml_cuda_pool_alloc<char> xf(ctx.pool(), (size_t) M * K * 2);
++    const int nblk = (int) (K / 256);
++    CUDA_CHECK(cpyops_x_to_f16_iq4order(s, (unsigned) ((K + 1023) / 1024), (unsigned) M, 1, x->data, xf.get(), (int) K,
++                                        (int) (x->nb[1] / 4)));
++    CUDA_CHECK(cpyops_dequant_iq4_xs_f16(s, (unsigned) ((N + 7) / 8), (unsigned) ((nblk + 19) / 20), 1, w->data, wf.get(), nblk,
++                                         (int) N, (int) (w->nb[1] / 4)));
++    CUDA_CHECK(cpyops_gemm_f16_tn_128x64(s, (unsigned) (((N + 127) / 128) * ((M + 63) / 64)), 1, 1, wf.get(), xf.get(), dst->data,
++                                         (int) N, (int) M, (int) K, (int) (dst->nb[1] / 4)));
++    return true;
++}
++
+ static bool cpy_gemv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * w = dst->src[0];
+     const ggml_tensor * x = dst->src[1];
+@@ -340,6 +367,11 @@ bool ggml_cuda_cpy_ops_forward(ggml_backend_cuda_context & ctx, ggml_tensor * ds
+     if (m == 0) return false;
+     switch (dst->op) {
+         case GGML_OP_MUL_MAT: {
++            if ((m & CPY_GEMM) && dst->src[1]->ne[1] > 1) {
++                const bool ok = cpy_gemm(ctx, dst);
++                if (dst->src[0]->type == GGML_TYPE_IQ4_XS) st[ok ? ST_GEMM : ST_GEMM_FALLBACK]++;
++                if (ok) return true;
++            }
+             if (!(m & CPY_GEMV)) return false;
+             const ggml_type t = dst->src[0]->type;
+             const bool cand = t == GGML_TYPE_IQ4_XS || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0;
 -- 
 2.53.0
 
