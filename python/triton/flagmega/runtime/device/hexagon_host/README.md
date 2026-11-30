@@ -9,15 +9,17 @@ each, allocates dmabuf buffers from `/dev/dma_heap/system` (a single buffer
 may exceed 2 GB), maps them with `fastrpc_mmap(FASTRPC_MAP_FD)` and launches
 the library's `hexagon_forward_buffers` entry with (fd, offset) arguments.
 
-It is built against the Hexagon SDK and the `hexagon_buffer_runner` FastRPC
-transport (IDL, AP stub and DSP skel), which is not part of this tree:
+It talks to the DSP through the `hexagon_buffer_runner` FastRPC transport in
+`transport/`: the IDL, the DSP runner (`hexagon_buffer_runner_dsp.c`, which
+dlopens the FlagMega library on a worker thread with its own stack and runs its
+entry) and `build.sh`, which builds both sides with the Hexagon SDK:
 
 ```sh
-SDK=$HEXAGON_SDK_ROOT            # 6.5.0.0
-T=<hexagon_buffer_runner transport dir>   # hexagon_buffer_runner.h, _stub.c
-aarch64-linux-gnu-gcc -O2 -Wall -fPIC -shared -I $T -I $SDK/incs -I $SDK/incs/stddef \
-    flagmega_hexagon_host.c $T/hexagon_buffer_runner_stub.c \
-    -L $SDK/ipc/fastrpc/remote/ship/UbuntuARM_aarch64 -lcdsprpc -o libflagmega_hexagon_host.so
+export HEXAGON_SDK_ROOT=...      # Hexagon SDK 6.5.0.0
+export HEXAGON_TOOLS_ROOT=...    # Hexagon Tools, the directory holding bin/hexagon-clang
+transport/build.sh OUT           # also needs aarch64-linux-gnu-gcc
+# OUT/libhexagon_buffer_runner_skel.so  -> the board, first on ADSP_LIBRARY_PATH
+# OUT/libflagmega_hexagon_host.so       -> the board, FLAGMEGA_HEXAGON_HOST_LIBRARY
 ```
 
 `FLAGMEGA_HEXAGON_CPU_LATENCY_US` (optional, unset by default) holds a CPU PM QoS request

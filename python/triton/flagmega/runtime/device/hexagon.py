@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+from pathlib import Path
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, ContextManager, Sequence
@@ -104,6 +105,8 @@ class HexagonSession:
             raise RuntimeContractError(f"Hexagon session {session} is already open.")
         self._host = host = _host_library(host_library)
         loader = ctypes.c_int(-1)
+        # The DSP loader opens the library through FastRPC with its own working directory: an absolute path.
+        library = Path(library).absolute()
         status = host.fmh_open(session, str(library).encode(), stack_bytes, ctypes.byref(loader))
         if status:
             text = ctypes.create_string_buffer(512)
