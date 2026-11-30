@@ -18,6 +18,8 @@ set(TRITON_LIBRARIES
   TritonHCUGPUTransforms
   TleIR
   TritonTLETransforms
+  CommonIRIR
+  CommonIRTransforms
 )
 
 add_llvm_executable(triton-opt triton-opt.cpp PARTIAL_SOURCES_INTENDED)
