@@ -65,6 +65,9 @@ VTCM by 2D UDMA, the softmax in FP32 (Q and P in FP16, as the prefill path). Per
 (16 query / 2 KV heads, head_dim 256) on synthetic KV: 0.47 / 0.80 / 1.47 ms at 4K / 8K / 16K tokens, against
 3.96 / 7.89 / 15.9 ms for the per-head HVX kernel used below 1024 tokens (`FTT_ATTN_DECODE_HMX_MIN`). The generated
 tokens of the 64-step runs above are the same with either kernel.
+Precision at 4K (Qwen3.6-35B-A3B, 4096 tokens of natural English text, then 16 generated tokens, next-token logits
+against llama.cpp Hexagon): KL mean 1.07e-3 (max 4.7e-3, top-1 17/17) with the HMX kernel, 1.10e-3 (max 5.7e-3, 17/17)
+with the HVX kernel.
 
 ## How it runs
 
