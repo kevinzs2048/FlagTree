@@ -1,5 +1,6 @@
 #include <ftt/arch/hexagon/attention_hvx.h>
 #include <ftt/arch/hexagon/attention_prefill_hmx.h>
+#include <ftt/arch/hexagon/attention_decode_hmx.h>
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {# One local head: its pointers and context range (both paths). #}
 {% macro head_setup(call) -%}
@@ -128,6 +129,46 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 {{ call.num_kv_heads }}LL, {{ call.scale }}f))
             __builtin_trap();  // checked geometry: the HMX path must run
         return;
+    }
+{% endif %}
+{% set ftt_hmx_decode = not ftt_hmx_prefill and ftt_rows == 1 and call.local_capacity == call.num_query_heads
+      and call.context_shards == 1 and call.query_dim_stride == call.query_lanes and call.accumulator_dim_stride == 1
+      and call.head_dim % 64 == 0 %}
+{% if ftt_hmx_decode %}
+    {
+        // A decode token with a long context: every query head at once on HMX (the G query heads of a KV head as
+        // the rows of S^T = K Q^T and P V), when state s is head s with contiguous FP32 rows (checked once).
+#ifndef FTT_ATTN_DECODE_HMX_MIN
+#define FTT_ATTN_DECODE_HMX_MIN 1024
+#endif
+        static int ftt_decode_rows;  // 0 unchecked, 1 dense, -1 not
+        if (!ftt_decode_rows) {
+            using ftt_q_type = std::remove_cv_t<std::remove_pointer_t<decltype({{ call.query | cppexpr | replace("attention_state_offsets", "0LL") }})>>;
+            using ftt_acc_type = std::remove_cv_t<std::remove_pointer_t<decltype({{ call.partial_accumulator | cppexpr | replace("attention_state_offsets", "0LL") }})>>;
+            using ftt_cache_type = std::remove_cv_t<std::remove_pointer_t<decltype({{ call.kv_cache | cppexpr | replace("attention_state_offsets", "0LL") }})>>;
+            bool ok = std::is_same_v<ftt_q_type, float> && std::is_same_v<ftt_acc_type, float> && sizeof(ftt_cache_type) == 2;
+            for (ftt::dim_t attention_state_offsets = 0; ok && attention_state_offsets < {{ call.local_capacity }}LL;
+                 ++attention_state_offsets)
+                ok = ({{ call.active | cppexpr }}) && ({{ call.head | cppexpr }}) == attention_state_offsets
+                    && ({{ call.query_token | cppexpr }}) == 0;
+            ftt_decode_rows = ok ? 1 : -1;
+        }
+        const ftt::dim_t ftt_length = static_cast<ftt::dim_t>(({{ call.slot_mapping | cppexpr | replace("attention_state_offsets", "0LL") }})[0]) + 1;
+        if (ftt_decode_rows > 0 && ftt_length >= FTT_ATTN_DECODE_HMX_MIN) {
+            const auto *const ftt_cache = reinterpret_cast<const _Float16 *>({{ call.kv_cache | cppexpr | replace("attention_state_offsets", "0LL") }});
+            const auto *const ftt_table = reinterpret_cast<const int *>({{ call.block_table | cppexpr | replace("attention_state_offsets", "0LL") }});
+            using ftt_geometry = ftt::hexagon::attention_geometry<{{ call.head_dim }}, {{ call.block_size }}, {{ call.num_kv_heads }},
+                {{ call.num_layers }}, {{ call.num_blocks }}, {{ call.num_blocks * call.block_size }}>;
+            if (ftt::hexagon::attention_decode_hmx<{{ call.head_dim }}>(
+                    [&](ftt::dim_t attention_state_offsets) { return reinterpret_cast<const float *>({{ call.query | cppexpr }}); },
+                    [&](ftt::dim_t attention_state_offsets) { return reinterpret_cast<float *>({{ call.partial_max | cppexpr }}); },
+                    [&](ftt::dim_t attention_state_offsets) { return reinterpret_cast<float *>({{ call.partial_sum | cppexpr }}); },
+                    [&](ftt::dim_t attention_state_offsets) { return reinterpret_cast<float *>({{ call.partial_accumulator | cppexpr }}); },
+                    [&](ftt::dim_t kv_head, ftt::dim_t token) {
+                        return ftt_geometry::key(ftt_cache, ftt_table, attention_layer_id, kv_head, token); },
+                    ftt_geometry::value_offset, ftt_length, {{ call.num_query_heads }}LL, {{ call.num_kv_heads }}LL, {{ call.scale }}f))
+                return;
+        }
     }
 {% endif %}
     {

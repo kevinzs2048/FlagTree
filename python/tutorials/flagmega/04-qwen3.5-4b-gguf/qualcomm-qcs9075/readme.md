@@ -41,6 +41,31 @@ The two sides do not compute the same arithmetic: in decode llama.cpp rounds the
 values for its HVX dot products, FlagMega to int16 per 32. How much of the KL each difference accounts for was
 not measured.
 
+### Long contexts
+
+A build with `--num-blocks 72` (18432 tokens of KV) prefills a prompt of 4K, 8K or 16K tokens (`long_context.py`),
+then decodes 64 tokens; llama.cpp the same with its long-prompt benchmark (all layers on HTP0-2):
+
+| Format | Prompt | Prefill, FlagMega | Decode, FlagMega | Decode, llama.cpp Hexagon | Speedup | Decode, FlagMega before (per-head HVX attention) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| W8A16 | 4K | 503 tok/s | **106.6 ms** | failed (`fastrpc_mmap`) | — | 129.4 ms |
+| W8A16 | 8K | 473 tok/s | **110.3 ms** | 133.4 ms | 1.21x | 164.3 ms |
+| W8A16 | 16K | 428 tok/s | **123.9 ms** | 139.2 ms | 1.12x | 234.9 ms |
+| W4A16 | 4K | 498 tok/s | **75.0 ms** | 106.2 ms | 1.42x | — |
+| W4A16 | 8K | 468 tok/s | **80.0 ms** | 110.0 ms | 1.38x | — |
+| W4A16 | 16K | 424 tok/s | **91.6 ms** | 119.2 ms | 1.30x | — |
+
+llama.cpp prefilled 435 / 396 tok/s (Q8_0, 8K / 16K) and 455 / 432 / 395 tok/s (Q4_K_M); its Q8_0 run at 4K stopped
+when mapping a 675 MB buffer failed. One run each (decode medians of 64 steps); the prompts differ in content
+(FlagMega a fixed id sequence, llama.cpp a text repeated), which decode speed does not depend on.
+
+From 1024 tokens of context, decode attention runs on HMX (`attention_decode_hmx.h`): per KV head, its query
+heads are the rows of `S^T = K Q^T` and `P V` over the paged cache in chunks of 256 keys, the K/V rows staged into
+VTCM by 2D UDMA, the softmax in FP32 (Q and P in FP16, as the prefill path). Per attention layer of Qwen3.6-35B-A3B
+(16 query / 2 KV heads, head_dim 256) on synthetic KV: 0.47 / 0.80 / 1.47 ms at 4K / 8K / 16K tokens, against
+3.96 / 7.89 / 15.9 ms for the per-head HVX kernel used below 1024 tokens (`FTT_ATTN_DECODE_HMX_MIN`). The generated
+tokens of the 64-step runs above are the same with either kernel.
+
 ## How it runs
 
 ```
@@ -167,6 +192,12 @@ The `GGML_HEXAGON_*` settings keep llama.cpp's buffers inside the board's per-ma
 because the Hexagon backend cannot store a BF16 KV cache. `benchmark.py --llama-json lp-w8a16.json` decodes the
 same input tokens and reports the first generated token that differs from llama.cpp's.
 
+Long contexts (a `--num-blocks 72` build):
+
+```sh
+python long_context.py q35-4b-w8a16-18k --lengths 4096,8192,16384 --out long.json
+```
+
 ## 7. Precision against llama.cpp Hexagon
 
 Both sides compute next-token logits of the same token sequence, one decode step per token from an empty
@@ -192,5 +223,6 @@ python compare_logits.py tokens.txt llama-htp.bin fm.npy
 | `pipeline.py` | board | opens a build as one `HexagonPipelineBackend` (decode parts + every prefill set) |
 | `chat.py` | board | FlagMega chat CLI with a `tokenizers` tokenizer |
 | `benchmark.py` | board | decode (llama_performance timing) and prefill speed |
+| `long_context.py` | board | prefill and decode speed after 4K / 8K / 16K-token prompts |
 | `dump_logits.py`, `compare_logits.py` | board | precision against llama.cpp |
 | `llama/llama_performance.cpp`, `llama/dumplogits.cpp`, `llama_summary.py` | board | the llama.cpp side |
