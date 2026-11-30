@@ -133,6 +133,13 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     {
         // Hexagon: every local head on HVX, the heads over the worker pool.
         bool ftt_hvx_attention = true;
+{% set ftt_max_context = call.num_blocks * call.block_size %}
+{% set ftt_static_scores = ftt_max_context > 4096 and not ftt_hmx_prefill %}
+{% if ftt_static_scores %}
+        // Decode contexts past the worker stack: each local head's scores in its own static row (a prefill
+        // program takes the HMX path above and needs none).
+        alignas(128) static float ftt_attention_scores[{{ call.local_capacity }}][{{ ftt_max_context }}];
+{% endif %}
         ftt::hexagon::parallel_for({{ call.local_capacity }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
         for (ftt::dim_t attention_state_offsets = ftt_begin; attention_state_offsets < ftt_end;
              ++attention_state_offsets) {
@@ -144,7 +151,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                                       + dimension % {{ call.query_lanes }}LL]; },
                 ftt_kv_cache, ftt_block_table, attention_layer_id, kv_head, token_begin, token_end, {{ call.scale }}f,
                 ftt_partial_max, ftt_partial_sum,
-                [&](ftt::dim_t dimension) { return &ftt_partial_accumulator[dimension * {{ call.accumulator_dim_stride }}LL]; });
+                [&](ftt::dim_t dimension) { return &ftt_partial_accumulator[dimension * {{ call.accumulator_dim_stride }}LL]; }{{ ", ftt_attention_scores[attention_state_offsets]" if ftt_static_scores else "" }});
             // The buffer types decide it for every head alike.
             if (!ftt_done) ftt_hvx_attention = false;
         }

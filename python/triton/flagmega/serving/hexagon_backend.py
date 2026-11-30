@@ -62,14 +62,17 @@ def _local_type(value_type):
 class HexagonPart:
     """One artifact in one cDSP session: its states, results and pools in dmabuf."""
 
-    def __init__(self, index, artifact, library, shared_states=None, program=0, session=None):
+    def __init__(self, index, artifact, library, shared_states=None, program=0, session=None, rdata_buffer=None):
         """``shared_states``: another part over the same layers whose state
         buffers, rdata buffer (when this artifact's rdata is a byte prefix of
         its) and session this part uses: ``program`` of that part's
         multi-program library. ``session``: an open session (another part's)
         whose library holds this part as ``program``, with this part's own
         states and rdata (several layer ranges in one cDSP process, each rdata
-        its own mapping)."""
+        its own mapping). rdata_buffer: a buffer of session already
+        allocated for this part's rdata pool (a caller mapping every part's
+        rdata before any state, so large states cannot split the address
+        regions the rdata mappings need)."""
         import torch
         from triton.flagmega.artifacts import load_artifact
         from triton.flagmega.ir import RefType
@@ -167,7 +170,10 @@ class HexagonPart:
                     view = buffer.tensor(value.dtype, tuple(value.shape))
                     view.copy_(value)
                 else:
-                    buffer = self.session.allocate(int(pool["nbytes"]))
+                    if rdata_buffer is not None and pool["storage"] == "rdata":
+                        buffer = rdata_buffer
+                    else:
+                        buffer = self.session.allocate(int(pool["nbytes"]))
                     view = buffer.tensor()
                     if pool["storage"] == "rdata":
                         with open(artifact / manifest["rdata"]["image"], "rb") as image:

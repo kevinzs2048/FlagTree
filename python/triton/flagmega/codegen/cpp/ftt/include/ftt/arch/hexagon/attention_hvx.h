@@ -66,12 +66,16 @@ constexpr bool attention_hvx_types() {
 
 // `query_at(d)` / `accumulator_at(d)` locate head dimension d of the query
 // and of the partial accumulator. Returns false (computing nothing) unless
-// the buffers have the types above.
+// the buffers have the types above. The per-token scores live on the worker
+// stack (64 KiB) up to attention_stack_scores tokens; a longer MaxContext
+// needs `scores` (MaxContext floats owned by this head, e.g. a static per-head
+// buffer of the call site).
+constexpr int attention_stack_scores = 4096;
 template <int HeadDim, int BlockSize, int KvHeads, int Layers, int Blocks, int MaxContext, class QueryAt, class KV,
           class M, class B, class AccumulatorAt>
 inline bool attention_partial_head(QueryAt query_at, const KV *cache_any, const B *block_table_any, int64_t layer,
                                    int64_t kv_head, int64_t begin, int64_t end, float scale, M *partial_max,
-                                   M *partial_sum, AccumulatorAt accumulator_at) {
+                                   M *partial_sum, AccumulatorAt accumulator_at, float *scores_buffer = nullptr) {
     using query_type = decltype(query_at(0));
     if constexpr (!attention_hvx_types<query_type, const KV *, M *, const B *>()) {
         return false;
@@ -87,7 +91,10 @@ inline bool attention_partial_head(QueryAt query_at, const KV *cache_any, const 
                 even[j][c] = *query_at(64 * j + 2 * c);
                 odd[j][c] = *query_at(64 * j + 2 * c + 1);
             }
-        float scores[MaxContext] __attribute__((aligned(128)));
+        constexpr int stack_scores = MaxContext <= attention_stack_scores ? MaxContext : 1;
+        float stack_buffer[stack_scores] __attribute__((aligned(128)));
+        float *const scores = MaxContext <= attention_stack_scores ? stack_buffer : scores_buffer;
+        if (!scores) __builtin_trap();  // a long context without the caller's buffer
         float maximum = -__builtin_inff();
         constexpr int64_t ahead = 32;  // tokens prefetched per step, one step ahead
         geometry::prefetch(cache, block_table, layer, kv_head, begin, end - begin < 2 * ahead ? end - begin : 2 * ahead, 0);
