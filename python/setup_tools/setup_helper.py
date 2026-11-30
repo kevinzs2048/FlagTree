@@ -912,9 +912,9 @@ else:
 
 cache = FlagTreeCache()
 
-# FLIR supplies the CommonIR dialect, which the ascend backend requires for its
-# CommonIRToHIVM lowering and FLIR's triton-lane-vectorize pass.
-download_flagtree_third_party("flir", condition=(flagtree_backend in ("tsingmicro", "ascend")), required=True)
+# FLIR supplies the CommonIR (`tile`) dialect, which is the home of the custom
+# struct/array types and their address operations, so every backend needs it.
+download_flagtree_third_party("flir", condition=True, required=True)
 
 # The ascend backend links the BiShengIR dialects built from AscendNPU-IR.
 if flagtree_backend == "ascend":
