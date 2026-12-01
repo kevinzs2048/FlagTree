@@ -102,6 +102,7 @@ jobs:
             fi
           fi
 
+          _FLAGTREE_TEST_DEVICE_AUTOTUNE=1 pytest -s python/test/unit/test_function_autotune.py
           # triton operators unit test
           pytest third_party/iluvatar/python/test/unit/operators/test_blocksparse.py
           pytest third_party/iluvatar/python/test/unit/operators/test_cross_entropy.py
@@ -138,6 +139,7 @@ jobs:
           pytest third_party/iluvatar/python/test/unit/test_filecheck.py
           pytest third_party/iluvatar/python/test/unit/test_knobs.py
           UMD_CUDAMODULELOADING=0 pytest third_party/iluvatar/python/test/unit/test_link.py
+          pytest python/test/unit/language/test_custom_types.py
           pytest third_party/iluvatar/python/test/unit/test_perf_warning.py
 
           # triton regression test

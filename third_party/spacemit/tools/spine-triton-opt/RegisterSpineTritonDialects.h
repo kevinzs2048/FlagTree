@@ -12,6 +12,8 @@
 #include "triton-shared/Conversion/StructuredToMemref/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
+#include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
+#include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/Transforms/Passes.h"
 
@@ -40,6 +42,7 @@ inline void registerSpineTritonDialects(mlir::DialectRegistry &registry) {
   mlir::registerAllPasses();
   mlir::registerLinalgPasses();
   mlir::triton::registerTritonPasses();
+  mlir::triton::tile::registerCommonIRTransformsPasses();
   mlir::triton::registerTritonToLinalgPass();
   mlir::triton::registerTritonToLinalgExperimentalPasses();
   mlir::triton::registerTritonToStructuredPass();
@@ -70,5 +73,6 @@ inline void registerSpineTritonDialects(mlir::DialectRegistry &registry) {
       mlir::memref::MemRefDialect, mlir::bufferization::BufferizationDialect,
       mlir::DLTIDialect, mlir::vector::VectorDialect, mlir::xsmt::XSMTDialect,
       mlir::xsmt_async::XSMTAsyncDialect, mlir::triton::tle::TleDialect,
+      mlir::triton::tile::CommonIRDialect,
       mlir::triton::proton::ProtonDialect>();
 }

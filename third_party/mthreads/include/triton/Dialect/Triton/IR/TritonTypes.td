@@ -130,5 +130,4 @@ def TT_TensorDescType : TritonTypeDef<"TensorDesc", "tensordesc", [TT_TensorDesc
     }]>,
   ];
 }
-
 #endif

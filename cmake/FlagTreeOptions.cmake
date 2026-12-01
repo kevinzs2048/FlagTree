@@ -357,12 +357,14 @@ endmacro()
 
 
 macro(flagtree_configure_flir_dependency)
-  if(FLAGTREE_COMMON_IR_ENABLED)
-    if(NOT EXISTS "${PROJECT_SOURCE_DIR}/third_party/flir/CMakeLists.txt")
-      message(FATAL_ERROR "CommonIR support requires third_party/flir")
-    endif()
-    include_directories(${PROJECT_SOURCE_DIR}/third_party/flir/include)
-    include_directories(${PROJECT_BINARY_DIR}/third_party/flir/include)
+  # The `tile` dialect lives in FLIR and is part of every backend because the
+  # custom struct/array types and their address ops are defined there.
+  if(NOT EXISTS "${PROJECT_SOURCE_DIR}/third_party/flir/CMakeLists.txt")
+    message(FATAL_ERROR "the tile dialect requires third_party/flir")
+  endif()
+  include_directories(${PROJECT_SOURCE_DIR}/third_party/flir/include)
+  include_directories(${PROJECT_BINARY_DIR}/third_party/flir/include)
+  if(NOT TARGET CommonIRIR)
     add_subdirectory(third_party/flir/include/mlir-ext/Dialect/CommonIR)
     add_subdirectory(third_party/flir/lib/Dialect/CommonIR)
   endif()

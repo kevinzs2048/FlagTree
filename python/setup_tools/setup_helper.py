@@ -922,8 +922,9 @@ else:
     common_ir = common_ir.upper()
     common_ir_enabled = common_ir not in ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE",
                                           "NOTFOUND") and not common_ir.endswith("-NOTFOUND")
-download_flagtree_third_party("flir", condition=common_ir_enabled or flagtree_backend in ("tsingmicro", "ascend"),
-                              required=True)
+# FLIR supplies the CommonIR (`tile`) dialect, which is the home of the custom
+# struct/array types and their address operations, so every backend needs it.
+download_flagtree_third_party("flir", condition=True, required=True)
 
 # The ascend backend links the BiShengIR dialects built from AscendNPU-IR.
 if flagtree_backend == "ascend":
