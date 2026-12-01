@@ -232,12 +232,14 @@ def test_path_evidence():
     torch.cuda.synchronize()
     assert k.metadata.target.arch == "gfx1151"
     src, ttir, ttgir = _asm(k, "source"), _asm(k, "ttir"), _asm(k, "ttgir")
-    assert "tt.struct_gep" in src
+    # Custom types live in the CommonIR tile dialect, so the struct access is a
+    # tile op in both modes; only tile.copy/tile.alloc depend on the switch.
+    assert "tile.struct_gep" in src
     if cir.ENABLED:
         # Frontend emitted CommonIR; the AMD make_ttir consumed it.
         assert "tile.copy" in src and "tile.alloc" in src
     assert "tile." not in ttir
-    assert "!tt.struct" not in ttir and "struct_gep" not in ttir
+    assert "!tile.struct" not in ttir and "struct_gep" not in ttir
     assert "tt.int_to_ptr" in ttir and "!tt.ptr<f32>" in ttir
     assert ttgir.count("ttg.local_alloc") == 3
     # Same data path as the baseline: identical LDS traffic in the ISA.
