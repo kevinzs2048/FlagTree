@@ -796,6 +796,11 @@ public:
 
     bool hasRemainingGpuTileOps = false;
     module.walk([&](Operation *op) {
+      // The custom struct/array address ops also live in the tile dialect but
+      // are not GPU buffer ops: tile-lower-structs removes them later in
+      // make_ttir, so they must survive this conversion untouched.
+      if (isa<tile::StructGepOp, tile::ArrayGepOp>(op))
+        return;
       if (op->getName().getDialectNamespace() == "tile") {
         op->emitError("was not eliminated by GPU TileIR conversion");
         hasRemainingGpuTileOps = true;
