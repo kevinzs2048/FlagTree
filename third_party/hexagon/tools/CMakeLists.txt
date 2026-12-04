@@ -1,0 +1,33 @@
+add_llvm_executable(flagtree-hexagon-opt
+  flagtree-hexagon-opt.cpp
+  PARTIAL_SOURCES_INTENDED
+)
+llvm_update_compile_flags(flagtree-hexagon-opt)
+
+target_link_libraries(flagtree-hexagon-opt PRIVATE
+  HexagonCommonIR
+  CommonIRIR
+  CommonIRTransforms
+  TritonIR
+  TritonTransforms
+  TritonAnalysis
+  TritonTools
+  TritonGPUIR
+  TritonGPUTransforms
+  TritonNvidiaGPUIR
+  TritonNvidiaGPUTransforms
+  MLIRArithDialect
+  MLIRControlFlowDialect
+  MLIRFuncDialect
+  MLIRIndexDialect
+  MLIRMathDialect
+  MLIRMemRefDialect
+  MLIRSCFDialect
+  MLIRTensorDialect
+  MLIRUBDialect
+  MLIRIR
+  MLIROptLib
+  MLIRPass
+  MLIRTransforms
+  MLIRSupport
+)

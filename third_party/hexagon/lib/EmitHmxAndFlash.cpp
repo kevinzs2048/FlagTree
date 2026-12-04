@@ -1,0 +1,910 @@
+//===- EmitHmxAndFlash.cpp - Topologies C & D: Pure-ISA HMX GEMM & FlashAttention Prefill ===//
+#include "HexagonEmitterCommon.h"
+
+namespace mlir::triton::hexagon::emitter {
+
+// ============================================================================
+// 6. Emit Topology C: Pure-ISA HMX + 4T HVX vshuff Packer +
+//    5th-Thread Async HVX || HMX Pipeline + Compiler-Generated Fused Epilogue!
+// ============================================================================
+void emitCubeGemmKernel(llvm::raw_ostream &os, AnalyzedStage &st,
+                               const hx::HexagonTargetSpec &spec, bool asyncHmx) {
+  // U=4 (2 acc vectors = 4 rows/iter) saturates Hexagon's 4-cycle HVX pipeline!
+  const int epU = 4;
+  HvxSsaEmitter em(spec, epU, false);
+  bool hasBias = false;
+  Value biasVal;
+
+  if (st.cubeAccTensor) {
+    em.bindVectorInput(st.cubeAccTensor, "acc_vec",
+                       spec.has_hvx_ieee_fp ? RegFmt::SF : RegFmt::QF32_CLEAN);
+  }
+  // Bind any extra tensor input (other than A and B) as column-broadcast bias!
+  for (auto &[val, idx] : st.toTensorToInputIdx) {
+    Value buf = st.inputs[idx].bufVal;
+    if (st.cubeOp && (buf == st.cubeOp.getA() || buf == st.cubeOp.getB()))
+      continue;
+    hasBias = true;
+    biasVal = val;
+    em.vecMap[val] = VecVal{"vbias", RegFmt::SF, true, "vbias"};
+  }
+  for (Operation *op : st.computeOps)
+    em.emitOp(op);
+
+  Value epOut = st.cubeAccTensor;
+  if (!st.storeTensorToOutIdx.empty())
+    epOut = st.storeTensorToOutIdx.begin()->first;
+  VecVal finalV = epOut ? em.ensureSF(epOut)
+                        : VecVal{"acc_vec", RegFmt::SF, false, "acc_vec"};
+
+  os << "// === Pure-ISA HMX + 4T HVX vshuff Packer + "
+     << (asyncHmx ? "5th-Thread Async HVX || HMX Pipeline (Zero-Spill Epilogue + Ping-Pong B)" : "Synchronous HMX Pipeline")
+     << " ===\n";
+  os << "// Compiler-generated fused SSA epilogue (U=" << epU << " rows/iter, ZERO hardcoded microkernel!)\n";
+  os << "static inline void fused_epilogue_tile_32x32(\n";
+  os << "    const uint8_t *__restrict c_tile, const float *__restrict bias_col,\n";
+  os << "    float *__restrict out_base, uint32_t out_stride) {\n";
+  os << "    const HVX_Vector *__restrict accv = reinterpret_cast<const HVX_Vector *>(c_tile);\n";
+  if (hasBias)
+    os << "    const HVX_Vector vbias = *reinterpret_cast<const HVX_UVector *>(bias_col);\n";
+  else
+    os << "    (void)bias_col;\n";
+  os << em.preloop;
+  // Use Hexagon zero-overhead hardware loop0 (fits in L1 I-cache, ZERO V-reg spills!)
+  if (epU == 4) {
+    os << "    for (uint32_t p = 0; p < 16u; p += 2u) {\n";
+    os << "        HVX_Vector acc_vec[4];\n";
+    os << "        ft_hx::hvx_unpack_acc_rowpair_qf32(accv[p],     acc_vec[0], acc_vec[1]);\n";
+    os << "        ft_hx::hvx_unpack_acc_rowpair_qf32(accv[p + 1], acc_vec[2], acc_vec[3]);\n";
+    if (spec.has_hvx_ieee_fp) {
+      for (int u = 0; u < 4; ++u)
+        os << "        acc_vec[" << u << "] = Q6_Vsf_equals_Vqf32(acc_vec[" << u << "]);\n";
+    }
+    os << em.body;
+    os << "        ft_hx::v_store_nt(out_base + (2u * p) * out_stride, " << em.lane(finalV, 0) << ");\n";
+    os << "        ft_hx::v_store_nt(out_base + (2u * p + 1u) * out_stride, " << em.lane(finalV, 1) << ");\n";
+    os << "        ft_hx::v_store_nt(out_base + (2u * p + 2u) * out_stride, " << em.lane(finalV, 2) << ");\n";
+    os << "        ft_hx::v_store_nt(out_base + (2u * p + 3u) * out_stride, " << em.lane(finalV, 3) << ");\n";
+    os << "    }\n}\n\n";
+  } else {
+    os << "    for (uint32_t p = 0; p < 16u; ++p) {\n";
+    os << "        HVX_Vector acc_vec[2];\n";
+    os << "        ft_hx::hvx_unpack_acc_rowpair_qf32(accv[p], acc_vec[0], acc_vec[1]);\n";
+    if (spec.has_hvx_ieee_fp) {
+      os << "        acc_vec[0] = Q6_Vsf_equals_Vqf32(acc_vec[0]);\n";
+      os << "        acc_vec[1] = Q6_Vsf_equals_Vqf32(acc_vec[1]);\n";
+    }
+    os << em.body;
+    os << "        ft_hx::v_store_nt(out_base + (2u * p) * out_stride, " << em.lane(finalV, 0) << ");\n";
+    os << "        ft_hx::v_store_nt(out_base + (2u * p + 1u) * out_stride, " << em.lane(finalV, 1) << ");\n";
+    os << "    }\n}\n\n";
+  }
+
+  os << "struct GemmDesc {\n";
+  os << "    int32_t m, n, k, mode, iters, elapsed_us, status;\n";
+  os << "};\n\n";
+
+  os << "struct HmxGemmCtx {\n";
+  os << "    const FlagTreeHexagonRt *rt;\n";
+  os << "    void *lease;\n";
+  os << "    const _Float16 *A;\n";
+  os << "    const _Float16 *B;\n";
+  os << "    const float *bias;\n";
+  os << "    float *C;\n";
+  os << "    uint32_t M, N, K;\n";
+  os << "    uint32_t mtiles, ntiles, ktiles;\n";
+  os << "    uint32_t nb_tiles;   // N-block width in 32-col tiles\n";
+  os << "    uint32_t num_nblocks;// ceil(ntiles / nb_tiles)\n";
+  os << "    uint8_t *scales_vtcm;\n";
+  os << "    uint8_t *a_vtcm;     // full A (multi-N-block) or 2-strip ring (single N-block)\n";
+  os << "    uint8_t *b_vtcm[2];  // ping-pong B-blocks (0 DDR stall across N-blocks!)\n";
+  os << "    uint8_t *c_ring[2];  // 2 M-strips of nb_tiles * 2KB\n";
+  os << "    bool a_full_resident;\n";
+  os << "    bool b_double_buf;\n";
+  os << "    // Lock-free atomic ring sync between 4 HVX threads and 5th HMX thread:\n";
+  os << "    // Step index s = nb * mtiles + mt (up to 1024 steps)\n";
+  os << "    alignas(64) volatile uint32_t a_ready[256];\n";
+  os << "    alignas(64) volatile uint32_t b_ready[64];\n";
+  os << "    alignas(64) volatile uint32_t b_consumed[64];\n";
+  os << "    alignas(64) volatile uint32_t b_bar_cnt[64];\n";
+  os << "    alignas(64) volatile uint32_t c_ready[1024];\n";
+  os << "    alignas(64) volatile uint32_t c_consumed[1024];\n";
+  os << "    alignas(64) volatile uint32_t hvx_bar_cnt[256];\n";
+  os << "    alignas(64) volatile uint32_t hvx_ep_cnt[1024];\n";
+  os << "    int hmx_rc;\n";
+  os << "};\n\n";
+
+  // Helper: pack a slice [idx_start, idx_end) of B-block `nb` into b_vtcm[slot]
+  os << "static inline void pack_b_block_slice(HmxGemmCtx *c, uint32_t nb, uint32_t slot,\n";
+  os << "                                      uint32_t tid, uint32_t nthreads,\n";
+  os << "                                      uint32_t slice_idx, uint32_t num_slices) {\n";
+  os << "    const uint32_t nb_start = nb * c->nb_tiles;\n";
+  os << "    const uint32_t nb_count = (nb_start + c->nb_tiles <= c->ntiles) ? c->nb_tiles : (c->ntiles - nb_start);\n";
+  os << "    const uint32_t npairs = nb_count >> 1;\n";
+  os << "    const uint32_t total = c->ktiles * npairs;\n";
+  os << "    const uint32_t s_begin = (total * slice_idx) / num_slices;\n";
+  os << "    const uint32_t s_end   = (total * (slice_idx + 1u)) / num_slices;\n";
+  os << "    uint8_t *bdst = c->b_vtcm[slot];\n";
+  os << "    for (uint32_t idx = s_begin + tid; idx < s_end; idx += nthreads) {\n";
+  os << "        const uint32_t kt = idx / npairs;\n";
+  os << "        const uint32_t np = idx % npairs;\n";
+  os << "        const uint32_t nt = 2u * np;\n";
+  os << "        const _Float16 *src = c->B + (kt * 32u) * c->N + (nb_start + nt) * 32u;\n";
+  os << "        uint8_t *t0 = bdst + (nt * c->ktiles + kt) * ft_hx::kHmxTileBytes;\n";
+  os << "        uint8_t *t1 = bdst + ((nt + 1u) * c->ktiles + kt) * ft_hx::kHmxTileBytes;\n";
+  os << "        ft_hx::hvx_pack_2tiles_32x64_f16(src, static_cast<int>(c->N), t0, t1);\n";
+  os << "    }\n}\n\n";
+
+  os << "static void pack_b0_worker(void *vctx, uint32_t tid, uint32_t nthreads) {\n";
+  os << "    pack_b_block_slice(static_cast<HmxGemmCtx *>(vctx), 0u, 0u, tid, nthreads, 0u, 1u);\n";
+  os << "}\n\n";
+
+  os << "static void pack_a_full_worker(void *vctx, uint32_t tid, uint32_t nthreads) {\n";
+  os << "    auto *c = static_cast<HmxGemmCtx *>(vctx);\n";
+  os << "    const uint32_t kpairs = c->ktiles >> 1;\n";
+  os << "    const uint32_t total = c->mtiles * kpairs;\n";
+  os << "    for (uint32_t idx = tid; idx < total; idx += nthreads) {\n";
+  os << "        const uint32_t mt = idx / kpairs;\n";
+  os << "        const uint32_t kp = idx % kpairs;\n";
+  os << "        const uint32_t kt = 2u * kp;\n";
+  os << "        const _Float16 *src = c->A + (mt * 32u) * c->K + kt * 32u;\n";
+  os << "        uint8_t *t0 = c->a_vtcm + (mt * c->ktiles + kt) * ft_hx::kHmxTileBytes;\n";
+  os << "        ft_hx::hvx_pack_2tiles_32x64_f16(src, static_cast<int>(c->K), t0, t0 + ft_hx::kHmxTileBytes);\n";
+  os << "    }\n}\n\n";
+
+  // Dedicated 5th-Thread Async HMX Compute Loop across ALL N-blocks and ALL M-strips!
+  os << "static void hmx_async_compute_fn(void *vctx) {\n";
+  os << "    auto *c = static_cast<HmxGemmCtx *>(vctx);\n";
+  os << "    if (c->rt->hmx_lock(c->rt->impl, c->lease) != 0) { c->hmx_rc = -10; return; }\n";
+  os << "    ft_hx::hmx_set_scales_f16(c->scales_vtcm);\n";
+  os << "    const uint32_t ktiles = c->ktiles;\n";
+  os << "    uint32_t step = 0;\n";
+  os << "    for (uint32_t nb = 0; nb < c->num_nblocks; ++nb) {\n";
+  os << "        while (!__atomic_load_n(&c->b_ready[nb], __ATOMIC_ACQUIRE)) {\n";
+  os << "            __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "        }\n";
+  os << "        const uint32_t nb_start = nb * c->nb_tiles;\n";
+  os << "        const uint32_t nb_count = (nb_start + c->nb_tiles <= c->ntiles) ? c->nb_tiles : (c->ntiles - nb_start);\n";
+  os << "        const uint8_t *b_base = c->b_vtcm[c->b_double_buf ? (nb & 1u) : 0u];\n";
+  os << "        for (uint32_t mt = 0; mt < c->mtiles; ++mt, ++step) {\n";
+  os << "            while (!__atomic_load_n(&c->a_ready[mt], __ATOMIC_ACQUIRE)) {\n";
+  os << "                __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "            }\n";
+  os << "            if (step >= 2u) {\n";
+  os << "                while (!__atomic_load_n(&c->c_consumed[step - 2u], __ATOMIC_ACQUIRE)) {\n";
+  os << "                    __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "                }\n";
+  os << "            }\n";
+  os << "            const uint32_t cslot = step & 1u;\n";
+  os << "            const uint8_t *a_row = c->a_full_resident\n";
+  os << "                ? (c->a_vtcm + mt * ktiles * ft_hx::kHmxTileBytes)\n";
+  os << "                : (c->a_vtcm + (mt & 1u) * ktiles * ft_hx::kHmxTileBytes);\n";
+  os << "            uint8_t *c_strip = c->c_ring[cslot];\n";
+  os << "            for (uint32_t nt = 0; nt < nb_count; ++nt) {\n";
+  os << "                const uint8_t *b_col = b_base + nt * ktiles * ft_hx::kHmxTileBytes;\n";
+  os << "                ft_hx::hmx_clracc_f16();\n";
+  os << "                for (uint32_t ks = 0; ks < ktiles; ks += 32u) {\n";
+  os << "                    const uint32_t kc = (ks + 32u <= ktiles) ? 32u : (ktiles - ks);\n";
+  os << "                    ft_hx::hmx_deep_mm_f16(a_row + ks * ft_hx::kHmxTileBytes,\n";
+  os << "                                           b_col + ks * ft_hx::kHmxTileBytes, kc);\n";
+  os << "                }\n";
+  os << "                ft_hx::hmx_store_after_f16(c_strip + nt * ft_hx::kHmxTileBytes);\n";
+  os << "            }\n";
+  os << "            ft_hx::hmx_scalar_probe(c_strip + (nb_count - 1u) * ft_hx::kHmxTileBytes);\n";
+  os << "            __atomic_store_n(&c->c_ready[step], 1u, __ATOMIC_RELEASE);\n";
+  os << "        }\n";
+  os << "        __atomic_store_n(&c->b_consumed[nb], 1u, __ATOMIC_RELEASE);\n";
+  os << "    }\n";
+  os << "    c->rt->hmx_unlock(c->rt->impl, c->lease);\n";
+  os << "    c->hmx_rc = 0;\n";
+  os << "}\n\n";
+
+  // 4-HVX-Thread Pipelined Packer (A-ring + Ping-Pong B-block!) + U=4 Fused Epilogue Worker!
+  os << "static void hvx_pipelined_pack_and_epilogue_worker(void *vctx, uint32_t tid, uint32_t nthreads) {\n";
+  os << "    auto *c = static_cast<HmxGemmCtx *>(vctx);\n";
+  os << "    const uint32_t kpairs = c->ktiles >> 1;\n";
+  os << "    auto pack_a_strip = [&](uint32_t mt) {\n";
+  os << "        if (c->a_full_resident) return;\n";
+  os << "        const uint32_t slot = mt & 1u;\n";
+  os << "        uint8_t *dst_base = c->a_vtcm + slot * c->ktiles * ft_hx::kHmxTileBytes;\n";
+  os << "        for (uint32_t kp = tid; kp < kpairs; kp += nthreads) {\n";
+  os << "            const uint32_t kt = 2u * kp;\n";
+  os << "            const _Float16 *src = c->A + (mt * 32u) * c->K + kt * 32u;\n";
+  os << "            uint8_t *t0 = dst_base + kt * ft_hx::kHmxTileBytes;\n";
+  os << "            ft_hx::hvx_pack_2tiles_32x64_f16(src, static_cast<int>(c->K), t0, t0 + ft_hx::kHmxTileBytes);\n";
+  os << "        }\n";
+  os << "        if (__atomic_add_fetch(&c->hvx_bar_cnt[mt], 1u, __ATOMIC_ACQ_REL) == nthreads) {\n";
+  os << "            __atomic_store_n(&c->a_ready[mt], 1u, __ATOMIC_RELEASE);\n";
+  os << "        }\n";
+  os << "    };\n";
+  os << "    if (!c->a_full_resident) pack_a_strip(0u);\n";
+  os << "    uint32_t step = 0;\n";
+  os << "    for (uint32_t nb = 0; nb < c->num_nblocks; ++nb) {\n";
+  os << "        const uint32_t nb_start = nb * c->nb_tiles;\n";
+  os << "        const uint32_t nb_count = (nb_start + c->nb_tiles <= c->ntiles) ? c->nb_tiles : (c->ntiles - nb_start);\n";
+  os << "        const bool prefetch_next_b = c->b_double_buf && (nb + 1u < c->num_nblocks);\n";
+  os << "        if (prefetch_next_b && nb >= 1u) {\n";
+  os << "            // Ensure HMX is done with b_vtcm[(nb+1)&1] (used by nb-1) before overwriting!\n";
+  os << "            while (!__atomic_load_n(&c->b_consumed[nb - 1u], __ATOMIC_ACQUIRE)) {\n";
+  os << "                __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "            }\n";
+  os << "        }\n";
+  os << "        for (uint32_t mt = 0; mt < c->mtiles; ++mt, ++step) {\n";
+  os << "            if (!c->a_full_resident && mt + 1u < c->mtiles) {\n";
+  os << "                if (mt >= 1u) {\n";
+  os << "                    while (!__atomic_load_n(&c->c_ready[step - 1u], __ATOMIC_ACQUIRE)) {\n";
+  os << "                        __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "                    }\n";
+  os << "                }\n";
+  os << "                pack_a_strip(mt + 1u);\n";
+  os << "            }\n";
+  os << "            // Interleave 1/mtiles slice of next B-block packing while HMX computes strip `mt`!\n";
+  os << "            if (prefetch_next_b) {\n";
+  os << "                pack_b_block_slice(c, nb + 1u, (nb + 1u) & 1u, tid, nthreads, mt, c->mtiles);\n";
+  os << "                if (mt + 1u == c->mtiles) {\n";
+  os << "                    if (__atomic_add_fetch(&c->b_bar_cnt[nb + 1u], 1u, __ATOMIC_ACQ_REL) == nthreads) {\n";
+  os << "                        __atomic_store_n(&c->b_ready[nb + 1u], 1u, __ATOMIC_RELEASE);\n";
+  os << "                    }\n";
+  os << "                }\n";
+  os << "            }\n";
+  os << "            while (!__atomic_load_n(&c->c_ready[step], __ATOMIC_ACQUIRE)) {\n";
+  os << "                __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "            }\n";
+  os << "            const uint8_t *c_strip = c->c_ring[step & 1u];\n";
+  os << "            for (uint32_t nt = tid; nt < nb_count; nt += nthreads) {\n";
+  os << "                const uint32_t col0 = (nb_start + nt) * 32u;\n";
+  os << "                fused_epilogue_tile_32x32(\n";
+  os << "                    c_strip + nt * ft_hx::kHmxTileBytes,\n";
+  os << "                    c->bias + col0,\n";
+  os << "                    c->C + (mt * 32u) * c->N + col0,\n";
+  os << "                    c->N);\n";
+  os << "            }\n";
+  os << "            if (__atomic_add_fetch(&c->hvx_ep_cnt[step], 1u, __ATOMIC_ACQ_REL) == nthreads) {\n";
+  os << "                __atomic_store_n(&c->c_consumed[step], 1u, __ATOMIC_RELEASE);\n";
+  os << "            }\n";
+  os << "        }\n";
+  os << "    }\n}\n\n";
+
+  // Layer-2 pure entry point (ZERO QuRT, ZERO HAP!)
+  os << "extern \"C\" int flagtree_kernel_launch(const FlagTreeHexagonRt *rt,\n";
+  os << "                                        const FlagTreeLaunchArgs *args) {\n";
+  os << "    if (!rt || !args || args->num_bufs < 5u) return -1;\n";
+  os << "    auto *desc = reinterpret_cast<GemmDesc *>(args->bufs[args->num_bufs - 1u]);\n";
+  os << "    const uint32_t M = static_cast<uint32_t>(desc->m);\n";
+  os << "    const uint32_t N = static_cast<uint32_t>(desc->n);\n";
+  os << "    const uint32_t K = static_cast<uint32_t>(desc->k);\n";
+  os << "    const int32_t mode = desc->mode; // 0=full online A+B pack, 1=prepacked B\n";
+  os << "    const int32_t iters = (desc->iters > 0) ? desc->iters : 1;\n";
+  os << "    if ((M & 31u) || (N & 63u) || (K & 63u)) { desc->status = -2; return -2; }\n";
+  os << "    const uint32_t mtiles = M >> 5, ntiles = N >> 5, ktiles = K >> 5;\n";
+  os << "    if (mtiles > 256u) { desc->status = -3; return -3; }\n";
+  os << "    const uint32_t max_vtcm = 7u * 1024u * 1024u;\n";
+  os << "    // Check if single N-block (all of B) fits in VTCM with 2-strip A & C rings!\n";
+  os << "    const uint32_t single_nb_need = 2048u + (2u * ktiles + ntiles * ktiles + 2u * ntiles) * 2048u;\n";
+  os << "    uint32_t nb_tiles = ntiles;\n";
+  os << "    bool b_double_buf = false;\n";
+  os << "    bool a_full = false;\n";
+  if (asyncHmx) {
+    os << "    if (single_nb_need <= max_vtcm) {\n";
+    os << "        nb_tiles = ntiles; b_double_buf = false; a_full = false;\n";
+    os << "    } else {\n";
+    os << "        // Multi-N-block: keep full A resident + DOUBLE-BUFFERED ping-pong B-blocks!\n";
+    os << "        b_double_buf = true;\n";
+    os << "        a_full = true;\n";
+    os << "        nb_tiles = (ntiles >> 1) & ~1u;\n";
+    os << "        while (nb_tiles > 2u) {\n";
+    os << "            uint32_t need = 2048u + (mtiles * ktiles + 2u * nb_tiles * ktiles + 2u * nb_tiles) * 2048u;\n";
+    os << "            if (need <= max_vtcm) break;\n";
+    os << "            nb_tiles = ((nb_tiles >> 1) + 1u) & ~1u;\n";
+    os << "        }\n";
+    os << "    }\n";
+  } else {
+    os << "    a_full = true; b_double_buf = false;\n";
+    os << "    while (nb_tiles > 2u) {\n";
+    os << "        uint32_t need = 2048u + (mtiles * ktiles + nb_tiles * ktiles + 2u * nb_tiles) * 2048u;\n";
+    os << "        if (need <= max_vtcm) break;\n";
+    os << "        nb_tiles = ((nb_tiles >> 1) + 1u) & ~1u;\n";
+    os << "    }\n";
+  }
+  os << "    const uint32_t num_nblocks = (ntiles + nb_tiles - 1u) / nb_tiles;\n";
+  os << "    if (num_nblocks > 64u || num_nblocks * mtiles > 1024u) { desc->status = -6; return -6; }\n";
+  os << "    const bool single_nblock = (num_nblocks == 1u);\n";
+  os << "    const uint32_t a_bytes = (a_full ? mtiles : 2u) * ktiles * 2048u;\n";
+  os << "    const uint32_t b_bytes = nb_tiles * ktiles * 2048u;\n";
+  os << "    const uint32_t c_bytes = nb_tiles * 2048u;\n";
+  os << "    const uint32_t req_vtcm = 2048u + a_bytes + (b_double_buf ? 2u : 1u) * b_bytes + 2u * c_bytes;\n";
+  os << "    void *lease = nullptr;\n";
+  os << "    uint32_t got_vtcm = 0;\n";
+  os << "    uint8_t *vtcm = rt->vtcm_acquire(rt->impl, req_vtcm, 1, &got_vtcm, &lease);\n";
+  os << "    if (!vtcm) { desc->status = -4; return -4; }\n";
+  os << "    HmxGemmCtx ctx{};\n";
+  os << "    ctx.rt = rt; ctx.lease = lease;\n";
+  os << "    ctx.A = reinterpret_cast<const _Float16 *>(args->bufs[0]);\n";
+  os << "    ctx.B = reinterpret_cast<const _Float16 *>(args->bufs[1]);\n";
+  os << "    ctx.bias = reinterpret_cast<const float *>(args->bufs[2]);\n";
+  os << "    ctx.C = reinterpret_cast<float *>(args->bufs[3]);\n";
+  os << "    ctx.M = M; ctx.N = N; ctx.K = K;\n";
+  os << "    ctx.mtiles = mtiles; ctx.ntiles = ntiles; ctx.ktiles = ktiles;\n";
+  os << "    ctx.nb_tiles = nb_tiles; ctx.num_nblocks = num_nblocks;\n";
+  os << "    ctx.a_full_resident = a_full; ctx.b_double_buf = b_double_buf;\n";
+  os << "    ctx.scales_vtcm = vtcm;\n";
+  os << "    ctx.a_vtcm = vtcm + 2048u;\n";
+  os << "    ctx.b_vtcm[0] = ctx.a_vtcm + a_bytes;\n";
+  os << "    ctx.b_vtcm[1] = b_double_buf ? (ctx.b_vtcm[0] + b_bytes) : ctx.b_vtcm[0];\n";
+  os << "    ctx.c_ring[0] = ctx.b_vtcm[0] + (b_double_buf ? 2u : 1u) * b_bytes;\n";
+  os << "    ctx.c_ring[1] = ctx.c_ring[0] + c_bytes;\n";
+  os << "    ft_hx::hmx_init_scales_f16(ctx.scales_vtcm);\n";
+  os << "    if (mode == 1 && single_nblock) {\n";
+  os << "        rt->parallel_for(rt->impl, pack_b0_worker, &ctx);\n";
+  os << "    }\n";
+  os << "    const uint32_t total_steps = num_nblocks * mtiles;\n";
+  os << "    uint64_t t0 = rt->time_us();\n";
+  os << "    for (int32_t it = 0; it < iters; ++it) {\n";
+  os << "        if (a_full) rt->parallel_for(rt->impl, pack_a_full_worker, &ctx);\n";
+  os << "        if (!(mode == 1 && single_nblock)) rt->parallel_for(rt->impl, pack_b0_worker, &ctx);\n";
+  os << "        for (uint32_t mt = 0; mt < mtiles; ++mt) {\n";
+  os << "            ctx.a_ready[mt] = a_full ? 1u : 0u;\n";
+  os << "            ctx.hvx_bar_cnt[mt] = 0u;\n";
+  os << "        }\n";
+  os << "        for (uint32_t nb = 0; nb < num_nblocks; ++nb) {\n";
+  os << "            ctx.b_ready[nb] = (nb == 0u) ? 1u : 0u;\n";
+  os << "            ctx.b_consumed[nb] = 0u;\n";
+  os << "            ctx.b_bar_cnt[nb] = 0u;\n";
+  os << "        }\n";
+  os << "        for (uint32_t s = 0; s < total_steps; ++s) {\n";
+  os << "            ctx.c_ready[s] = 0u; ctx.c_consumed[s] = 0u; ctx.hvx_ep_cnt[s] = 0u;\n";
+  os << "        }\n";
+  if (asyncHmx) {
+    os << "        // Launch 5th HMX thread ONCE across ALL N-blocks overlapped with 4 HVX threads!\n";
+    os << "        rt->hmx_submit(rt->impl, hmx_async_compute_fn, &ctx);\n";
+    os << "        rt->parallel_for(rt->impl, hvx_pipelined_pack_and_epilogue_worker, &ctx);\n";
+    os << "        rt->hmx_wait(rt->impl);\n";
+  } else {
+    os << "        if (rt->hmx_lock(rt->impl, lease) != 0) { desc->status = -10; rt->vtcm_release(rt->impl, lease); return -10; }\n";
+    os << "        ft_hx::hmx_set_scales_f16(ctx.scales_vtcm);\n";
+    os << "        for (uint32_t nb = 0; nb < num_nblocks; ++nb) {\n";
+    os << "            const uint32_t nb_start = nb * nb_tiles;\n";
+    os << "            const uint32_t nb_count = (nb_start + nb_tiles <= ntiles) ? nb_tiles : (ntiles - nb_start);\n";
+    os << "            if (nb > 0u) {\n";
+    os << "                struct PbCtx { HmxGemmCtx *c; uint32_t nb; } pbc{&ctx, nb};\n";
+    os << "                rt->parallel_for(rt->impl, [](void *p, uint32_t t, uint32_t nt) {\n";
+    os << "                    auto *x = static_cast<PbCtx *>(p);\n";
+    os << "                    pack_b_block_slice(x->c, x->nb, 0u, t, nt, 0u, 1u);\n";
+    os << "                }, &pbc);\n";
+    os << "            }\n";
+    os << "            for (uint32_t mt = 0; mt < mtiles; ++mt) {\n";
+    os << "                const uint8_t *a_row = ctx.a_vtcm + mt * ktiles * ft_hx::kHmxTileBytes;\n";
+    os << "                uint8_t *c_strip = ctx.c_ring[0];\n";
+    os << "                for (uint32_t nt = 0; nt < nb_count; ++nt) {\n";
+    os << "                    const uint8_t *b_col = ctx.b_vtcm[0] + nt * ktiles * ft_hx::kHmxTileBytes;\n";
+    os << "                    ft_hx::hmx_clracc_f16();\n";
+    os << "                    for (uint32_t ks = 0; ks < ktiles; ks += 32u) {\n";
+    os << "                        const uint32_t kc = (ks + 32u <= ktiles) ? 32u : (ktiles - ks);\n";
+    os << "                        ft_hx::hmx_deep_mm_f16(a_row + ks * ft_hx::kHmxTileBytes, b_col + ks * ft_hx::kHmxTileBytes, kc);\n";
+    os << "                    }\n";
+    os << "                    ft_hx::hmx_store_after_f16(c_strip + nt * ft_hx::kHmxTileBytes);\n";
+    os << "                }\n";
+    os << "                ft_hx::hmx_scalar_probe(c_strip + (nb_count - 1u) * ft_hx::kHmxTileBytes);\n";
+    os << "                struct SyncEpCtx { HmxGemmCtx *c; uint32_t mt, nbs, nbc; } epc{&ctx, mt, nb_start, nb_count};\n";
+    os << "                rt->parallel_for(rt->impl, [](void *p, uint32_t tid, uint32_t nthreads) {\n";
+    os << "                    auto *e = static_cast<SyncEpCtx *>(p);\n";
+    os << "                    for (uint32_t nt = tid; nt < e->nbc; nt += nthreads) {\n";
+    os << "                        const uint32_t col0 = (e->nbs + nt) * 32u;\n";
+    os << "                        fused_epilogue_tile_32x32(e->c->c_ring[0] + nt * ft_hx::kHmxTileBytes,\n";
+    os << "                            e->c->bias + col0, e->c->C + (e->mt * 32u) * e->c->N + col0, e->c->N);\n";
+    os << "                    }\n";
+    os << "                }, &epc);\n";
+    os << "            }\n";
+    os << "        }\n";
+    os << "        rt->hmx_unlock(rt->impl, lease);\n";
+  }
+  os << "    }\n";
+  os << "    uint64_t t1 = rt->time_us();\n";
+  os << "    rt->vtcm_release(rt->impl, lease);\n";
+  os << "    desc->elapsed_us = static_cast<int32_t>(t1 - t0);\n";
+  os << "    desc->status = ctx.hmx_rc;\n";
+  os << "    return ctx.hmx_rc;\n}\n";
+}
+
+// ============================================================================
+// 6B. Emit Topology D: CommonIR FlashAttention Prefill
+//     (QK^T -> Causal Mask + Online Softmax -> PV, Multi-Stage VTCM Handoff!)
+//     - Pure-ISA HMX + 5th-Thread Async HVX || HMX Pipeline (0 intermediate S/P DDR!)
+//     - Pure-HVX 32x64 K->K^T 5-stage vshuff transpose + ZERO-vcvt P->HMX pack
+//     - 4-way interleaved v_exp_sf_n<4> Online Softmax + 2-slot monotonic generation rings
+// ============================================================================
+void emitFlashAttnPrefillKernel(llvm::raw_ostream &os, AnalyzedStage &st,
+                                       const hx::HexagonTargetSpec &spec, bool asyncHmx) {
+  (void)st;
+  (void)asyncHmx;
+  os << "// === Phase 3-#1: CommonIR FlashAttention Prefill (Multi-Stage VTCM Handoff) ===\n";
+  os << "// Pure-ISA HMX (QK^T + PV) || 4T HVX (Causal Mask + Online Softmax + Direct P->HMX)\n";
+  os << "// ZERO intermediate S/P DDR round-trip, ZERO vcvt, ZERO QuRT/HAP!\n\n";
+
+  os << "struct FlashAttnDesc {\n";
+  os << "    int32_t H, S, D, causal, iters, elapsed_us, status;\n";
+  os << "    float scale;\n";
+  os << "};\n\n";
+
+  os << "struct FaStepInfo {\n";
+  os << "    uint16_t qt;\n";
+  os << "    uint16_t k0;\n";
+  os << "    uint16_t kcnt;\n";
+  os << "    uint8_t flags; // bit0=first_kb, bit1=last_kb, bit2=head_first, bit3=head_last\n";
+  os << "    uint8_t pad;\n";
+  os << "};\n\n";
+
+  os << "struct FlashAttnCtx {\n";
+  os << "    const FlagTreeHexagonRt *rt;\n";
+  os << "    void *lease;\n";
+  os << "    const _Float16 *Q;\n";
+  os << "    const _Float16 *K;\n";
+  os << "    const _Float16 *V;\n";
+  os << "    float *O;\n";
+  os << "    uint32_t H, S, D, stiles, dtiles, bc_tiles;\n";
+  os << "    uint32_t causal;\n";
+  os << "    float scale;\n";
+  os << "    uint32_t steps_per_head;\n";
+  os << "    uint32_t total_steps;\n";
+  os << "    FaStepInfo head_steps[512];\n";
+  os << "    uint8_t *scales_vtcm;\n";
+  os << "    uint8_t *q_vtcm[2];\n";
+  os << "    uint8_t *kt_vtcm[2];\n";
+  os << "    uint8_t *v_vtcm[2];\n";
+  os << "    uint8_t *s_ring[2];\n";
+  os << "    uint8_t *p_ring[2];\n";
+  os << "    uint8_t *o_ring[2];\n";
+  os << "    float *o_acc_vtcm;   // [32, D] FP32 accumulator in VTCM\n";
+  os << "    float *s_scratch;    // [4 threads, 2 rows, Bc] FP32 scratch in VTCM\n";
+  os << "    alignas(128) float m_old[32];\n";
+  os << "    alignas(128) float l_old[32];\n";
+  os << "    alignas(128) float step_alpha[2][32];\n";
+  os << "    alignas(128) float step_inv_l[2][32];\n";
+  os << "    // Monotonic generation counters on 2-slot rings (works for ANY H, ANY S!)\n";
+  os << "    alignas(64) volatile uint32_t head_ready_gen;\n";
+  os << "    alignas(64) volatile uint32_t head_hmx_done_gen;\n";
+  os << "    alignas(64) volatile uint32_t s_ready_gen[2];\n";
+  os << "    alignas(64) volatile uint32_t s_consumed_gen[2];\n";
+  os << "    alignas(64) volatile uint32_t p_ready_gen[2];\n";
+  os << "    alignas(64) volatile uint32_t p_consumed_gen[2];\n";
+  os << "    alignas(64) volatile uint32_t o_ready_gen[2];\n";
+  os << "    alignas(64) volatile uint32_t o_consumed_gen[2];\n";
+  os << "    alignas(64) volatile uint32_t bar_cnt[2];\n";
+  os << "    alignas(64) volatile uint32_t bar_gen[2];\n";
+  os << "    int hmx_rc;\n";
+  os << "};\n\n";
+
+  // Helper: pack Q, K^T, V of one head into slot (h & 1) across 4 HVX threads!
+  os << "static inline void pack_head_qkv(FlashAttnCtx *c, uint32_t h,\n";
+  os << "                                 uint32_t tid, uint32_t nthreads) {\n";
+  os << "    const uint32_t hslot = h & 1u;\n";
+  os << "    const uint32_t head_stride = c->S * c->D;\n";
+  os << "    const _Float16 *Qh = c->Q + h * head_stride;\n";
+  os << "    const _Float16 *Kh = c->K + h * head_stride;\n";
+  os << "    const _Float16 *Vh = c->V + h * head_stride;\n";
+  os << "    const uint32_t stiles = c->stiles, dtiles = c->dtiles, dpairs = dtiles >> 1;\n";
+  os << "    const uint32_t total = stiles * dpairs;\n";
+  os << "    uint8_t *qdst  = c->q_vtcm[hslot];\n";
+  os << "    uint8_t *ktdst = c->kt_vtcm[hslot];\n";
+  os << "    uint8_t *vdst  = c->v_vtcm[hslot];\n";
+  os << "    for (uint32_t idx = tid; idx < total; idx += nthreads) {\n";
+  os << "        const uint32_t st = idx / dpairs;\n";
+  os << "        const uint32_t dp = idx % dpairs;\n";
+  os << "        const uint32_t dt = 2u * dp;\n";
+  os << "        const uint32_t off = (st * 32u) * c->D + dt * 32u;\n";
+  os << "        uint8_t *qt0 = qdst + (st * dtiles + dt) * ft_hx::kHmxTileBytes;\n";
+  os << "        ft_hx::hvx_pack_2tiles_32x64_f16(Qh + off, static_cast<int>(c->D), qt0, qt0 + ft_hx::kHmxTileBytes);\n";
+  os << "        uint8_t *kt0 = ktdst + (st * dtiles + dt) * ft_hx::kHmxTileBytes;\n";
+  os << "        ft_hx::hvx_pack_2tiles_kt_32x64_f16(Kh + off, static_cast<int>(c->D), kt0, kt0 + ft_hx::kHmxTileBytes);\n";
+  os << "        uint8_t *vt0 = vdst + (dt * stiles + st) * ft_hx::kHmxTileBytes;\n";
+  os << "        uint8_t *vt1 = vdst + ((dt + 1u) * stiles + st) * ft_hx::kHmxTileBytes;\n";
+  os << "        ft_hx::hvx_pack_2tiles_32x64_f16(Vh + off, static_cast<int>(c->D), vt0, vt1);\n";
+  os << "    }\n}\n\n";
+
+  // Helper: HVX Online Softmax on S_ring[slot] -> P_ring[slot] (4-way v_exp_sf_n<4> + ZERO-vcvt P pack!)
+  os << "static inline void hvx_online_softmax_step(FlashAttnCtx *c, uint32_t slot,\n";
+  os << "                                           const FaStepInfo &si,\n";
+  os << "                                           uint32_t tid, uint32_t nthreads) {\n";
+  os << "    const uint32_t kcnt = si.kcnt;\n";
+  os << "    const uint32_t k0 = si.k0;\n";
+  os << "    const uint32_t qt = si.qt;\n";
+  os << "    const bool is_first = (si.flags & 1u) != 0u;\n";
+  os << "    const bool is_last  = (si.flags & 2u) != 0u;\n";
+  os << "    const bool do_causal = (c->causal != 0u);\n";
+  os << "    const _Float16 sc_h = static_cast<_Float16>(c->scale * 1.4426950408889634f);\n";
+  os << "    uint16_t sc_bits; memcpy(&sc_bits, &sc_h, 2);\n";
+  os << "    const HVX_Vector v_scale_hf = Q6_Vh_vsplat_R(static_cast<int32_t>(sc_bits));\n";
+  os << "    const HVX_Vector v_neginf = ft_hx::v_splat_f32(-1.0e9f);\n";
+  os << "    alignas(128) static const int32_t kLaneIdx[32] = {\n";
+  os << "        0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31};\n";
+  os << "    const HVX_Vector v_lane = *reinterpret_cast<const HVX_Vector *>(kLaneIdx);\n";
+  os << "    const uint32_t bc_vecs = c->bc_tiles;\n";
+  os << "    HVX_Vector *scr_e = reinterpret_cast<HVX_Vector *>(c->s_scratch + (tid * 2u) * (bc_vecs * 32u));\n";
+  os << "    HVX_Vector *scr_o = reinterpret_cast<HVX_Vector *>(c->s_scratch + (tid * 2u + 1u) * (bc_vecs * 32u));\n";
+  os << "    const uint8_t *s_base = c->s_ring[slot];\n";
+  os << "    uint8_t *p_base = c->p_ring[slot];\n";
+  os << "    for (uint32_t p = tid; p < 16u; p += nthreads) {\n";
+  os << "        const uint32_t r0 = 2u * p, r1 = r0 + 1u;\n";
+  os << "        HVX_Vector vmax_e = v_neginf, vmax_o = v_neginf;\n";
+  os << "        uint32_t j = 0;\n";
+  os << "        // Pass 1: Fused 1-insn unpack + scale*log2(e) via Q6_Wqf32_vmpy_VhfVhf!\n";
+  os << "        const uint32_t k_no_diag = (do_causal && (k0 + kcnt - 1u == qt)) ? (kcnt - 1u) : kcnt;\n";
+  os << "        for (; j + 2u <= k_no_diag; j += 2u) {\n";
+  os << "            const HVX_Vector *st0 = reinterpret_cast<const HVX_Vector *>(s_base + j * ft_hx::kHmxTileBytes);\n";
+  os << "            const HVX_Vector *st1 = reinterpret_cast<const HVX_Vector *>(s_base + (j + 1u) * ft_hx::kHmxTileBytes);\n";
+  os << "            HVX_VectorPair wp0 = Q6_Wqf32_vmpy_VhfVhf(st0[p], v_scale_hf);\n";
+  os << "            HVX_VectorPair wp1 = Q6_Wqf32_vmpy_VhfVhf(st1[p], v_scale_hf);\n";
+  os << "            HVX_Vector se0 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(wp0));\n";
+  os << "            HVX_Vector so0 = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(wp0));\n";
+  os << "            HVX_Vector se1 = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(wp1));\n";
+  os << "            HVX_Vector so1 = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(wp1));\n";
+  os << "            scr_e[j] = se0; scr_o[j] = so0;\n";
+  os << "            scr_e[j + 1u] = se1; scr_o[j + 1u] = so1;\n";
+  os << "            vmax_e = Q6_Vsf_vmax_VsfVsf(vmax_e, Q6_Vsf_vmax_VsfVsf(se0, se1));\n";
+  os << "            vmax_o = Q6_Vsf_vmax_VsfVsf(vmax_o, Q6_Vsf_vmax_VsfVsf(so0, so1));\n";
+  os << "        }\n";
+  os << "        for (; j < kcnt; ++j) {\n";
+  os << "            const HVX_Vector *st = reinterpret_cast<const HVX_Vector *>(s_base + j * ft_hx::kHmxTileBytes);\n";
+  os << "            HVX_VectorPair wp = Q6_Wqf32_vmpy_VhfVhf(st[p], v_scale_hf);\n";
+  os << "            HVX_Vector se = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(wp));\n";
+  os << "            HVX_Vector so = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(wp));\n";
+  os << "            if (do_causal && (k0 + j == qt)) {\n";
+  os << "                HVX_VectorPred me = Q6_Q_vcmp_gt_VwVw(v_lane, Q6_V_vsplat_R(static_cast<int32_t>(r0)));\n";
+  os << "                HVX_VectorPred mo = Q6_Q_vcmp_gt_VwVw(v_lane, Q6_V_vsplat_R(static_cast<int32_t>(r1)));\n";
+  os << "                se = Q6_V_vmux_QVV(me, v_neginf, se);\n";
+  os << "                so = Q6_V_vmux_QVV(mo, v_neginf, so);\n";
+  os << "            }\n";
+  os << "            scr_e[j] = se; scr_o[j] = so;\n";
+  os << "            vmax_e = Q6_Vsf_vmax_VsfVsf(vmax_e, se);\n";
+  os << "            vmax_o = Q6_Vsf_vmax_VsfVsf(vmax_o, so);\n";
+  os << "        }\n";
+  os << "        const float mb_e = ft_hx::v_hmax_sf(vmax_e);\n";
+  os << "        const float mb_o = ft_hx::v_hmax_sf(vmax_o);\n";
+  os << "        float mn_e, mn_o, al_e, al_o;\n";
+  os << "        if (is_first) {\n";
+  os << "            mn_e = mb_e; mn_o = mb_o; al_e = 0.0f; al_o = 0.0f;\n";
+  os << "        } else {\n";
+  os << "            const float mo_e = c->m_old[r0], mo_o = c->m_old[r1];\n";
+  os << "            mn_e = (mb_e > mo_e) ? mb_e : mo_e;\n";
+  os << "            mn_o = (mb_o > mo_o) ? mb_o : mo_o;\n";
+  os << "            al_e = ft_hx::s_exp_f32((mo_e - mn_e) * 0.6931471805599453f);\n";
+  os << "            al_o = ft_hx::s_exp_f32((mo_o - mn_o) * 0.6931471805599453f);\n";
+  os << "        }\n";
+  os << "        c->m_old[r0] = mn_e; c->m_old[r1] = mn_o;\n";
+  os << "        c->step_alpha[slot][r0] = al_e; c->step_alpha[slot][r1] = al_o;\n";
+  os << "        const HVX_Vector vme = ft_hx::v_splat_f32(mn_e);\n";
+  os << "        const HVX_Vector vmo = ft_hx::v_splat_f32(mn_o);\n";
+  os << "        HVX_Vector sum_e = Q6_V_vzero(), sum_o = Q6_V_vzero();\n";
+  os << "        j = 0;\n";
+  os << "        for (; j + 2u <= kcnt; j += 2u) {\n";
+  os << "            HVX_Vector ex[4];\n";
+  os << "            ex[0] = ft_hx::v_sub_sf(scr_e[j],      vme);\n";
+  os << "            ex[1] = ft_hx::v_sub_sf(scr_o[j],      vmo);\n";
+  os << "            ex[2] = ft_hx::v_sub_sf(scr_e[j + 1u], vme);\n";
+  os << "            ex[3] = ft_hx::v_sub_sf(scr_o[j + 1u], vmo);\n";
+  os << "            ft_hx::v_exp2_neg_sf_n<4>(ex);\n";
+  if (spec.has_hvx_ieee_fp) {
+    os << "            sum_e = Q6_Vsf_vadd_VsfVsf(sum_e, Q6_Vsf_vadd_VsfVsf(ex[0], ex[2]));\n";
+    os << "            sum_o = Q6_Vsf_vadd_VsfVsf(sum_o, Q6_Vsf_vadd_VsfVsf(ex[1], ex[3]));\n";
+  } else {
+    os << "            sum_e = Q6_Vqf32_vadd_Vqf32Vqf32(sum_e, Q6_Vqf32_vadd_VsfVsf(ex[0], ex[2]));\n";
+    os << "            sum_o = Q6_Vqf32_vadd_Vqf32Vqf32(sum_o, Q6_Vqf32_vadd_VsfVsf(ex[1], ex[3]));\n";
+  }
+  os << "            reinterpret_cast<HVX_Vector *>(p_base + j * ft_hx::kHmxTileBytes)[p] =\n";
+  os << "                ft_hx::v_prob_rowpair_to_hmx_f16(ex[0], ex[1]);\n";
+  os << "            reinterpret_cast<HVX_Vector *>(p_base + (j + 1u) * ft_hx::kHmxTileBytes)[p] =\n";
+  os << "                ft_hx::v_prob_rowpair_to_hmx_f16(ex[2], ex[3]);\n";
+  os << "        }\n";
+  os << "        if (j < kcnt) {\n";
+  os << "            HVX_Vector ex[2] = { ft_hx::v_sub_sf(scr_e[j], vme), ft_hx::v_sub_sf(scr_o[j], vmo) };\n";
+  os << "            ft_hx::v_exp2_neg_sf_n<2>(ex);\n";
+  if (spec.has_hvx_ieee_fp) {
+    os << "            sum_e = Q6_Vsf_vadd_VsfVsf(sum_e, ex[0]);\n";
+    os << "            sum_o = Q6_Vsf_vadd_VsfVsf(sum_o, ex[1]);\n";
+  } else {
+    os << "            sum_e = Q6_Vqf32_vadd_Vqf32Vsf(sum_e, ex[0]);\n";
+    os << "            sum_o = Q6_Vqf32_vadd_Vqf32Vsf(sum_o, ex[1]);\n";
+  }
+  os << "            reinterpret_cast<HVX_Vector *>(p_base + j * ft_hx::kHmxTileBytes)[p] =\n";
+  os << "                ft_hx::v_prob_rowpair_to_hmx_f16(ex[0], ex[1]);\n";
+  os << "        }\n";
+  os << "        const float lb_e = ft_hx::v_hsum_qf32(sum_e);\n";
+  os << "        const float lb_o = ft_hx::v_hsum_qf32(sum_o);\n";
+  os << "        const float ln_e = is_first ? lb_e : (al_e * c->l_old[r0] + lb_e);\n";
+  os << "        const float ln_o = is_first ? lb_o : (al_o * c->l_old[r1] + lb_o);\n";
+  os << "        c->l_old[r0] = ln_e; c->l_old[r1] = ln_o;\n";
+  os << "        if (is_last) {\n";
+  os << "            c->step_inv_l[slot][r0] = 1.0f / ln_e;\n";
+  os << "            c->step_inv_l[slot][r1] = 1.0f / ln_o;\n";
+  os << "        }\n";
+  os << "    }\n}\n\n";
+
+  os << "static inline void hvx_o_acc_step(FlashAttnCtx *c, uint32_t h, uint32_t slot,\n";
+  os << "                                  const FaStepInfo &si,\n";
+  os << "                                  uint32_t tid, uint32_t nthreads) {\n";
+  os << "    const bool is_first = (si.flags & 1u) != 0u;\n";
+  os << "    const bool is_last  = (si.flags & 2u) != 0u;\n";
+  os << "    const uint32_t dtiles = c->dtiles, D = c->D;\n";
+  os << "    const uint8_t *o_base = c->o_ring[slot];\n";
+  os << "    float *O_head = c->O + h * (c->S * D) + (si.qt * 32u) * D;\n";
+  os << "    for (uint32_t p = tid; p < 16u; p += nthreads) {\n";
+  os << "        const uint32_t r0 = 2u * p, r1 = r0 + 1u;\n";
+  os << "        const HVX_Vector val_e = ft_hx::v_splat_f32(c->step_alpha[slot][r0]);\n";
+  os << "        const HVX_Vector val_o = ft_hx::v_splat_f32(c->step_alpha[slot][r1]);\n";
+  os << "        const HVX_Vector vil_e = is_last ? ft_hx::v_splat_f32(c->step_inv_l[slot][r0]) : Q6_V_vzero();\n";
+  os << "        const HVX_Vector vil_o = is_last ? ft_hx::v_splat_f32(c->step_inv_l[slot][r1]) : Q6_V_vzero();\n";
+  os << "        HVX_Vector *acc_e = reinterpret_cast<HVX_Vector *>(c->o_acc_vtcm + r0 * D);\n";
+  os << "        HVX_Vector *acc_o = reinterpret_cast<HVX_Vector *>(c->o_acc_vtcm + r1 * D);\n";
+  os << "        for (uint32_t dt = 0; dt < dtiles; ++dt) {\n";
+  os << "            const HVX_Vector *ot = reinterpret_cast<const HVX_Vector *>(o_base + dt * ft_hx::kHmxTileBytes);\n";
+  os << "            HVX_Vector qe, qo;\n";
+  os << "            ft_hx::hvx_unpack_acc_rowpair_qf32(ot[p], qe, qo);\n";
+  os << "            HVX_Vector oe = Q6_Vsf_equals_Vqf32(qe);\n";
+  os << "            HVX_Vector oo = Q6_Vsf_equals_Vqf32(qo);\n";
+  os << "            if (!is_first) {\n";
+  os << "                oe = ft_hx::v_add_sf(ft_hx::v_mul_sf(acc_e[dt], val_e), oe);\n";
+  os << "                oo = ft_hx::v_add_sf(ft_hx::v_mul_sf(acc_o[dt], val_o), oo);\n";
+  os << "            }\n";
+  os << "            if (is_last) {\n";
+  os << "                ft_hx::v_store_nt(O_head + r0 * D + dt * 32u, ft_hx::v_mul_sf(oe, vil_e));\n";
+  os << "                ft_hx::v_store_nt(O_head + r1 * D + dt * 32u, ft_hx::v_mul_sf(oo, vil_o));\n";
+  os << "            } else {\n";
+  os << "                acc_e[dt] = oe;\n";
+  os << "                acc_o[dt] = oo;\n";
+  os << "            }\n";
+  os << "        }\n";
+  os << "    }\n}\n\n";
+
+  os << "static inline void hmx_run_qkt(FlashAttnCtx *c, uint32_t h, uint32_t slot, const FaStepInfo &si) {\n";
+  os << "    const uint32_t hslot = h & 1u;\n";
+  os << "    const uint32_t dtiles = c->dtiles;\n";
+  os << "    const uint8_t *q_row = c->q_vtcm[hslot] + (si.qt * dtiles) * ft_hx::kHmxTileBytes;\n";
+  os << "    const uint8_t *kt_base = c->kt_vtcm[hslot];\n";
+  os << "    uint8_t *s_strip = c->s_ring[slot];\n";
+  os << "    for (uint32_t j = 0; j < si.kcnt; ++j) {\n";
+  os << "        const uint8_t *kt_col = kt_base + ((si.k0 + j) * dtiles) * ft_hx::kHmxTileBytes;\n";
+  os << "        ft_hx::hmx_clracc_f16();\n";
+  os << "        ft_hx::hmx_deep_mm_f16(q_row, kt_col, dtiles);\n";
+  os << "        ft_hx::hmx_store_after_f16(s_strip + j * ft_hx::kHmxTileBytes);\n";
+  os << "    }\n";
+  os << "    ft_hx::hmx_scalar_probe(s_strip + (si.kcnt - 1u) * ft_hx::kHmxTileBytes);\n";
+  os << "}\n\n";
+
+  os << "static inline void hmx_run_pv(FlashAttnCtx *c, uint32_t h, uint32_t slot, const FaStepInfo &si) {\n";
+  os << "    const uint32_t hslot = h & 1u;\n";
+  os << "    const uint32_t stiles = c->stiles, dtiles = c->dtiles;\n";
+  os << "    const uint8_t *p_strip = c->p_ring[slot];\n";
+  os << "    const uint8_t *v_base = c->v_vtcm[hslot];\n";
+  os << "    uint8_t *o_strip = c->o_ring[slot];\n";
+  os << "    for (uint32_t dt = 0; dt < dtiles; ++dt) {\n";
+  os << "        const uint8_t *v_col = v_base + (dt * stiles + si.k0) * ft_hx::kHmxTileBytes;\n";
+  os << "        ft_hx::hmx_clracc_f16();\n";
+  os << "        ft_hx::hmx_deep_mm_f16(p_strip, v_col, si.kcnt);\n";
+  os << "        ft_hx::hmx_store_after_f16(o_strip + dt * ft_hx::kHmxTileBytes);\n";
+  os << "    }\n";
+  os << "    ft_hx::hmx_scalar_probe(o_strip + (dtiles - 1u) * ft_hx::kHmxTileBytes);\n";
+  os << "}\n\n";
+
+  os << "static void fa_hmx_async_fn(void *vctx) {\n";
+  os << "    auto *c = static_cast<FlashAttnCtx *>(vctx);\n";
+  os << "    if (c->rt->hmx_lock(c->rt->impl, c->lease) != 0) { c->hmx_rc = -10; return; }\n";
+  os << "    ft_hx::hmx_set_scales_f16(c->scales_vtcm);\n";
+  os << "    const uint32_t T = c->total_steps;\n";
+  os << "    const uint32_t sph = c->steps_per_head;\n";
+  os << "    for (uint32_t g = 1u; g <= T; ++g) {\n";
+  os << "        const uint32_t idx = g - 1u;\n";
+  os << "        const uint32_t h = idx / sph;\n";
+  os << "        const FaStepInfo &si = c->head_steps[idx % sph];\n";
+  os << "        while (__atomic_load_n(&c->head_ready_gen, __ATOMIC_ACQUIRE) < h + 1u) {\n";
+  os << "            __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "        }\n";
+  os << "        const uint32_t s_slot = g & 1u;\n";
+  os << "        while (__atomic_load_n(&c->s_consumed_gen[s_slot], __ATOMIC_ACQUIRE) + 2u < g) {\n";
+  os << "            __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "        }\n";
+  os << "        hmx_run_qkt(c, h, s_slot, si);\n";
+  os << "        __atomic_store_n(&c->s_ready_gen[s_slot], g, __ATOMIC_RELEASE);\n";
+  os << "        if (g >= 2u) {\n";
+  os << "            const uint32_t gp = g - 1u;\n";
+  os << "            const uint32_t p_slot = gp & 1u;\n";
+  os << "            const uint32_t pidx = gp - 1u;\n";
+  os << "            const uint32_t ph = pidx / sph;\n";
+  os << "            const FaStepInfo &psi = c->head_steps[pidx % sph];\n";
+  os << "            while (__atomic_load_n(&c->p_ready_gen[p_slot], __ATOMIC_ACQUIRE) < gp) {\n";
+  os << "                __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "            }\n";
+  os << "            while (__atomic_load_n(&c->o_consumed_gen[p_slot], __ATOMIC_ACQUIRE) + 2u < gp) {\n";
+  os << "                __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "            }\n";
+  os << "            hmx_run_pv(c, ph, p_slot, psi);\n";
+  os << "            __atomic_store_n(&c->p_consumed_gen[p_slot], gp, __ATOMIC_RELEASE);\n";
+  os << "            __atomic_store_n(&c->o_ready_gen[p_slot], gp, __ATOMIC_RELEASE);\n";
+  os << "            if (psi.flags & 8u) {\n";
+  os << "                __atomic_store_n(&c->head_hmx_done_gen, ph + 1u, __ATOMIC_RELEASE);\n";
+  os << "            }\n";
+  os << "        }\n";
+  os << "    }\n";
+  os << "    if (T >= 1u) {\n";
+  os << "        const uint32_t p_slot = T & 1u;\n";
+  os << "        const uint32_t pidx = T - 1u;\n";
+  os << "        const uint32_t ph = pidx / sph;\n";
+  os << "        const FaStepInfo &psi = c->head_steps[pidx % sph];\n";
+  os << "        while (__atomic_load_n(&c->p_ready_gen[p_slot], __ATOMIC_ACQUIRE) < T) {\n";
+  os << "            __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "        }\n";
+  os << "        while (__atomic_load_n(&c->o_consumed_gen[p_slot], __ATOMIC_ACQUIRE) + 2u < T) {\n";
+  os << "            __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "        }\n";
+  os << "        hmx_run_pv(c, ph, p_slot, psi);\n";
+  os << "        __atomic_store_n(&c->p_consumed_gen[p_slot], T, __ATOMIC_RELEASE);\n";
+  os << "        __atomic_store_n(&c->o_ready_gen[p_slot], T, __ATOMIC_RELEASE);\n";
+  os << "        __atomic_store_n(&c->head_hmx_done_gen, c->H, __ATOMIC_RELEASE);\n";
+  os << "    }\n";
+  os << "    c->rt->hmx_unlock(c->rt->impl, c->lease);\n";
+  os << "    c->hmx_rc = 0;\n";
+  os << "}\n\n";
+
+  os << "static void fa_hvx_worker(void *vctx, uint32_t tid, uint32_t nthreads) {\n";
+  os << "    auto *c = static_cast<FlashAttnCtx *>(vctx);\n";
+  os << "    uint32_t bseq = 0;\n";
+  os << "    auto hvx_barrier = [&]() {\n";
+  os << "        const uint32_t s = bseq & 1u;\n";
+  os << "        const uint32_t tgt = (bseq >> 1) + 1u;\n";
+  os << "        if (__atomic_add_fetch(&c->bar_cnt[s], 1u, __ATOMIC_ACQ_REL) == nthreads) {\n";
+  os << "            c->bar_cnt[s] = 0u;\n";
+  os << "            __atomic_store_n(&c->bar_gen[s], tgt, __ATOMIC_RELEASE);\n";
+  os << "        } else {\n";
+  os << "            while (__atomic_load_n(&c->bar_gen[s], __ATOMIC_ACQUIRE) < tgt) {\n";
+  os << "                __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "            }\n";
+  os << "        }\n";
+  os << "        ++bseq;\n";
+  os << "    };\n";
+  os << "    const uint32_t T = c->total_steps;\n";
+  os << "    const uint32_t sph = c->steps_per_head;\n";
+  os << "    for (uint32_t g = 1u; g <= T; ++g) {\n";
+  os << "        const uint32_t idx = g - 1u;\n";
+  os << "        const uint32_t h = idx / sph;\n";
+  os << "        const FaStepInfo &si = c->head_steps[idx % sph];\n";
+  os << "        if (si.flags & 4u) {\n";
+  os << "            if (h >= 2u) {\n";
+  os << "                while (__atomic_load_n(&c->head_hmx_done_gen, __ATOMIC_ACQUIRE) + 2u < h + 1u) {\n";
+  os << "                    __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "                }\n";
+  os << "            }\n";
+  os << "            pack_head_qkv(c, h, tid, nthreads);\n";
+  os << "            hvx_barrier();\n";
+  os << "            if (tid == 0u) __atomic_store_n(&c->head_ready_gen, h + 1u, __ATOMIC_RELEASE);\n";
+  os << "        }\n";
+  os << "        const uint32_t s_slot = g & 1u;\n";
+  os << "        while (__atomic_load_n(&c->s_ready_gen[s_slot], __ATOMIC_ACQUIRE) < g) {\n";
+  os << "            __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "        }\n";
+  os << "        while (__atomic_load_n(&c->p_consumed_gen[s_slot], __ATOMIC_ACQUIRE) + 2u < g) {\n";
+  os << "            __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "        }\n";
+  os << "        hvx_online_softmax_step(c, s_slot, si, tid, nthreads);\n";
+  os << "        hvx_barrier();\n";
+  os << "        if (tid == 0u) {\n";
+  os << "            __atomic_store_n(&c->p_ready_gen[s_slot], g, __ATOMIC_RELEASE);\n";
+  os << "            __atomic_store_n(&c->s_consumed_gen[s_slot], g, __ATOMIC_RELEASE);\n";
+  os << "        }\n";
+  os << "        if (g >= 2u) {\n";
+  os << "            const uint32_t gp = g - 1u;\n";
+  os << "            const uint32_t o_slot = gp & 1u;\n";
+  os << "            const uint32_t pidx = gp - 1u;\n";
+  os << "            const uint32_t ph = pidx / sph;\n";
+  os << "            const FaStepInfo &psi = c->head_steps[pidx % sph];\n";
+  os << "            while (__atomic_load_n(&c->o_ready_gen[o_slot], __ATOMIC_ACQUIRE) < gp) {\n";
+  os << "                __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "            }\n";
+  os << "            hvx_o_acc_step(c, ph, o_slot, psi, tid, nthreads);\n";
+  os << "            hvx_barrier();\n";
+  os << "            if (tid == 0u) __atomic_store_n(&c->o_consumed_gen[o_slot], gp, __ATOMIC_RELEASE);\n";
+  os << "        }\n";
+  os << "    }\n";
+  os << "    if (T >= 1u) {\n";
+  os << "        const uint32_t o_slot = T & 1u;\n";
+  os << "        const uint32_t pidx = T - 1u;\n";
+  os << "        const uint32_t ph = pidx / sph;\n";
+  os << "        const FaStepInfo &psi = c->head_steps[pidx % sph];\n";
+  os << "        while (__atomic_load_n(&c->o_ready_gen[o_slot], __ATOMIC_ACQUIRE) < T) {\n";
+  os << "            __asm__ __volatile__(\"pause(#8)\" ::: \"memory\");\n";
+  os << "        }\n";
+  os << "        hvx_o_acc_step(c, ph, o_slot, psi, tid, nthreads);\n";
+  os << "        hvx_barrier();\n";
+  os << "        if (tid == 0u) __atomic_store_n(&c->o_consumed_gen[o_slot], T, __ATOMIC_RELEASE);\n";
+  os << "    }\n}\n\n";
+
+  os << "extern \"C\" int flagtree_kernel_launch(const FlagTreeHexagonRt *rt,\n";
+  os << "                                        const FlagTreeLaunchArgs *args) {\n";
+  os << "    if (!rt || !args || args->num_bufs < 5u) return -1;\n";
+  os << "    auto *desc = reinterpret_cast<FlashAttnDesc *>(args->bufs[args->num_bufs - 1u]);\n";
+  os << "    const uint32_t H = static_cast<uint32_t>(desc->H);\n";
+  os << "    const uint32_t S = static_cast<uint32_t>(desc->S);\n";
+  os << "    const uint32_t D = static_cast<uint32_t>(desc->D);\n";
+  os << "    const uint32_t causal = static_cast<uint32_t>(desc->causal ? 1 : 0);\n";
+  os << "    const int32_t iters = (desc->iters > 0) ? desc->iters : 1;\n";
+  os << "    if (H == 0u || (S & 31u) || (D & 63u) || S > 2048u || D > 256u) { desc->status = -2; return -2; }\n";
+  os << "    const uint32_t stiles = S >> 5, dtiles = D >> 5;\n";
+  os << "    const uint32_t bc_tiles = (stiles <= 16u) ? stiles : 16u;\n";
+  os << "    static FlashAttnCtx ctx;\n";
+  os << "    memset(&ctx, 0, sizeof(ctx));\n";
+  os << "    uint32_t sph = 0;\n";
+  os << "    for (uint32_t qt = 0; qt < stiles; ++qt) {\n";
+  os << "        const uint32_t k_end = causal ? (qt + 1u) : stiles;\n";
+  os << "        for (uint32_t k0 = 0; k0 < k_end; k0 += bc_tiles) {\n";
+  os << "            if (sph >= 512u) { desc->status = -3; return -3; }\n";
+  os << "            const uint32_t kcnt = (k0 + bc_tiles <= k_end) ? bc_tiles : (k_end - k0);\n";
+  os << "            uint8_t fl = 0;\n";
+  os << "            if (k0 == 0u) fl |= 1u;\n";
+  os << "            if (k0 + kcnt == k_end) fl |= 2u;\n";
+  os << "            ctx.head_steps[sph++] = FaStepInfo{static_cast<uint16_t>(qt), static_cast<uint16_t>(k0),\n";
+  os << "                                               static_cast<uint16_t>(kcnt), fl, 0};\n";
+  os << "        }\n";
+  os << "    }\n";
+  os << "    ctx.head_steps[0].flags |= 4u;\n";
+  os << "    ctx.head_steps[sph - 1u].flags |= 8u;\n";
+  os << "    const uint32_t head_qkv_bytes = stiles * dtiles * ft_hx::kHmxTileBytes;\n";
+  os << "    const uint32_t sp_ring_bytes = bc_tiles * ft_hx::kHmxTileBytes;\n";
+  os << "    const uint32_t o_ring_bytes = dtiles * ft_hx::kHmxTileBytes;\n";
+  os << "    const uint32_t o_acc_bytes = 32u * D * 4u;\n";
+  os << "    const uint32_t scr_bytes = rt->num_hvx_threads * 2u * bc_tiles * 32u * 4u;\n";
+  os << "    const uint32_t req_vtcm = 2048u + 6u * head_qkv_bytes + 4u * sp_ring_bytes + 2u * o_ring_bytes + o_acc_bytes + scr_bytes + 1024u;\n";
+  os << "    void *lease = nullptr;\n";
+  os << "    uint32_t got_vtcm = 0;\n";
+  os << "    uint8_t *vtcm = rt->vtcm_acquire(rt->impl, req_vtcm, 1, &got_vtcm, &lease);\n";
+  os << "    if (!vtcm) { desc->status = -4; return -4; }\n";
+  os << "    ctx.rt = rt; ctx.lease = lease;\n";
+  os << "    ctx.Q = reinterpret_cast<const _Float16 *>(args->bufs[0]);\n";
+  os << "    ctx.K = reinterpret_cast<const _Float16 *>(args->bufs[1]);\n";
+  os << "    ctx.V = reinterpret_cast<const _Float16 *>(args->bufs[2]);\n";
+  os << "    ctx.O = reinterpret_cast<float *>(args->bufs[3]);\n";
+  os << "    ctx.H = H; ctx.S = S; ctx.D = D;\n";
+  os << "    ctx.stiles = stiles; ctx.dtiles = dtiles; ctx.bc_tiles = bc_tiles;\n";
+  os << "    ctx.causal = causal;\n";
+  os << "    ctx.scale = (desc->scale > 0.0f) ? desc->scale : ft_hx::s_rsqrt_f32(static_cast<float>(D));\n";
+  os << "    ctx.steps_per_head = sph;\n";
+  os << "    ctx.total_steps = H * sph;\n";
+  os << "    uint8_t *ptr = vtcm;\n";
+  os << "    ctx.scales_vtcm = ptr; ptr += 2048u;\n";
+  os << "    ctx.q_vtcm[0] = ptr; ptr += head_qkv_bytes;\n";
+  os << "    ctx.q_vtcm[1] = ptr; ptr += head_qkv_bytes;\n";
+  os << "    ctx.kt_vtcm[0] = ptr; ptr += head_qkv_bytes;\n";
+  os << "    ctx.kt_vtcm[1] = ptr; ptr += head_qkv_bytes;\n";
+  os << "    ctx.v_vtcm[0] = ptr; ptr += head_qkv_bytes;\n";
+  os << "    ctx.v_vtcm[1] = ptr; ptr += head_qkv_bytes;\n";
+  os << "    ctx.s_ring[0] = ptr; ptr += sp_ring_bytes;\n";
+  os << "    ctx.s_ring[1] = ptr; ptr += sp_ring_bytes;\n";
+  os << "    ctx.p_ring[0] = ptr; ptr += sp_ring_bytes;\n";
+  os << "    ctx.p_ring[1] = ptr; ptr += sp_ring_bytes;\n";
+  os << "    ctx.o_ring[0] = ptr; ptr += o_ring_bytes;\n";
+  os << "    ctx.o_ring[1] = ptr; ptr += o_ring_bytes;\n";
+  os << "    ctx.o_acc_vtcm = reinterpret_cast<float *>(ptr); ptr += o_acc_bytes;\n";
+  os << "    ctx.s_scratch = reinterpret_cast<float *>(ptr);\n";
+  os << "    ft_hx::hmx_init_scales_f16(ctx.scales_vtcm);\n";
+  os << "    uint64_t t0 = rt->time_us();\n";
+  os << "    for (int32_t it = 0; it < iters; ++it) {\n";
+  os << "        ctx.head_ready_gen = 0u; ctx.head_hmx_done_gen = 0u;\n";
+  os << "        ctx.s_ready_gen[0] = ctx.s_ready_gen[1] = 0u;\n";
+  os << "        ctx.s_consumed_gen[0] = ctx.s_consumed_gen[1] = 0u;\n";
+  os << "        ctx.p_ready_gen[0] = ctx.p_ready_gen[1] = 0u;\n";
+  os << "        ctx.p_consumed_gen[0] = ctx.p_consumed_gen[1] = 0u;\n";
+  os << "        ctx.o_ready_gen[0] = ctx.o_ready_gen[1] = 0u;\n";
+  os << "        ctx.o_consumed_gen[0] = ctx.o_consumed_gen[1] = 0u;\n";
+  os << "        ctx.bar_cnt[0] = ctx.bar_cnt[1] = 0u;\n";
+  os << "        ctx.bar_gen[0] = ctx.bar_gen[1] = 0u;\n";
+  os << "        ctx.hmx_rc = 0;\n";
+  os << "        rt->hmx_submit(rt->impl, fa_hmx_async_fn, &ctx);\n";
+  os << "        rt->parallel_for(rt->impl, fa_hvx_worker, &ctx);\n";
+  os << "        rt->hmx_wait(rt->impl);\n";
+  os << "    }\n";
+  os << "    uint64_t t1 = rt->time_us();\n";
+  os << "    rt->vtcm_release(rt->impl, lease);\n";
+  os << "    desc->elapsed_us = static_cast<int32_t>(t1 - t0);\n";
+  os << "    desc->status = ctx.hmx_rc;\n";
+  os << "    return ctx.hmx_rc;\n}\n";
+}
+
+
+} // namespace mlir::triton::hexagon::emitter
